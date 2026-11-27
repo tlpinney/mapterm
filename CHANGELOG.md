@@ -8,6 +8,11 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Added
 
+- Data plugins as live layers (`--plugin NAME[:LAYER]`): mapterm runs `mapterm-NAME` (on
+  the PATH, or a path) as the mapterm-plugins protocol has it: `--describe` for its title,
+  credit and refresh interval, then the layer it prints, again each interval, drawn like
+  `--geojson`. The plugin keeps its own cache; its stderr goes to the log.
+
 - Image history (`--scenes [optical|sentinel2|landsat|sentinel1|all]`, or "image history"
   in `L`): every Sentinel-2 and Landsat image (or Sentinel-1 radar image) of the view's
   center over the last year, each by itself with its date, found in Microsoft Planetary

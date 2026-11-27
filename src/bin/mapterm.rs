@@ -41,6 +41,13 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
   --mapbox-token-cmd CMD
                 print the Mapbox access token with a command (else MAPBOX_ACCESS_TOKEN);
                 used for mapbox:// styles and --raster mapbox
+  --plugin NAME[:LAYER]
+                a live layer from a data plugin: the program mapterm-NAME on the PATH (or
+                a path), as in mapterm-plugins. mapterm asks it --describe for its title,
+                credit and refresh interval, then runs it each interval and draws the
+                GeoJSON it prints (LAYER, else its first) like --geojson, points named by
+                their `name` property. The plugin keeps its own cache. Repeatable; its
+                stderr goes to the log (MAPTERM_LOG)
   --geojson     a data file or URL drawn as a layer over the map: GeoJSON, CSV with
                 lat/lon (or WKT) columns, GPX, KML, FlatGeobuf, a Shapefile (.shp, with
                 its .dbf, .prj and .cpg) or GeoParquet (repeatable; each gets its own color;
@@ -338,6 +345,8 @@ struct Args {
     sats: Option<Vec<String>>,
     /// --ais: live ships from aisstream.io.
     ais: bool,
+    /// --plugin: data plugins (`mapterm-NAME`, optionally `:LAYER`) drawn as live layers.
+    plugins: Vec<String>,
     /// --radar: weather radar from RainViewer.
     radar: bool,
     /// --sky [NAME]: weather satellites' pictures from NASA GIBS (None inside: the one over
@@ -447,6 +456,7 @@ fn args() -> Result<Args> {
         adsb_key_cmd: None,
         ais: false,
         radar: false,
+        plugins: Vec::new(),
         sky: None,
         scenes: None,
         scenes_cloud: 60.0,
@@ -575,6 +585,7 @@ fn args() -> Result<Args> {
             "--raster" => a.raster = Some(it.next().context("--raster URL")?),
             "--tms" => a.tms = true,
             "--geojson" => a.geojson.push(it.next().context("--geojson FILE|URL")?),
+            "--plugin" => a.plugins.push(it.next().context("--plugin NAME[:LAYER]")?),
             "--all-columns" => mapterm::geoparquet::set_all_columns(true),
             "--cache" => {
                 let caches = mapterm::cache::caches();
@@ -3983,6 +3994,104 @@ fn spawn_sats(
     });
 }
 
+/// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
+struct PluginInfo {
+    title: String,
+    attribution: String,
+    refresh_secs: u64,
+}
+
+impl PluginInfo {
+    /// From what `--describe` prints.
+    fn parse(body: &[u8]) -> Result<PluginInfo> {
+        let v: serde_json::Value = serde_json::from_slice(body).context("its --describe isn't JSON")?;
+        Ok(PluginInfo {
+            title: v["title"].as_str().or(v["name"].as_str()).context("its --describe has no title")?.to_string(),
+            attribution: v["attribution"].as_str().unwrap_or("").to_string(),
+            refresh_secs: v["refresh_secs"].as_u64().unwrap_or(300),
+        })
+    }
+}
+
+/// The program for plugin `name`: `mapterm-NAME` on the PATH, or `name` itself when it's a
+/// path. Names are plain (letters, digits, dashes) so nothing else gets run.
+fn plugin_program(name: &str) -> Result<String> {
+    if name.contains('/') {
+        return Ok(name.to_string());
+    }
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        bail!("--plugin {name:?}: a plugin's name is letters, digits and dashes (mapterm-NAME on the PATH), or a path");
+    }
+    Ok(format!("mapterm-{name}"))
+}
+
+/// Run plugin program `prog` with `args` and return what it prints (its stderr to the log).
+async fn run_plugin(prog: &str, args: &[&str], i: usize) -> Result<Vec<u8>> {
+    let out = tokio::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .with_context(|| format!("running {prog}"))?;
+    for l in String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.trim().is_empty()) {
+        dlog(|| format!("plugin {}: {l}", i + 1));
+    }
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").to_string();
+        bail!("{prog} {}: {} {why}", args.join(" "), out.status);
+    }
+    Ok(out.stdout)
+}
+
+/// --plugin: ask plugin `name` what it is, then print its layer (`layer`, else its first)
+/// every refresh interval it gives (at least 15 s) and send each as plugin `i`'s data. The
+/// plugin keeps its own cache and decides when to ask its source again.
+fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::UnboundedSender<PluginEvent>) {
+    tokio::spawn(async move {
+        let prog = match plugin_program(&name) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(PluginEvent::Failed(i, e));
+                return;
+            }
+        };
+        let info = match run_plugin(&prog, &["--describe"], i).await.and_then(|b| PluginInfo::parse(&b)) {
+            Ok(info) => info,
+            Err(e) => {
+                let _ = tx.send(PluginEvent::Failed(i, e));
+                return;
+            }
+        };
+        let every = Duration::from_secs(info.refresh_secs.max(15));
+        if tx.send(PluginEvent::Info(i, info)).is_err() {
+            return;
+        }
+        let args: Vec<&str> = match &layer {
+            Some(l) => vec!["--layer", l.as_str()],
+            None => Vec::new(),
+        };
+        loop {
+            let r = run_plugin(&prog, &args, i).await.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).context("it didn't print GeoJSON"));
+            let ev = match r {
+                Ok(doc) => PluginEvent::Data(i, doc),
+                Err(e) => PluginEvent::Failed(i, e),
+            };
+            if tx.send(ev).is_err() {
+                return;
+            }
+            tokio::time::sleep(every).await;
+        }
+    });
+}
+
+/// What a plugin's task reports.
+enum PluginEvent {
+    Info(usize, PluginInfo),
+    Data(usize, serde_json::Value),
+    Failed(usize, anyhow::Error),
+}
+
 /// --radar: RainViewer's scan list every 5 minutes (10 after a failure).
 fn spawn_radar(rvtx: mpsc::UnboundedSender<Result<mapterm::rainviewer::Scans>>) {
     tokio::spawn(async move {
@@ -5023,6 +5132,22 @@ async fn main() -> Result<()> {
     // Where there are photos: Mapillary's coverage tiles, under what moves.
     if let Some(token) = &mapillary_token {
         add_mapillary(&mut map, token)?;
+    }
+    // --plugin: each plugin's layer, what it says it is, and its reports.
+    let (plugtx, mut plugrx) = mpsc::unbounded_channel::<PluginEvent>();
+    let mut plugin_titles: Vec<String> = Vec::new();
+    for (i, spec) in a.plugins.iter().enumerate() {
+        let (name, layer) = match spec.split_once(':') {
+            Some((n, l)) => (n.to_string(), Some(l.to_string())),
+            None => (spec.clone(), None),
+        };
+        let id = format!("plugin-{i}");
+        map.add_source(&id, empty_source()?)?;
+        let color = mapterm::geojson::PALETTE[(a.geojson.len() + i) % mapterm::geojson::PALETTE.len()];
+        let before = under(&map, MOVING);
+        map.add_layers(mapterm::geojson::overlay_layers(&id, color, true), before.as_deref())?;
+        plugin_titles.push(name.clone());
+        spawn_plugin(i, name, layer, plugtx.clone());
     }
     let mut photos: Vec<mapterm::mapillary::Photo> = Vec::new();
     let mut photo_at = 0usize;
@@ -7521,6 +7646,24 @@ async fn main() -> Result<()> {
                             launch_sites = v;
                         }
                         Err(e) => note = Some((Instant::now(), format!("launch sites: {e:#}"))),
+                    }
+                }
+                Some(ev) = plugrx.recv() => {
+                    match ev {
+                        PluginEvent::Info(i, info) => {
+                            let id = format!("plugin-{i}");
+                            let _ = map.set_attribution(&id, &info.attribution);
+                            note = Some((Instant::now(), format!("{}: every {} s", info.title, info.refresh_secs.max(15))));
+                            if let Some(t) = plugin_titles.get_mut(i) {
+                                *t = info.title;
+                            }
+                        }
+                        PluginEvent::Data(i, doc) => {
+                            if let Err(e) = map.set_data(&format!("plugin-{i}"), &doc) {
+                                note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str))));
+                            }
+                        }
+                        PluginEvent::Failed(i, e) => note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str)))),
                     }
                 }
                 Some((lon, lat, r)) = scenerx.recv() => {
