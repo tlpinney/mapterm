@@ -89,6 +89,7 @@ pub mod fuzzy;
 pub mod geocode;
 pub mod geojson;
 pub mod geoparquet;
+pub mod gibs;
 pub mod icons;
 pub mod imagetext;
 pub mod index;

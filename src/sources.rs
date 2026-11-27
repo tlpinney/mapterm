@@ -83,6 +83,7 @@ pub fn live_desc(key: &str) -> Option<Desc> {
         "towers" => ("antenna structures", "FCC Antenna Structure Registration, weekly file", TimeKind::Timeless, crate::towers::CREDIT),
         "nasa" => ("NASA balloons", "NASA CSBF flight pages and tracks (csbf.nasa.gov)", TimeKind::Tracks, crate::csbf::CREDIT),
         "radar" => ("radar", "RainViewer scans, the last two hours", TimeKind::Frames, crate::rainviewer::CREDIT),
+        "sky" => ("weather satellites", "NASA GIBS: GOES and Himawari every 10 minutes, VIIRS daily", TimeKind::Frames, crate::gibs::CREDIT),
         "alerts" => ("weather alerts", "NWS api.weather.gov", TimeKind::Intervals, crate::nws::CREDIT),
         "quakes" => ("earthquakes", "USGS earthquake feeds", TimeKind::Instants, crate::quakes::CREDIT),
         "fires" => ("wildfires", "NIFC WFIGS incidents and perimeters", TimeKind::Instants, crate::fires::CREDIT),

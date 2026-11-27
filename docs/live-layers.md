@@ -162,6 +162,28 @@ each (OpenCelliD allows two downloads a day), and keeps them in
 `~/.cache/mapterm/opencellid` as GeoParquet sorted so nearby cells sit together: a view
 reads only the chunks it covers. Run it again now and then for newer data. The key is yours: keep it to yourself.
 
+## Weather satellites
+
+`--sky` shows the weather satellites' pictures of the Earth from NASA's
+[GIBS](https://nasa-gibs.github.io/gibs-api-docs/) (public domain, no key):
+
+| name | satellite | every | covers |
+|---|---|---|---|
+| `goes-east` | GOES-East GeoColor | 10 minutes, the last 3 hours | the Americas, the Atlantic |
+| `goes-west` | GOES-West GeoColor | 10 minutes, the last 3 hours | the Pacific, western North America |
+| `himawari` | Himawari visible | 10 minutes, the last 3 hours | Asia, Australia, the western Pacific |
+| `viirs` | VIIRS (NOAA-20) true color | daily, the last 2 weeks | the world |
+
+Without a name it takes the geostationary satellite over the view, else VIIRS. GeoColor is
+true color by day and infrared clouds with city lights by night. GIBS publishes the
+geostationary pictures 45 to 60 minutes after they're taken, so the newest is about an
+hour old.
+
+They follow the clock like the radar: the timeline marks when each picture was taken (a
+magenta ┃), `,` and `.` step from one to the next, space plays them, `<` and `>` play
+backward and forward, and `.` at the newest goes back to live. It's "weather satellites"
+in `L`, to start while running and turn off and on.
+
 ## Street-level photos
 
 `--streetview` shows street-level photos from [Mapillary](https://www.mapillary.com)

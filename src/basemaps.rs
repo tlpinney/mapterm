@@ -153,6 +153,7 @@ pub const LIVE: &[Live] = &[
     Live { key: "cells", label: "mobile cells", detail: "OpenCelliD, estimated" },
     Live { key: "mapillary", label: "street view", detail: "Mapillary photos: where, and click for one" },
     Live { key: "radar", label: "radar", detail: "rain and snow · R" },
+    Live { key: "sky", label: "weather satellites", detail: "GOES, Himawari or VIIRS pictures (NASA)" },
     Live { key: "alerts", label: "weather alerts", detail: "NWS warnings and watches" },
     Live { key: "quakes", label: "earthquakes", detail: "USGS" },
     Live { key: "fires", label: "wildfires", detail: "NIFC incidents and perimeters" },

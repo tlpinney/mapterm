@@ -8,6 +8,13 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Added
 
+- Weather satellites' pictures (`--sky [goes-east|goes-west|himawari|viirs]`, or "weather
+  satellites" in `L`) from NASA GIBS (public domain, no key): GOES-East, GOES-West or
+  Himawari every 10 minutes for the last three hours, VIIRS true color daily for the last
+  two weeks; the one over the view unless named. They follow the clock like the radar: the
+  timeline marks when each picture was taken, `,` and `.` step between them, space and
+  `<` `>` play. `mapterm::gibs`.
+
 - Street-level photos (`--streetview`) from Mapillary (CC BY-SA 4.0): click the map where
   nothing else is and the panel shows the nearest photo within 50 m (as an image where the
   terminal shows them), when and which way it was taken, who took it and its Mapillary page;
