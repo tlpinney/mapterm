@@ -109,6 +109,15 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 aisstream.io: AISSTREAM_API_KEY or --ais-key-cmd). Arrows along the
                 course colored by kind (cargo, tanker, passenger, fishing, pleasure, tug);
                 streamed for the area in view from zoom 7; click or Tab for details
+  --scenes [optical|sentinel2|landsat|sentinel1|all]
+                image history: every Sentinel-2 and Landsat image (optical, the default) or
+                Sentinel-1 radar image of the view's center over the last year, each by
+                itself, from Microsoft Planetary Computer (free, no key), from zoom 8. The
+                timeline marks when each was taken (bright: clear, dim: cloudy); , and .
+                step from one to the next, starting at the newest clear one. It looks
+                again when the view moves on
+  --scenes-cloud PERCENT
+                the cloudiest image --scenes keeps (default 60; 100 keeps them all)
   --sky [goes-east|goes-west|himawari|viirs]
                 weather satellites' pictures over the map from NASA GIBS (public domain,
                 no key): GOES-East, GOES-West or Himawari every 10 minutes for the last
@@ -334,6 +343,10 @@ struct Args {
     /// --sky [NAME]: weather satellites' pictures from NASA GIBS (None inside: the one over
     /// the view).
     sky: Option<Option<mapterm::gibs::Sky>>,
+    /// --scenes [SET]: each satellite image of the view's center over the last year.
+    scenes: Option<Vec<mapterm::scenes::Mission>>,
+    /// --scenes-cloud: the cloudiest image kept, percent.
+    scenes_cloud: f64,
     /// --sondes: live weather balloons from SondeHub.
     sondes: bool,
     /// --nasa-balloons: NASA's scientific balloons; `all`: past flights too.
@@ -435,6 +448,8 @@ fn args() -> Result<Args> {
         ais: false,
         radar: false,
         sky: None,
+        scenes: None,
+        scenes_cloud: 60.0,
         sondes: false,
         nasa: None,
         towers: false,
@@ -639,6 +654,12 @@ fn args() -> Result<Args> {
             }
             "--opencellid-key-cmd" => a.opencellid_key_cmd = Some(it.next().context("--opencellid-key-cmd CMD")?),
             "--radar" => a.radar = true,
+            "--scenes" | "--image-history" => {
+                // Which satellites is optional: take the next argument only if it names a set.
+                let name = it.next_if(|n| mapterm::scenes::named(n).is_some());
+                a.scenes = Some(name.and_then(|n| mapterm::scenes::named(&n)).unwrap_or(mapterm::scenes::named("optical").expect("a set")).to_vec());
+            }
+            "--scenes-cloud" => a.scenes_cloud = it.next().context("--scenes-cloud PERCENT")?.parse().context("--scenes-cloud PERCENT")?,
             "--sky" => {
                 // The satellite is optional: take the next argument only if it names one.
                 let name = it.next_if(|n| mapterm::gibs::Sky::named(n).is_some());
@@ -1807,18 +1828,14 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect, on: HelpOn) {
 }
 
 /// Whether the timeline shows: with radar that has scans (and isn't hidden), or alerts.
-fn timeline_on(radar: &Option<mapterm::timelayer::TimeRaster>, sky: &Option<mapterm::timelayer::TimeRaster>, alerts: bool) -> bool {
-    alerts || [radar, sky].iter().any(|t| t.as_ref().is_some_and(|r| !r.is_off() && !r.frames().is_empty()))
+fn timeline_on(layers: [&Option<mapterm::timelayer::TimeRaster>; 3], alerts: bool) -> bool {
+    alerts || layers.iter().any(|t| t.as_ref().is_some_and(|r| !r.is_off() && !r.frames().is_empty()))
 }
 
-/// The time layer the playback keys step through: the radar while it has scans, else the
-/// satellite pictures.
-fn time_driver<'a>(
-    radar: &'a Option<mapterm::timelayer::TimeRaster>,
-    sky: &'a Option<mapterm::timelayer::TimeRaster>,
-) -> Option<&'a mapterm::timelayer::TimeRaster> {
-    let has = |t: &&mapterm::timelayer::TimeRaster| !t.is_off() && !t.frames().is_empty();
-    radar.as_ref().filter(has).or(sky.as_ref().filter(has))
+/// The time layer the playback keys step through: the first of `layers` (radar, image
+/// history, weather satellites) that's on and has frames.
+fn time_driver(layers: [&Option<mapterm::timelayer::TimeRaster>; 3]) -> Option<&mapterm::timelayer::TimeRaster> {
+    layers.into_iter().find_map(|t| t.as_ref().filter(|r| !r.is_off() && !r.frames().is_empty()))
 }
 
 /// mapterm's mark, as on mapterm.com: "mt" in braille (⠍⠞) and the name, "map" amber and
@@ -3543,6 +3560,7 @@ const STARTABLE: &[(&str, &str)] = &[
     ("traffic", "--traffic"),
     ("radar", "--radar"),
     ("sky", "--sky"),
+    ("scenes", "--scenes"),
     ("satellites", "--sats"),
     ("ships", "--ais"),
     ("outages", "--outages"),
@@ -4615,7 +4633,7 @@ async fn main() -> Result<()> {
     // Raster drawing: real images with kitty graphics, else cell background colors.
     let has_raster = map.sources().any(|(_, s)| matches!(s, MapSource::Raster(_)));
     // Imagery picked later (b, m) turns it on then.
-    let mut kitty = (has_raster || a.radar || a.sky.is_some()) && mapterm::kitty::supported();
+    let mut kitty = (has_raster || a.radar || a.sky.is_some() || a.scenes.is_some()) && mapterm::kitty::supported();
     // Experimental pixel mode: fills and lines as an image, labels as text (MAPTERM_PIXELS=1).
     let pixels_on = std::env::var("MAPTERM_PIXELS").is_ok_and(|v| !v.is_empty() && v != "0") && mapterm::kitty::supported();
     // Tile images placed last frame, to take down the ones that left the view.
@@ -4890,6 +4908,15 @@ async fn main() -> Result<()> {
     let mut sky_kind: Option<mapterm::gibs::Sky> = a.sky.flatten();
     let mut sky_newest = 0.0f64;
     let mut sky_bucket = Bucket::new(120);
+    // --scenes: the images of the view's center as frames on the clock, the images, where
+    // they were searched for, whether a search is out, and its answers.
+    let mut scenes = a.scenes.as_ref().map(|_| mapterm::timelayer::TimeRaster::new("scenes", 1.0));
+    let mut scene_list: Vec<mapterm::scenes::Scene> = Vec::new();
+    let mut scenes_at: Option<(f64, f64)> = None;
+    let mut scenes_asking = false;
+    // Where the view's center was last frame, and since when it's been there.
+    let mut scenes_still: ((f64, f64), Instant) = ((f64::NAN, f64::NAN), Instant::now());
+    let (scenetx, mut scenerx) = mpsc::unbounded_channel::<(f64, f64, Result<Vec<mapterm::scenes::Scene>>)>();
     let (rvtx, mut rvrx) = mpsc::unbounded_channel::<Result<mapterm::rainviewer::Scans>>();
     if a.radar {
         spawn_radar(rvtx.clone());
@@ -5152,6 +5179,7 @@ async fn main() -> Result<()> {
             "mapillary" => a.streetview,
             "radar" => radar.is_some(),
             "sky" => sky.is_some(),
+            "scenes" => scenes.is_some(),
             "alerts" => a.alerts,
             "quakes" => a.quakes.is_some(),
             "fires" => a.fires,
@@ -5232,6 +5260,34 @@ async fn main() -> Result<()> {
                 // one (for stepping); live, none.
                 let ahead = if clock.is_playing() {
                     r.frames().len()
+                } else if clock.is_live() {
+                    0
+                } else {
+                    1
+                };
+                r.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
+            }
+            // Image history: search when the view's center is somewhere new (15 km on) and has
+            // stayed put a moment, close enough in to show them; then the image for the clock.
+            if let Some(r) = scenes.as_mut() {
+                let here = (draw_cam.lon, draw_cam.lat);
+                if scenes_still.0.0.is_nan() || mapterm::mapillary::distance(scenes_still.0, here) >= 200.0 {
+                    scenes_still = (here, Instant::now());
+                }
+                let far = scenes_at.is_none_or(|at| mapterm::mapillary::distance(at, here) > 15_000.0);
+                if far && !scenes_asking && draw_cam.zoom >= mapterm::scenes::MIN_ZOOM as f64 - 1.0 && scenes_still.1.elapsed() > Duration::from_millis(800) {
+                    scenes_asking = true;
+                    scenes_at = Some(here);
+                    let (tx, missions, http) = (scenetx.clone(), a.scenes.clone().unwrap_or_default(), mapterm::source::http_client());
+                    let now = unix_now();
+                    note = Some((Instant::now(), "looking for satellite images of this spot…".into()));
+                    tokio::spawn(async move {
+                        let r = mapterm::scenes::search(&http, &missions, here.0, here.1, now - 365.0 * 86400.0, now).await;
+                        let _ = tx.send((here.0, here.1, r));
+                    });
+                }
+                let ahead = if clock.is_playing() {
+                    2
                 } else if clock.is_live() {
                     0
                 } else {
@@ -5433,7 +5489,7 @@ async fn main() -> Result<()> {
                 m.0 = overlays;
             }
             term.draw(|f| {
-                let tl_rows = if timeline_on(&radar, &sky, a.alerts) && f.area().height >= 12 { 2 } else { 0 };
+                let tl_rows = if timeline_on([&radar, &scenes, &sky], a.alerts) && f.area().height >= 12 { 2 } else { 0 };
                 let [main, tl, s] = Layout::vertical([Constraint::Min(1), Constraint::Length(tl_rows), Constraint::Length(status_rows)]).areas(f.area());
                 timeline_area = tl;
                 if tl_rows > 0 {
@@ -5441,7 +5497,8 @@ async fn main() -> Result<()> {
                     // now (alerts alone, an hour back to half a day ahead).
                     let now = unix_now();
                     if !timeline_moved {
-                        match (radar.as_ref().and_then(|r| r.span()), sky.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span())) {
+                        let images = scenes.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span());
+                        match (radar.as_ref().and_then(|r| r.span()), images.or(sky.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span()))) {
                             (Some((start, _)), _) => timeline.set_span(start, now + 900.0),
                             // The pictures' span, with room past the newest.
                             (None, Some((start, stop))) => timeline.set_span(start, (stop + (stop - start) * 0.08).max(now + (stop - start) * 0.05)),
@@ -5449,6 +5506,13 @@ async fn main() -> Result<()> {
                         }
                     }
                     timeline.clear_highlights();
+                    // When each image was taken, brighter the clearer.
+                    if scenes.as_ref().is_some_and(|r| !r.is_off()) {
+                        for s in &scene_list {
+                            let (r, g, b) = mapterm::scenes::mark_rgb(s);
+                            timeline.mark(s.time, Color::Rgb(r, g, b));
+                        }
+                    }
                     // When each satellite picture was taken.
                     if let Some(r) = sky.as_ref().filter(|r| !r.is_off()) {
                         for f in r.frames().all() {
@@ -5859,6 +5923,19 @@ async fn main() -> Result<()> {
                     let (badge, color) = timeline.badge(&clock);
                     let when = if clock.is_live() { String::new() } else { format!(" · {} ago", mapterm::sources::span((unix_now() - clock.time()).max(0.0))) };
                     spans.insert(0, Span::styled(format!(" {badge}{when}"), TStyle::new().fg(color).add_modifier(ratatui::style::Modifier::BOLD)));
+                }
+                if let Some(r) = scenes.as_ref().filter(|r| !r.is_off()) {
+                    let shown = r.shown_time().and_then(|t| scene_list.iter().find(|s| s.time == t));
+                    let text = match shown {
+                        Some(s) => {
+                            let cloud = s.cloud.map_or(String::new(), |c| format!(" · {c:.0}% cloud"));
+                            format!("▣ {} {}{cloud} ", s.label(), mapterm::gibs::day(s.time))
+                        }
+                        None if scenes_asking => "▣ searching… ".into(),
+                        None if draw_cam.zoom < mapterm::scenes::MIN_ZOOM as f64 => format!("▣ zoom to {} ", mapterm::scenes::MIN_ZOOM),
+                        None => format!("▣ {} images ", scene_list.len()),
+                    };
+                    spans.push(Span::styled(text, dim));
                 }
                 if let (Some(r), Some(kind)) = (sky.as_ref().filter(|r| !r.is_off()), sky_kind) {
                     let when = r.shown_time().map_or("…".to_string(), |t| {
@@ -6350,7 +6427,7 @@ async fn main() -> Result<()> {
                     held_back = true;
                     continue;
                 }
-                if sky.as_ref().is_some_and(|r| r.owns(&req.source)) && !sky_bucket.take() {
+                if (sky.as_ref().is_some_and(|r| r.owns(&req.source)) || scenes.as_ref().is_some_and(|r| r.owns(&req.source))) && !sky_bucket.take() {
                     held_back = true;
                     continue;
                 }
@@ -6911,6 +6988,11 @@ async fn main() -> Result<()> {
                                     add_traffic(&mut map)?;
                                     spawn_traffic(traffictx.clone());
                                 }
+                                "scenes" => {
+                                    a.scenes = Some(mapterm::scenes::named("optical").expect("a set").to_vec());
+                                    scenes = Some(mapterm::timelayer::TimeRaster::new("scenes", 1.0));
+                                    scenes_at = None;
+                                }
                                 "sky" => {
                                     a.sky = Some(None);
                                     sky = Some(mapterm::timelayer::TimeRaster::new("sky", 0.8));
@@ -6968,6 +7050,15 @@ async fn main() -> Result<()> {
                                 note = Some((Instant::now(), format!("started {}", mapterm::basemaps::LIVE[i].label)));
                             }
                             Err(e) => note = Some((Instant::now(), format!("{}: {e:#}", mapterm::basemaps::LIVE[i].label))),
+                        }
+                    }
+                    Row::Live(i) if mapterm::basemaps::LIVE[i].key == "scenes" => {
+                        if let Some(r) = scenes.as_mut() {
+                            let off = !r.is_off();
+                            r.set_off(&mut map, off);
+                            if off && radar.as_ref().is_none_or(|r| r.is_off()) {
+                                clock.go_live(unix_now());
+                            }
                         }
                     }
                     Row::Live(i) if mapterm::basemaps::LIVE[i].key == "sky" => {
@@ -7430,6 +7521,39 @@ async fn main() -> Result<()> {
                             launch_sites = v;
                         }
                         Err(e) => note = Some((Instant::now(), format!("launch sites: {e:#}"))),
+                    }
+                }
+                Some((lon, lat, r)) = scenerx.recv() => {
+                    scenes_asking = false;
+                    match r {
+                        Ok(mut list) => {
+                            let found = list.len();
+                            list.retain(|s| s.cloud.is_none_or(|c| c <= a.scenes_cloud));
+                            dlog(|| format!("scenes: {found} images of {lat:.3},{lon:.3}, {} clear enough", list.len()));
+                            status.entry("scenes").or_default().ok(unix_now(), Some(list.len()));
+                            let frames: Vec<(f64, Arc<mapterm::raster::RasterSource>)> = list.iter().filter_map(|s| Some((s.time, s.source().ok()?))).collect();
+                            if let Some(r) = scenes.as_mut() {
+                                // The newest stays up until now.
+                                let last_for = list.last().map_or(86400.0, |s| (unix_now() - s.time).max(0.0) + 86400.0);
+                                let before = under(&map, MOVING);
+                                r.set_frames(&mut map, frames, last_for, before.as_deref())?;
+                            }
+                            // Start at the newest clear one (live, the newest is often cloud).
+                            if clock.is_live()
+                                && let Some(s) = list.iter().rev().find(|s| s.cloud.is_some_and(|c| c < 10.0))
+                            {
+                                clock.seek(s.time);
+                            }
+                            let left = found - list.len();
+                            let cloudy = if left > 0 { format!(" ({left} cloudier left out)") } else { String::new() };
+                            note = Some((Instant::now(), format!("{} satellite images of this spot in the last year{cloudy} · , and . step through them", list.len())));
+                            scene_list = list;
+                        }
+                        Err(e) => {
+                            status.entry("scenes").or_default().fail(unix_now(), format!("{e:#}"));
+                            note = Some((Instant::now(), format!("{e:#}")));
+                            scenes_at = None;
+                        }
                     }
                 }
                 Some((w, r)) = walkrx.recv() => {
@@ -8113,9 +8237,9 @@ async fn main() -> Result<()> {
                                         let by = ["orbit", "country", "mission"][sat_color as usize];
                                         note = Some((Instant::now(), format!("satellites colored by {by}")));
                                     }
-                                    KeyCode::Char(' ') if time_driver(&radar, &sky).is_some() => {
-                                        let r = time_driver(&radar, &sky).expect("checked");
-                                        let what = if r.owns_id("sky") { "pictures" } else { "radar" };
+                                    KeyCode::Char(' ') if time_driver([&radar, &scenes, &sky]).is_some() => {
+                                        let r = time_driver([&radar, &scenes, &sky]).expect("checked");
+                                        let what = if r.owns_id("radar") { "radar" } else { "images" };
                                         let span = r.span();
                                         if clock.is_playing() {
                                             clock.pause();
@@ -8127,8 +8251,8 @@ async fn main() -> Result<()> {
                                             note = Some((Instant::now(), format!("{what} playing · space pauses")));
                                         }
                                     }
-                                    KeyCode::Char(c @ (',' | '.')) if time_driver(&radar, &sky).is_some() => {
-                                        let r = time_driver(&radar, &sky).expect("checked");
+                                    KeyCode::Char(c @ (',' | '.')) if time_driver([&radar, &scenes, &sky]).is_some() => {
+                                        let r = time_driver([&radar, &scenes, &sky]).expect("checked");
                                         // From the clock's frame, not the one on screen, which waits
                                         // for its tiles: quick presses each count.
                                         let last = r.frames().all().last().map(|f| f.start);
@@ -8141,10 +8265,10 @@ async fn main() -> Result<()> {
                                             clock.seek(t);
                                         }
                                     }
-                                    KeyCode::Char(c @ ('<' | '>')) if time_driver(&radar, &sky).is_some() => {
+                                    KeyCode::Char(c @ ('<' | '>')) if time_driver([&radar, &scenes, &sky]).is_some() => {
                                         // Play backward or forward (Cesium's reverse button).
                                         let back = c == '<';
-                                        if let Some((start, stop)) = time_driver(&radar, &sky).and_then(|r| r.span()) {
+                                        if let Some((start, stop)) = time_driver([&radar, &scenes, &sky]).and_then(|r| r.span()) {
                                             let speed = SPEEDS[speed_i] * ((stop - start) / 7200.0).max(1.0) * if back { -1.0 } else { 1.0 };
                                             if clock.is_live() {
                                                 clock.seek(stop);
@@ -8153,7 +8277,7 @@ async fn main() -> Result<()> {
                                             note = Some((Instant::now(), format!("playing {} · space pauses", if back { "backward" } else { "forward" })));
                                         }
                                     }
-                                    KeyCode::Char(c @ ('[' | ']')) if radar.is_some() || sky.is_some() => {
+                                    KeyCode::Char(c @ ('[' | ']')) if radar.is_some() || sky.is_some() || scenes.is_some() => {
                                         // Slower or faster (Cesium's shuttle ring).
                                         speed_i = if c == '[' { speed_i.saturating_sub(1) } else { (speed_i + 1).min(SPEEDS.len() - 1) };
                                         clock.set_speed(SPEEDS[speed_i]);

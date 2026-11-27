@@ -8,6 +8,15 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Added
 
+- Image history (`--scenes [optical|sentinel2|landsat|sentinel1|all]`, or "image history"
+  in `L`): every Sentinel-2 and Landsat image (or Sentinel-1 radar image) of the view's
+  center over the last year, each by itself with its date, found in Microsoft Planetary
+  Computer's catalogue (free, no key) and shown from zoom 8. The timeline marks when each
+  was taken (bright when clear, dim when cloudy), `,` and `.` step from one to the next,
+  and it opens on the newest clear one; images cloudier than `--scenes-cloud` (60%) are
+  left out. It searches again when the view moves on. The timeline's marks are new:
+  the weather satellites' pictures get them too. `mapterm::scenes`.
+
 - Weather satellites' pictures (`--sky [goes-east|goes-west|himawari|viirs]`, or "weather
   satellites" in `L`) from NASA GIBS (public domain, no key): GOES-East, GOES-West or
   Himawari every 10 minutes for the last three hours, VIIRS true color daily for the last

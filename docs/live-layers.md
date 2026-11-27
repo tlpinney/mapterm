@@ -162,6 +162,24 @@ each (OpenCelliD allows two downloads a day), and keeps them in
 `~/.cache/mapterm/opencellid` as GeoParquet sorted so nearby cells sit together: a view
 reads only the chunks it covers. Run it again now and then for newer data. The key is yours: keep it to yourself.
 
+## Image history
+
+`--scenes` finds every satellite image of the view's center taken in the last year and
+shows them one at a time, each with its date: Sentinel-2 (10 m, about every 5 days) and
+Landsat 8/9 (30 m, every 8 days together) by default (`optical`), or `sentinel1` for
+Sentinel-1 radar, which sees through clouds and at night, or `all`. They come from
+[Microsoft Planetary Computer](https://planetarycomputer.microsoft.com)'s catalogue (free,
+no key), which renders each image as map tiles, from zoom 8.
+
+The timeline marks when each image was taken, bright when clear and dim when cloudy;
+`,` and `.` step from one image to the next, space plays them, and it opens on the newest
+clear image. Images more than 60% cloudy are left out (`--scenes-cloud 100` keeps them
+all). The status line says which satellite took the one shown, when, and how cloudy it
+was. Move the view more than 15 km and it searches again. It's "image history" in `L`.
+
+Unlike `--raster sentinel2`, a mosaic that blends the newest clear images together, each
+image here is one pass of one satellite on one day.
+
 ## Weather satellites
 
 `--sky` shows the weather satellites' pictures of the Earth from NASA's

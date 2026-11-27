@@ -163,6 +163,11 @@ pub fn day(t: f64) -> String {
     format!("{mon} {}", date[8..].trim_start_matches('0'))
 }
 
+/// `t` (Unix seconds) as a UTC date, `2026-11-26`.
+pub fn day_iso(t: f64) -> String {
+    civil(t).0
+}
+
 /// `t` (Unix seconds) as a UTC date, hour and minute.
 fn civil(t: f64) -> (String, i64, i64) {
     let days = (t / 86400.0).floor() as i64;
