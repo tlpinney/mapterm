@@ -1711,6 +1711,7 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("S", "sessions: open one, or save this view"),
                 ("B", "places: fly to one, or save this spot"),
                 ("F", "features: fly to a named feature of the data and plugin layers"),
+                ("{ }", "the previous or next one, in a one-at-a-time layer (flights)"),
                 ("w", "walk mode, from a street-level photo (WASD, Q/E)"),
             ],
         ),
@@ -4048,6 +4049,180 @@ enum Show {
     Group(String),
 }
 
+/// West, south, east, north.
+type Bounds = (f64, f64, f64, f64);
+
+/// A one-at-a-time layer's groups, each once (its first named feature's name and bounds), in
+/// time order where they say when (`launched`, `date`, `time`), else as listed.
+fn plugin_groups(doc: &serde_json::Value) -> Vec<(String, String, Option<Bounds>)> {
+    let mut out: Vec<(String, String, Option<Bounds>, String)> = Vec::new();
+    for f in doc["features"].as_array().into_iter().flatten() {
+        let Some(name) = f["properties"]["name"].as_str() else { continue };
+        let g = group_of(f);
+        if out.iter().any(|(x, ..)| *x == g) {
+            continue;
+        }
+        let p = &f["properties"];
+        let when = ["launched", "date", "time"].iter().find_map(|k| p[*k].as_str()).unwrap_or("").to_string();
+        let (_, b) = json_feature_entry(f, "");
+        out.push((g, name.to_string(), b, when));
+    }
+    // Stable: those without a time keep their order.
+    out.sort_by(|a, b| a.3.cmp(&b.3));
+    out.into_iter().map(|(g, n, b, _)| (g, n, b)).collect()
+}
+
+/// The plugin feature drawn nearest `dot` (within `within` dots): a line by its nearest
+/// segment, anything else by its points; with its plugin's title (from `titles`).
+fn plugin_near(docs: &[Option<serde_json::Value>], show: &[Show], titles: &[String], vp: &Viewport, dot: (f64, f64), within: f64) -> Option<PluginHit> {
+    // Rows are twice as tall as columns in dots: count them half.
+    let d2 = |a: (f64, f64)| ((a.0 - dot.0).powi(2) + ((a.1 - dot.1) / 2.0).powi(2)).sqrt();
+    let seg = |a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = dx * dx + dy * dy;
+        let t = if len == 0.0 { 0.0 } else { (((dot.0 - a.0) * dx + (dot.1 - a.1) * dy) / len).clamp(0.0, 1.0) };
+        (d2((a.0 + t * dx, a.1 + t * dy)), t)
+    };
+    let mut best: Option<(f64, PluginHit)> = None;
+    for (i, doc) in docs.iter().enumerate() {
+        let Some(doc) = doc else { continue };
+        for f in doc["features"].as_array().into_iter().flatten() {
+            let shown = match show.get(i) {
+                Some(Show::None) => false,
+                Some(Show::Group(g)) => group_of(f) == *g,
+                _ => true,
+            };
+            if !shown {
+                continue;
+            }
+            // Every run of coordinates in the geometry: a line's segments, or points.
+            fn runs(v: &serde_json::Value, out: &mut Vec<Vec<(f64, f64)>>) {
+                match v.as_array() {
+                    Some(a) if a.len() >= 2 && a[0].is_number() => out.push(vec![(a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0))]),
+                    Some(a) if a.first().is_some_and(|x| x.as_array().is_some_and(|y| y.first().is_some_and(serde_json::Value::is_number))) => {
+                        out.push(a.iter().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect());
+                    }
+                    Some(a) => a.iter().for_each(|x| runs(x, out)),
+                    None => {}
+                }
+            }
+            let mut rs = Vec::new();
+            runs(&f["geometry"]["coordinates"], &mut rs);
+            let mut d = f64::MAX;
+            // Where on a line: the vertex starting the segment (counting all its lines'
+            // vertices in order) and how far along it.
+            let mut along: Option<(usize, f64)> = None;
+            let mut base = 0;
+            for r in &rs {
+                let pts: Vec<(f64, f64)> = r.iter().map(|&(lon, lat)| vp.dot_ll(lon, lat)).collect();
+                if pts.len() == 1 {
+                    d = d.min(d2(pts[0]));
+                }
+                for (k, w) in pts.windows(2).enumerate() {
+                    let (dd, t) = seg(w[0], w[1]);
+                    if dd < d {
+                        d = dd;
+                        along = Some((base + k, t));
+                    }
+                }
+                base += pts.len();
+            }
+            // Points (named ends) win a tie with the line under them.
+            let d = if f["geometry"]["type"] == "Point" { d - 0.5 } else { d };
+            if d <= within && best.as_ref().is_none_or(|b| d < b.0) {
+                best = Some((d, (titles.get(i).cloned().unwrap_or_default(), f.clone(), along)));
+            }
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+/// A plugin feature clicked: its layer's title, the feature, and on a line, where (the
+/// segment's first vertex and how far along it, 0 to 1).
+type PluginHit = (String, serde_json::Value, Option<(usize, f64)>);
+
+/// The panel for a plugin feature clicked: its name, then, clicked on a line whose
+/// `samples` property gives a value per vertex, the values there (between the two reports
+/// around the spot, interpolated), then its properties.
+fn draw_plugin_feature(f: &mut ratatui::Frame, area: Rect, layer: &str, feat: &serde_json::Value, along: Option<(usize, f64)>) {
+    use ratatui::style::Modifier;
+    use ratatui::widgets::{Borders, Wrap};
+    let dim = TStyle::new().fg(Color::DarkGray);
+    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(format!(" {layer} "));
+    let inner = block.inner(area);
+    f.render_widget(ratatui::widgets::Clear, area);
+    f.render_widget(block, area);
+    let p = &feat["properties"];
+    let name = p["name"].as_str().or(p["callsign"].as_str()).unwrap_or("feature");
+    let mut l = vec![Line::from(Span::styled(format!(" {name}"), TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc)).add_modifier(Modifier::BOLD)))];
+    let kind = feat["geometry"]["type"].as_str().unwrap_or("");
+    l.push(Line::from(Span::styled(format!(" {}", if kind.contains("Line") { "path" } else { "point" }), dim)));
+    l.push(Line::default());
+    let samples = &p["samples"];
+    if let (Some((k, t)), Some(cols)) = (along, samples.as_object()) {
+        let at = |name: &str, i: usize| samples[name].get(i).and_then(serde_json::Value::as_f64);
+        let (t0, t1) = (at("time", k), at("time", k + 1));
+        let key = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc));
+        match (t0, t1) {
+            (Some(a), Some(b)) => {
+                let when = a + (b - a) * t;
+                l.push(Line::from(Span::styled(" here (between two reports)", key.add_modifier(Modifier::BOLD))));
+                l.push(Line::from(vec![Span::styled(format!(" {:<15}", "time"), dim), Span::raw(format!("~{}", iso_utc(when)))]));
+                l.push(Line::from(Span::styled(format!("   reports {} and {}, {:.0} s apart", hms(a), hms(b), b - a), dim)));
+            }
+            _ => l.push(Line::from(Span::styled(" here", key.add_modifier(Modifier::BOLD)))),
+        }
+        for (name, _) in cols.iter().filter(|(n, _)| n.as_str() != "time") {
+            let (v, whole) = match (at(name, k), at(name, k + 1)) {
+                (Some(a), Some(b)) => (a + (b - a) * t, a.fract() == 0.0 && b.fract() == 0.0),
+                (Some(a), None) | (None, Some(a)) => (a, a.fract() == 0.0),
+                (None, None) => continue,
+            };
+            let text = if name.ends_with("_m") {
+                format!("~{v:.0} m ({:.2} km)", v / 1000.0)
+            } else if whole {
+                format!("~{v:.0}")
+            } else {
+                format!("~{v:.2}")
+            };
+            l.push(Line::from(vec![Span::styled(format!(" {:<15}", name.replace('_', " ")), dim), Span::raw(text)]));
+        }
+        l.push(Line::default());
+    }
+    for (k, v) in p.as_object().into_iter().flatten() {
+        // Plumbing, not facts.
+        if matches!(k.as_str(), "name" | "group" | "bbox" | "kind" | "samples") {
+            continue;
+        }
+        let text = match v {
+            serde_json::Value::Null => continue,
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) if k.ends_with("_m") => n.as_f64().map_or_else(|| n.to_string(), |m| format!("{m:.0} m ({:.1} km)", m / 1000.0)),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Array(a) if a.len() == 2 && a.iter().all(serde_json::Value::is_number) => {
+                format!("{:.4}, {:.4}", a[1].as_f64().unwrap_or(0.0), a[0].as_f64().unwrap_or(0.0))
+            }
+            other => other.to_string(),
+        };
+        l.push(Line::from(vec![Span::styled(format!(" {:<15}", k.replace('_', " ")), dim), Span::raw(text)]));
+    }
+    l.push(Line::default());
+    l.push(Line::from(Span::styled(" esc close", dim)));
+    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
+}
+
+/// Unix seconds as `2025-08-01 14:32:10 UTC`.
+fn iso_utc(t: f64) -> String {
+    let d = mapterm::gibs::day_iso(t);
+    format!("{d} {} UTC", hms(t))
+}
+
+/// Unix seconds as `14:32:10` UTC.
+fn hms(t: f64) -> String {
+    let s = t.rem_euclid(86400.0) as i64;
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
 /// A feature's group: its `group` property, else its id, else its name.
 fn group_of(f: &serde_json::Value) -> String {
     let p = &f["properties"];
@@ -5281,6 +5456,8 @@ async fn main() -> Result<()> {
     let mut plugin_show: Vec<Show> = Vec::new();
     // Which plugins' layers are one at a time (their --describe says).
     let mut plugin_single: Vec<bool> = Vec::new();
+    // A plugin feature clicked: its layer's title and the feature.
+    let mut selected_plugin: Option<PluginHit> = None;
     // Where the terminal shows images, each plugin's lines and outlines as image tiles.
     let mut plugin_tiles: Vec<Option<Arc<mapterm::areas::AreaTiles>>> = Vec::new();
     let mut plugin_colors: Vec<Color> = Vec::new();
@@ -5840,7 +6017,7 @@ async fn main() -> Result<()> {
                 let gauge = selected_gauge.as_deref().and_then(|id| gauges.iter().find(|g| g.lid == id));
                 let site = selected_site.as_deref().and_then(|id| launch_sites.iter().find(|s| s.id == id));
                 let panel_w =
-                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || quake.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !selected_cells.is_empty() || !photos.is_empty() {
+                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || quake.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !selected_cells.is_empty() || !photos.is_empty() || selected_plugin.is_some() {
                         // Walking, the photo takes more of the screen.
                         if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
@@ -5931,6 +6108,10 @@ async fn main() -> Result<()> {
                     }
                     _ if !selected_cells.is_empty() => {
                         draw_cells(f, panel, &selected_cells, unix_now());
+                        Vec::new()
+                    }
+                    _ if let Some((layer, feat, along)) = selected_plugin.as_ref() => {
+                        draw_plugin_feature(f, panel, layer, feat, *along);
                         Vec::new()
                     }
                     _ if let Some(s) = site => {
@@ -7847,7 +8028,7 @@ async fn main() -> Result<()> {
                             if info.one_at_a_time && let Some(s) = plugin_show.get_mut(i) {
                                 *s = Show::None;
                                 plugin_single[i] = true;
-                                note = Some((Instant::now(), format!("{}: one at a time · F picks one", info.title)));
+                                note = Some((Instant::now(), format!("{}: one at a time · F picks one, {{ }} step", info.title)));
                             }
                             if let Some(t) = plugin_titles.get_mut(i) {
                                 *t = info.title;
@@ -8691,6 +8872,7 @@ async fn main() -> Result<()> {
                                     }
                                     KeyCode::Esc if selected_site.is_some() && !inspect => selected_site = None,
                                     KeyCode::Esc if !selected_cells.is_empty() && !inspect => selected_cells.clear(),
+                                    KeyCode::Esc if selected_plugin.is_some() && !inspect => selected_plugin = None,
                                     KeyCode::Esc if !photos.is_empty() && !inspect => {
                                         (photos, photo_img) = (Vec::new(), None);
                                         walking = false;
@@ -8862,6 +9044,40 @@ async fn main() -> Result<()> {
                                     // S: save what's shown as a named session (the one opened, by default).
                                     // B: saved places, to fly to one or save this spot (the pointer's,
                                     // else the center).
+                                    // { and }: the previous or next one of a one-at-a-time plugin layer
+                                    // (balloon flights, in launch order).
+                                    KeyCode::Char(c @ ('{' | '}')) if plugin_single.iter().any(|x| *x) => {
+                                        if let Some(p) = plugin_single.iter().position(|x| *x)
+                                            && let Some(Some(doc)) = plugin_docs.get(p)
+                                        {
+                                            let list = plugin_groups(doc);
+                                            if !list.is_empty() {
+                                                let n = list.len();
+                                                let at = match &plugin_show[p] {
+                                                    Show::Group(g) => list.iter().position(|(x, ..)| x == g),
+                                                    _ => None,
+                                                };
+                                                let next = match (at, c == '}') {
+                                                    (Some(i), true) => (i + 1) % n,
+                                                    (Some(i), false) => (i + n - 1) % n,
+                                                    (None, true) => 0,
+                                                    (None, false) => n - 1,
+                                                };
+                                                let (group, name, b) = list[next].clone();
+                                                plugin_show[p] = Show::Group(group);
+                                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_tiles, &plugin_colors) {
+                                                    note = Some((Instant::now(), format!("{e:#}")));
+                                                } else {
+                                                    note = Some((Instant::now(), format!("◆ {name} · {} of {n} · {{ }} step", next + 1)));
+                                                }
+                                                if let Some(b) = b {
+                                                    follow = false;
+                                                    let (lon, lat, z) = mapterm::geojson::fit(b, map_area.width.max(20), map_area.height.max(10), 14.0);
+                                                    ctl.fly_to(Camera::new(lon, lat, z));
+                                                }
+                                            }
+                                        }
+                                    }
                                     // F: the named features of the data and plugin layers, to fly to.
                                     KeyCode::Char('F') => {
                                         finder = None;
@@ -9101,7 +9317,7 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.quakes.is_some() || a.fires || a.floods || a.tfrs || a.closures || a.cells || a.streetview {
+                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.quakes.is_some() || a.fires || a.floods || a.tfrs || a.closures || a.cells || a.streetview || !a.plugins.is_empty() {
                                         // A click on (or next to) an aircraft, else a balloon, else a
                                         // ship, selects it.
                                         let vp = Viewport::new(&last_cam, map_area);
@@ -9259,6 +9475,9 @@ async fn main() -> Result<()> {
                                             || selected_closure.is_some()
                                             || selected_site.is_some()
                                             || !selected_cells.is_empty();
+                                        // A plugin's feature drawn there (a balloon flight's path or end).
+                                        selected_plugin = if picked { None } else { plugin_near(&plugin_docs, &plugin_show, &plugin_titles, &vp, dot, 6.0) };
+                                        let picked = picked || selected_plugin.is_some();
                                         if let Some(token) = mapillary_token.clone().filter(|_| !picked && !photos_asking && !off("mapillary")) {
                                             photos_asking = true;
                                             (photos, photo_at, photo_img) = (Vec::new(), 0, None);
