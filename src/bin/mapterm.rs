@@ -1712,6 +1712,7 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("B", "places: fly to one, or save this spot"),
                 ("F", "features: fly to a named feature of the data and plugin layers"),
                 ("m", "mouse on or off (off: the terminal selects text and scrolls)"),
+                ("1 2", "tabs: the map, a plugin's view of the picked feature (telemetry)"),
                 ("{ }", "the previous or next one, in a one-at-a-time layer (flights)"),
                 ("T", "how a plugin layer is drawn: its variants, then two side by side (tracks)"),
                 ("w", "walk mode, from a street-level photo (WASD, Q/E)"),
@@ -4371,11 +4372,201 @@ fn json_feature_entry(f: &serde_json::Value, layer: &str) -> (String, Option<(f6
     (detail.join(" · "), bbox)
 }
 
+/// A plugin view asked for: the plugin, the view, the feature group, the variants shown, and
+/// the image's size in pixels.
+type ViewKey = (usize, String, String, Option<String>, u32, u32);
+
+/// A plugin view drawn: its PNG and what the plugin says about it (where the plot and each
+/// strip are, in pixels, and the data drawn).
+type ViewDone = (ViewKey, Result<(Vec<u8>, serde_json::Value)>);
+
+/// The kitty image of a plugin's view (the telemetry tab).
+const VIEW_IMAGE: u32 = 4_000_000_008;
+
+/// Ask plugin program `prog` to draw view `key` (in the background) and send what it gives.
+fn spawn_view(prog: String, key: ViewKey, tx: mpsc::UnboundedSender<ViewDone>) {
+    tokio::spawn(async move {
+        let out = std::env::temp_dir().join(format!("mapterm-view-{}.png", std::process::id()));
+        let (_, name, group, variant, w, h) = &key;
+        let size = format!("{w}x{h}");
+        let out_s = out.to_string_lossy().to_string();
+        let mut args = vec!["view", name.as_str(), "--group", group.as_str(), "--size", size.as_str(), "--out", out_s.as_str()];
+        if let Some(v) = variant {
+            args.extend(["--variant", v.as_str()]);
+        }
+        let r = async {
+            let o = tokio::process::Command::new(&prog)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .with_context(|| format!("running {prog}"))?;
+            if !o.status.success() {
+                bail!("{}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("the view failed"));
+            }
+            let layout: serde_json::Value = serde_json::from_slice(&o.stdout).context("the view's layout isn't JSON")?;
+            let png = std::fs::read(&out).context("reading the view's image")?;
+            let _ = std::fs::remove_file(&out);
+            Ok((png, layout))
+        }
+        .await;
+        let _ = tx.send((key, r));
+    });
+}
+
+/// A line's value at time `t` (its times and values as a view prints them), interpolated
+/// between the reports around it; None outside its times or where it has none.
+fn line_at(line: &serde_json::Value, t: f64) -> Option<f64> {
+    let times: Vec<f64> = line["times"].as_array()?.iter().filter_map(serde_json::Value::as_f64).collect();
+    let values = line["values"].as_array()?;
+    if times.is_empty() || t < times[0] || t > *times.last()? {
+        return None;
+    }
+    let i = times.partition_point(|x| *x <= t).saturating_sub(1).min(times.len().saturating_sub(2));
+    let (a, b) = (values.get(i)?.as_f64(), values.get(i + 1).and_then(serde_json::Value::as_f64));
+    let (ta, tb) = (times[i], times.get(i + 1).copied().unwrap_or(times[i]));
+    match (a, b) {
+        (Some(a), Some(b)) if tb > ta => Some(a + (b - a) * ((t - ta) / (tb - ta)).clamp(0.0, 1.0)),
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        _ => None,
+    }
+}
+
+/// Where on a path (its `samples` times, a value per vertex) time `t` falls: the vertex
+/// before it and how far on to the next.
+fn along_at(feat: &serde_json::Value, t: f64) -> Option<(usize, f64)> {
+    let times: Vec<f64> = feat["properties"]["samples"]["time"].as_array()?.iter().filter_map(serde_json::Value::as_f64).collect();
+    if times.len() < 2 {
+        return None;
+    }
+    let i = times.partition_point(|x| *x <= t).saturating_sub(1).min(times.len() - 2);
+    let (a, b) = (times[i], times[i + 1]);
+    Some((i, if b > a { ((t - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 }))
+}
+
+/// A plugin's view in `area` (the image is placed under it later): its title and the tabs,
+/// each strip's name and range, the time axis, and at `cursor` (a time) a line down the
+/// strips and a box of each line's value there. `cell_px`: a cell's size in pixels.
+fn draw_view(f: &mut ratatui::Frame, area: Rect, layout: Option<&serde_json::Value>, cursor: Option<f64>, cell_px: (f64, f64), tabs: &str, waiting: &str) {
+    use ratatui::style::Modifier;
+    let dim = TStyle::new().fg(Color::Rgb(0x8a, 0x91, 0x9c));
+    f.render_widget(ratatui::widgets::Clear, area);
+    let bar = Rect { height: 1, ..area };
+    let title = layout.and_then(|l| l["title"].as_str()).unwrap_or("");
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(tabs.to_string(), TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc)).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  {title}"), TStyle::new().add_modifier(Modifier::BOLD)),
+            Span::styled("   move: values there · click: mark it on the map · ← → step · 1 map", dim),
+        ])),
+        bar,
+    );
+    let Some(l) = layout else {
+        f.render_widget(Paragraph::new(Span::styled(format!(" {waiting}"), dim)), Rect { y: area.y + 2, height: 1, ..area });
+        return;
+    };
+    let img = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
+    let col_of = |px: f64| img.x + (px / cell_px.0).floor().clamp(0.0, (img.width.saturating_sub(1)) as f64) as u16;
+    let row_of = |py: f64| img.y + (py / cell_px.1).floor().clamp(0.0, (img.height.saturating_sub(1)) as f64) as u16;
+    let num = |v: f64| {
+        if v.abs() >= 100.0 {
+            format!("{v:.0}")
+        } else if v.abs() >= 10.0 {
+            format!("{v:.1}")
+        } else {
+            format!("{v:.2}")
+        }
+    };
+    let (x0, x1) = (l["x0"].as_f64().unwrap_or(0.0), l["x1"].as_f64().unwrap_or(1.0));
+    let (t0, t1) = (l["t0"].as_f64().unwrap_or(0.0), l["t1"].as_f64().unwrap_or(1.0));
+    let strips = l["strips"].as_array().cloned().unwrap_or_default();
+    let buf = f.buffer_mut();
+    for s in &strips {
+        let (top, bottom) = (s["top"].as_f64().unwrap_or(0.0), s["bottom"].as_f64().unwrap_or(0.0));
+        let name = format!("{} {}", s["name"].as_str().unwrap_or(""), s["unit"].as_str().unwrap_or(""));
+        let r = row_of(top).saturating_sub(1);
+        buf.set_string(col_of(x0), r, name.trim_end(), TStyle::new().add_modifier(Modifier::BOLD));
+        // The lines' colors and labels after the name, where there's more than one.
+        let lines = s["lines"].as_array().cloned().unwrap_or_default();
+        if lines.len() > 1 {
+            let mut c = col_of(x0) + name.trim_end().chars().count() as u16 + 2;
+            for ln in &lines {
+                let rgb = ln["rgb"]
+                    .as_array()
+                    .map(|a| (a[0].as_u64().unwrap_or(255) as u8, a[1].as_u64().unwrap_or(255) as u8, a[2].as_u64().unwrap_or(255) as u8))
+                    .unwrap_or((255, 255, 255));
+                let label = format!("━ {} ", ln["label"].as_str().unwrap_or(""));
+                buf.set_string(c, r, &label, TStyle::new().fg(Color::Rgb(rgb.0, rgb.1, rgb.2)));
+                c += label.chars().count() as u16;
+            }
+        }
+        if let (Some(mx), Some(mn)) = (s["max"].as_f64(), s["min"].as_f64()) {
+            let w = (x0 / cell_px.0).floor() as usize;
+            buf.set_string(img.x, row_of(top), format!("{:>w$}", num(mx), w = w.saturating_sub(1)), dim);
+            buf.set_string(img.x, row_of(bottom).saturating_sub(1), format!("{:>w$}", num(mn), w = w.saturating_sub(1)), dim);
+        }
+    }
+    // The time axis: a few labels along the bottom.
+    let ticks = ((img.width as f64 / 18.0).floor() as usize).clamp(2, 10);
+    let axis_row = img.y + img.height.saturating_sub(1);
+    for k in 0..=ticks {
+        let t = t0 + (t1 - t0) * k as f64 / ticks as f64;
+        let label = if t1 - t0 > 2.0 * 86400.0 {
+            format!("{} {}", mapterm::gibs::day(t), hms(t).get(..5).unwrap_or(""))
+        } else {
+            hms(t).get(..5).unwrap_or("").to_string()
+        };
+        let px = x0 + (x1 - x0) * k as f64 / ticks as f64;
+        let c = col_of(px).saturating_sub(label.chars().count() as u16 / 2);
+        buf.set_string(c.min(img.right().saturating_sub(label.chars().count() as u16)), axis_row, &label, dim);
+    }
+    buf.set_string(img.right().saturating_sub(4), axis_row.saturating_sub(1), "UTC", dim);
+    // The cursor: a line down each strip, and the values there in a box beside it.
+    let Some(t) = cursor.filter(|t| (t0..=t1).contains(t)) else { return };
+    let cx = col_of(x0 + (t - t0) / (t1 - t0).max(1e-9) * (x1 - x0));
+    let accent = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc));
+    for s in &strips {
+        let (top, bottom) = (row_of(s["top"].as_f64().unwrap_or(0.0)), row_of(s["bottom"].as_f64().unwrap_or(0.0)));
+        for r in top..=bottom {
+            buf[(cx, r)].set_symbol("│").set_style(accent);
+        }
+    }
+    let mut rows: Vec<Line> = vec![Line::from(Span::styled(format!(" {} ", iso_utc(t)), accent.add_modifier(Modifier::BOLD)))];
+    for s in &strips {
+        let lines = s["lines"].as_array().cloned().unwrap_or_default();
+        let unit = s["unit"].as_str().unwrap_or("");
+        let vals: Vec<String> = lines
+            .iter()
+            .filter_map(|ln| {
+                let v = line_at(ln, t)?;
+                Some(if lines.len() > 1 { format!("{} {}", num(v), ln["label"].as_str().unwrap_or("")) } else { num(v) })
+            })
+            .collect();
+        if !vals.is_empty() {
+            rows.push(Line::from(vec![
+                Span::styled(format!(" {:<11}", s["name"].as_str().unwrap_or("")), dim),
+                Span::raw(format!("{} {unit} ", vals.join(" · "))),
+            ]));
+        }
+    }
+    let w = rows.iter().map(|r| r.width() as u16).max().unwrap_or(10) + 2;
+    let h = rows.len() as u16 + 2;
+    let x = if cx + 2 + w < img.right() { cx + 2 } else { cx.saturating_sub(w + 1).max(img.x) };
+    let y = img.y + 1;
+    let pop = Rect { x, y, width: w.min(img.width), height: h.min(img.height) };
+    f.render_widget(ratatui::widgets::Clear, pop);
+    f.render_widget(Paragraph::new(rows).block(Block::bordered().border_style(accent)).style(TStyle::new().bg(Color::Rgb(0x16, 0x1a, 0x20))), pop);
+}
+
 /// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
 struct PluginInfo {
     title: String,
     /// Ways the layer can be drawn (its features' `variant`), the default first.
     variants: Vec<String>,
+    /// Views it draws of a feature (name, title): a tab each.
+    views: Vec<(String, String)>,
     /// The layer shown is one at a time: none until one is picked (F), then only it.
     one_at_a_time: bool,
     attribution: String,
@@ -4394,6 +4585,12 @@ impl PluginInfo {
         };
         Ok(PluginInfo {
             one_at_a_time: shown.is_some_and(|l| l["one_at_a_time"] == true),
+            views: v["views"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| Some((x["name"].as_str()?.to_string(), x["title"].as_str().unwrap_or("view").to_string())))
+                .collect(),
             variants: shown.and_then(|l| l["variants"].as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect(),
             title: v["title"].as_str().or(v["name"].as_str()).context("its --describe has no title")?.to_string(),
             attribution: v["attribution"].as_str().unwrap_or("").to_string(),
@@ -5539,6 +5736,18 @@ async fn main() -> Result<()> {
     // What the one-at-a-time layer shows, for the status line: the flight, which of how
     // many, and the variant.
     let mut plugin_badge: Option<String> = None;
+    // Each plugin's program and views; the tab shown (0: the map, 1: a plugin's view), the view
+    // drawn (and the one asked for), where it went on screen, and its cursor (a time, shared
+    // with the ◉ on the map).
+    let mut plugin_progs: Vec<String> = Vec::new();
+    let mut plugin_views: Vec<Vec<(String, String)>> = Vec::new();
+    let mut tab = 0usize;
+    let mut view_have: Option<(ViewKey, Vec<u8>, serde_json::Value)> = None;
+    let mut view_asking: Option<ViewKey> = None;
+    let mut view_placed: Option<(ViewKey, Rect)> = None;
+    let mut view_rect = Rect::default();
+    let mut view_cursor: Option<f64> = None;
+    let (viewtx, mut viewrx) = mpsc::unbounded_channel::<ViewDone>();
     // A plugin feature clicked: its layer's title and the feature.
     let mut selected_plugin: Option<PluginHit> = None;
     // Where the terminal shows images, each plugin's lines and outlines as image tiles.
@@ -5580,6 +5789,8 @@ async fn main() -> Result<()> {
         plugin_variants.push(Vec::new());
         plugin_variant.push(None);
         plugin_titles.push(name.clone());
+        plugin_progs.push(plugin_program(&name).unwrap_or_default());
+        plugin_views.push(Vec::new());
         spawn_plugin(i, name, layer, plugtx.clone());
     }
     let mut photos: Vec<mapterm::mapillary::Photo> = Vec::new();
@@ -6001,7 +6212,11 @@ async fn main() -> Result<()> {
                         let (x, y) = (ts.get(*k)?.as_f64()?, ts.get(*k + 1)?.as_f64()?);
                         Some(hms(x + (y - x) * t))
                     });
-                    overlays.push(Overlay::Marker { lon, lat, glyph: "◉".into(), style: st, label: when.map(|w| (format!(" {w} "), st)), priority: 104 });
+                    // Its time beside it where there's room; the spot itself always.
+                    overlays.push(Overlay::Marker { lon, lat, glyph: "◉".into(), style: st, label: None, priority: 105 });
+                    if let Some(w) = when {
+                        overlays.push(Overlay::Marker { lon, lat, glyph: "◉".into(), style: st, label: Some((format!(" {w} "), st)), priority: 104 });
+                    }
                 }
             }
             // The selected ship, the same way.
@@ -6062,6 +6277,22 @@ async fn main() -> Result<()> {
             }
             if let Some(m) = map.custom_layer_mut::<Markers>(OVERLAYS) {
                 m.0 = overlays;
+            }
+            // The view tab: ask its plugin for the picked feature's chart at the tab's size.
+            let view_want: Option<ViewKey> = (tab == 1 && view_rect.width > 0)
+                .then(|| {
+                    let p = plugin_views.iter().position(|v| !v.is_empty())?;
+                    let Show::Group(g) = plugin_show.get(p)? else { return None };
+                    let (w, h) = ((view_rect.width as f64 * cpx.0) as u32, (view_rect.height as f64 * cpx.1) as u32);
+                    Some((p, plugin_views[p][0].0.clone(), g.clone(), plugin_variant[p].clone(), w, h))
+                })
+                .flatten();
+            if let Some(want) = view_want.clone()
+                && view_have.as_ref().is_none_or(|(k, ..)| *k != want)
+                && view_asking.as_ref() != Some(&want)
+            {
+                view_asking = Some(want.clone());
+                spawn_view(plugin_progs[want.0].clone(), want, viewtx.clone());
             }
             term.draw(|f| {
                 let tl_rows = if timeline_on([&radar, &scenes, &sky], a.alerts) && f.area().height >= 12 { 2 } else { 0 };
@@ -6532,6 +6763,16 @@ async fn main() -> Result<()> {
                     }
                 }
                 spans.push(Span::styled(format!("{frame_ms:.0} ms "), dim));
+                // The view tab over the map: a plugin's chart of the picked feature.
+                if tab == 1 {
+                    view_rect = Rect { y: main.y + 1, height: main.height.saturating_sub(1), ..main };
+                    let tabs = format!(" 1 map · 2 {} ", plugin_views.iter().flatten().next().map_or("view", |v| v.1.as_str()));
+                    let layout = view_have.as_ref().filter(|(k, ..)| Some(k) == view_want.as_ref()).map(|(_, _, l)| l);
+                    let waiting = if view_want.is_some() { "drawing…" } else { "pick a flight first: 1 for the map, then F (or { })" };
+                    draw_view(f, main, layout, view_cursor, cpx, &tabs, waiting);
+                } else {
+                    view_rect = Rect::default();
+                }
                 // The base map switcher over everything on the map.
                 (switcher_rect, switcher_rows) = match &switcher {
                     Some(sw) => {
@@ -6636,7 +6877,8 @@ async fn main() -> Result<()> {
                 if let Some(b) = &plugin_badge {
                     let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc));
                     spans.insert(0, Span::styled(b.clone(), st));
-                    spans.insert(1, Span::styled(if plugin_variants.iter().any(|v| v.len() > 1) { " { } flight · T track " } else { " { } step " }, dim));
+                    let views = if plugin_views.iter().any(|v| !v.is_empty()) { "· 2 telemetry " } else { "" };
+                    spans.insert(1, Span::styled(format!("{}{views}", if plugin_variants.iter().any(|v| v.len() > 1) { " { } flight · T track " } else { " { } step " }), dim));
                 }
                 // Walk mode says so, with its keys.
                 if walking {
@@ -6734,6 +6976,19 @@ async fn main() -> Result<()> {
                     }
                     photo_placed = want;
                 }
+                // The view tab's chart, sent once and placed over the tab, a pixel a pixel.
+                let want_view = view_have.as_ref().filter(|(k, ..)| tab == 1 && kitty && view_rect.width > 0 && Some(k) == view_want.as_ref()).map(|(k, ..)| (k.clone(), view_rect));
+                if want_view != view_placed {
+                    if view_placed.is_some() {
+                        out.write_all(mapterm::kitty::free(VIEW_IMAGE).as_bytes())?;
+                    }
+                    if let (Some((_, png, _)), Some(((.., w, h), r))) = (view_have.as_ref(), want_view.as_ref()) {
+                        let sent = if shm { mapterm::kitty::transmit_shm(VIEW_IMAGE, png) } else { None }.unwrap_or_else(|| mapterm::kitty::transmit(VIEW_IMAGE, png));
+                        out.write_all(sent.as_bytes())?;
+                        out.write_all(mapterm::kitty::place(VIEW_IMAGE, 1, r.x, r.y, (0, 0, *w, *h), r.width, r.height, -1).as_bytes())?;
+                    }
+                    view_placed = want_view;
+                }
                 // Images of live layers just turned off.
                 for id in free_images.drain(..) {
                     out.write_all(mapterm::kitty::free(id).as_bytes())?;
@@ -6745,6 +7000,8 @@ async fn main() -> Result<()> {
                     .copied()
                     .chain((panel_area.width > 0).then_some(panel_area))
                     .chain((switcher_rect.width > 0).then_some(switcher_rect))
+                    // The view tab covers the map.
+                    .chain((tab == 1).then_some(map_area))
                     .collect();
                 kstate.holes = holes.clone();
                 // A panel opened or closed: the satellite and trail images take the new holes now.
@@ -8139,12 +8396,22 @@ async fn main() -> Result<()> {
                         Err(e) => note = Some((Instant::now(), format!("launch sites: {e:#}"))),
                     }
                 }
+                Some((key, r)) = viewrx.recv() => {
+                    if view_asking.as_ref() == Some(&key) {
+                        view_asking = None;
+                    }
+                    match r {
+                        Ok((png, layout)) => view_have = Some((key, png, layout)),
+                        Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
+                    }
+                }
                 Some(ev) = plugrx.recv() => {
                     match ev {
                         PluginEvent::Info(i, info) => {
                             let id = format!("plugin-{i}");
                             let _ = map.set_attribution(&id, &info.attribution);
                             note = Some((Instant::now(), format!("{}: every {} s", info.title, info.refresh_secs.max(15))));
+                            plugin_views[i] = info.views.clone();
                             if let Some(first) = info.variants.first() {
                                 plugin_variant[i] = Some(first.clone());
                                 plugin_variants[i] = info.variants.clone();
@@ -8561,6 +8828,29 @@ async fn main() -> Result<()> {
                                 }
                                 // Walk mode: WASD and the arrows step and turn, Q/E older and newer
                                 // photos of the spot, esc leaves it. Other keys work as usual.
+                                // The view tab: ← → step the cursor report by report; 1 or esc
+                                // back to the map. Other keys work as on the map.
+                                if tab == 1 {
+                                    match k.code {
+                                        KeyCode::Esc | KeyCode::Char('1') => {
+                                            tab = 0;
+                                            continue;
+                                        }
+                                        KeyCode::Left | KeyCode::Right => {
+                                            if let Some((_, _, l)) = view_have.as_ref() {
+                                                // The first strip's first line: its reports' times.
+                                                let times: Vec<f64> = l["strips"][0]["lines"][0]["times"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_f64).collect();
+                                                let at = view_cursor.unwrap_or_else(|| l["t0"].as_f64().unwrap_or(0.0));
+                                                let next = if k.code == KeyCode::Right { times.iter().find(|t| **t > at + 1e-6) } else { times.iter().rev().find(|t| **t < at - 1e-6) };
+                                                if let Some(t) = next {
+                                                    view_cursor = Some(*t);
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 if walking {
                                     use mapterm::mapillary::Step;
                                     let step = match k.code {
@@ -9204,6 +9494,12 @@ async fn main() -> Result<()> {
                                             }
                                         }
                                     }
+                                    // 2: the view tab (a plugin's chart of the picked feature).
+                                    KeyCode::Char('2') if plugin_views.iter().any(|v| !v.is_empty()) => {
+                                        tab = 1;
+                                        finder = None;
+                                        switcher = None;
+                                    }
                                     // T: the next way to draw a plugin layer with variants (balloon
                                     // tracks: cleaned, raw, smoothed), then the default beside each
                                     // other one, to compare (each its own color).
@@ -9360,6 +9656,41 @@ async fn main() -> Result<()> {
                                     None => (m.column, m.row),
                                 };
                                 let pos = ratatui::layout::Position::new(cell.0, cell.1);
+                                // The view tab takes the mouse: moving shows the values under the
+                                // pointer (to the pixel where the terminal reports pixels), a
+                                // click marks that moment on the map's path too.
+                                if tab == 1 {
+                                    if let Some(((p, _, g, variant, ..), _, l)) = view_have.as_ref()
+                                        && view_rect.contains(pos)
+                                    {
+                                        let x = match ctl.pixel_mouse {
+                                            Some((cw, _)) => (m.column as f64 / cw - view_rect.x as f64) * cpx.0,
+                                            None => (cell.0 as f64 - view_rect.x as f64 + 0.5) * cpx.0,
+                                        };
+                                        let (x0, x1) = (l["x0"].as_f64().unwrap_or(0.0), l["x1"].as_f64().unwrap_or(1.0));
+                                        let (t0, t1) = (l["t0"].as_f64().unwrap_or(0.0), l["t1"].as_f64().unwrap_or(1.0));
+                                        let t = t0 + ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) * (t1 - t0);
+                                        match m.kind {
+                                            event::MouseEventKind::Moved | event::MouseEventKind::Drag(_) => view_cursor = Some(t),
+                                            event::MouseEventKind::Down(event::MouseButton::Left) => {
+                                                view_cursor = Some(t);
+                                                // On the map: the path of the first variant shown.
+                                                let first = variant.as_deref().and_then(|v| v.split('+').next()).map(str::to_string);
+                                                let path = plugin_docs.get(*p).and_then(Option::as_ref).and_then(|d| {
+                                                    d["features"].as_array()?.iter().find(|f| {
+                                                        group_of(f) == *g && f["geometry"]["type"].as_str().is_some_and(|t| t.contains("Line")) && f["properties"]["variant"].as_str().is_none_or(|v| Some(v) == first.as_deref())
+                                                    })
+                                                });
+                                                if let Some(f) = path {
+                                                    selected_plugin = Some((plugin_titles.get(*p).cloned().unwrap_or_default(), f.clone(), along_at(f, t)));
+                                                    note = Some((Instant::now(), format!("marked {} on the map · 1 to see it", hms(t))));
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    continue;
+                                }
                                 // Where the pointer is on the map (exact with pixel reports), for c.
                                 pointer = map_area.contains(pos).then(|| {
                                     let (ax, ay) = (map_area.x as f64, map_area.y as f64);
@@ -9644,6 +9975,13 @@ async fn main() -> Result<()> {
                                             || !selected_cells.is_empty();
                                         // A plugin's feature drawn there (a balloon flight's path or end).
                                         selected_plugin = if picked { None } else { plugin_near(&plugin_docs, &plugin_show, &plugin_variant, &plugin_titles, &vp, dot, 6.0) };
+                                        // The spot clicked on a path is the view tab's cursor too.
+                                        if let Some((_, f, Some((k, fr)))) = selected_plugin.as_ref()
+                                            && let Some(ts) = f["properties"]["samples"]["time"].as_array()
+                                            && let (Some(a), Some(b)) = (ts.get(*k).and_then(serde_json::Value::as_f64), ts.get(*k + 1).and_then(serde_json::Value::as_f64))
+                                        {
+                                            view_cursor = Some(a + (b - a) * fr);
+                                        }
                                         let picked = picked || selected_plugin.is_some();
                                         if let Some(token) = mapillary_token.clone().filter(|_| !picked && !photos_asking && !off("mapillary")) {
                                             photos_asking = true;

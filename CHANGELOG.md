@@ -16,6 +16,12 @@ All notable changes to mapterm are listed here. The format follows
 - Plugin layers that say they're one at a time (`one_at_a_time` in `--describe`) start
   empty: `F` picks one to show (the features sharing its `group`), or all, or none. Where
   the terminal shows images, plugin lines and outlines are smooth image lines.
+- Tabs: `1` the map, `2` a plugin's view of the feature picked (the balloon plugin's
+  telemetry). The plugin draws the chart (`view` in the plugin protocol: a PNG and where
+  everything went, with the data); mapterm places it a pixel a pixel, labels it, and
+  answers the pointer: a line down the strips and each value there, interpolated (to the
+  pixel where the terminal reports pixels). A click marks that moment on the map's path,
+  and a click on the path sets the chart's cursor; `←` `→` step report by report.
 - Plugin layer variants (`variants` in `--describe`; features carry a `variant`): `T`
   cycles them, then the default beside each other one to compare, each in its own color; a
   status badge names the one-at-a-time feature shown, which of how many, and the variant.
