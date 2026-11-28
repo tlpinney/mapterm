@@ -8,6 +8,9 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Added
 
+- Plugin layers that say they're one at a time (`one_at_a_time` in `--describe`) start
+  empty: `F` picks one to show (the features sharing its `group`), or all, or none. Where
+  the terminal shows images, plugin lines and outlines are smooth image lines.
 - A features picker (`F`): every named feature of the data and plugin layers, fzf-style,
   with when and how high where they say; enter flies there, fitting its `bbox` property
   (west, south, east, north) when it has one, as a balloon flight's end carries its whole

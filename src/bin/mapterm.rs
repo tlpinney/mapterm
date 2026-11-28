@@ -4033,18 +4033,119 @@ fn feature_entry(f: &mapterm::geojson::Feature, layer: &str) -> (String, (f64, f
     (detail.join(" · "), b)
 }
 
+/// A row of the features picker: its name, the bounds to fit (west, south, east, north;
+/// None: stay), and for a plugin's, which plugin and what to show of it.
+type FeatureRow = (String, Option<(f64, f64, f64, f64)>, Option<(usize, Show)>);
+
+/// What of a plugin's layer is drawn.
+#[derive(Clone, Debug, PartialEq)]
+enum Show {
+    /// All of it.
+    All,
+    /// None of it (a one-at-a-time layer before a pick).
+    None,
+    /// The features of one group (their `group` property, else their id).
+    Group(String),
+}
+
+/// A feature's group: its `group` property, else its id, else its name.
+fn group_of(f: &serde_json::Value) -> String {
+    let p = &f["properties"];
+    [&p["group"], &f["id"], &p["name"]].into_iter().find(|v| !v.is_null()).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default()
+}
+
+/// Draw plugin `i`'s layer as `show` has it: the GeoJSON for its text and points, and where
+/// the terminal shows images, its lines and outlines as image tiles.
+fn show_plugin(
+    map: &mut Map,
+    i: usize,
+    docs: &[Option<serde_json::Value>],
+    show: &[Show],
+    tiles: &[Option<Arc<mapterm::areas::AreaTiles>>],
+    colors: &[Color],
+) -> Result<()> {
+    let Some(Some(doc)) = docs.get(i) else { return Ok(()) };
+    let keep = |f: &serde_json::Value| match show.get(i) {
+        Some(Show::None) => false,
+        Some(Show::Group(g)) => group_of(f) == *g,
+        _ => true,
+    };
+    let features: Vec<serde_json::Value> = doc["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
+    if let Some(Some(t)) = tiles.get(i) {
+        let rgb = match colors.get(i) {
+            Some(Color::Rgb(r, g, b)) => (*r, *g, *b),
+            _ => (0xf0, 0xab, 0xfc),
+        };
+        let mut lines = mapterm::areas::Shape::lines(rgb, 2.5, false);
+        let mut areas = mapterm::areas::Shape::new(rgb, false);
+        for f in &features {
+            lines.add(&f["geometry"]);
+            areas.add(&f["geometry"]);
+        }
+        t.set(vec![areas, lines]);
+        map.put_raster_tile(&format!("plugin-{i}-tiles"), None, true);
+    }
+    map.set_data(&format!("plugin-{i}"), &serde_json::json!({"type": "FeatureCollection", "features": features}))
+}
+
+/// [`feature_entry`] for a feature as GeoJSON: what to say about it and the bounds to fit
+/// (its `bbox` property, else its geometry's).
+fn json_feature_entry(f: &serde_json::Value, layer: &str) -> (String, Option<(f64, f64, f64, f64)>) {
+    let p = &f["properties"];
+    let mut detail = Vec::new();
+    for k in ["launched", "date", "time", "heard", "last_heard"] {
+        if let Some(t) = p[k].as_str() {
+            detail.push(t.chars().take(10).collect::<String>());
+            break;
+        }
+    }
+    if let Some(d) = p["days"].as_f64() {
+        detail.push(format!("{d} days"));
+    }
+    if let Some(m) = p["max_altitude_m"].as_f64() {
+        detail.push(format!("up to {:.1} km", m / 1000.0));
+    }
+    detail.push(layer.to_string());
+    let bbox = serde_json::from_value::<[f64; 4]>(p["bbox"].clone()).ok().map(|a| (a[0], a[1], a[2], a[3])).or_else(|| {
+        // Every coordinate pair in the geometry, however nested.
+        fn walk(v: &serde_json::Value, b: &mut (f64, f64, f64, f64)) {
+            match v.as_array() {
+                Some(a) if a.len() >= 2 && a[0].is_number() => {
+                    let (x, y) = (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0));
+                    *b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                }
+                Some(a) => a.iter().for_each(|x| walk(x, b)),
+                None => {}
+            }
+        }
+        let mut b = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        walk(&f["geometry"]["coordinates"], &mut b);
+        (b.0 <= b.2).then_some(b)
+    });
+    (detail.join(" · "), bbox)
+}
+
 /// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
 struct PluginInfo {
     title: String,
+    /// The layer shown is one at a time: none until one is picked (F), then only it.
+    one_at_a_time: bool,
     attribution: String,
     refresh_secs: u64,
 }
 
 impl PluginInfo {
     /// From what `--describe` prints.
-    fn parse(body: &[u8]) -> Result<PluginInfo> {
+    /// From what `--describe` prints; `layer`: the one shown (None: its first).
+    fn parse(body: &[u8], layer: Option<&str>) -> Result<PluginInfo> {
         let v: serde_json::Value = serde_json::from_slice(body).context("its --describe isn't JSON")?;
+        let layers = v["layers"].as_array().cloned().unwrap_or_default();
+        let shown = match layer {
+            Some(l) => layers.iter().find(|x| x["name"] == l),
+            None => layers.first(),
+        };
         Ok(PluginInfo {
+            one_at_a_time: shown.is_some_and(|l| l["one_at_a_time"] == true),
             title: v["title"].as_str().or(v["name"].as_str()).context("its --describe has no title")?.to_string(),
             attribution: v["attribution"].as_str().unwrap_or("").to_string(),
             refresh_secs: v["refresh_secs"].as_u64().unwrap_or(300),
@@ -4095,7 +4196,7 @@ fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::Unbound
                 return;
             }
         };
-        let info = match run_plugin(&prog, &["--describe"], i).await.and_then(|b| PluginInfo::parse(&b)) {
+        let info = match run_plugin(&prog, &["--describe"], i).await.and_then(|b| PluginInfo::parse(&b, layer.as_deref())) {
             Ok(info) => info,
             Err(e) => {
                 let _ = tx.send(PluginEvent::Failed(i, e));
@@ -5175,8 +5276,17 @@ async fn main() -> Result<()> {
     // --plugin: each plugin's layer, what it says it is, and its reports.
     let (plugtx, mut plugrx) = mpsc::unbounded_channel::<PluginEvent>();
     let mut plugin_titles: Vec<String> = Vec::new();
-    // F: the features listed (name, and the bounds to fit: west, south, east, north).
-    let mut feature_list: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
+    // Each plugin's whole layer as it last came, and what of it is shown.
+    let mut plugin_docs: Vec<Option<serde_json::Value>> = Vec::new();
+    let mut plugin_show: Vec<Show> = Vec::new();
+    // Which plugins' layers are one at a time (their --describe says).
+    let mut plugin_single: Vec<bool> = Vec::new();
+    // Where the terminal shows images, each plugin's lines and outlines as image tiles.
+    let mut plugin_tiles: Vec<Option<Arc<mapterm::areas::AreaTiles>>> = Vec::new();
+    let mut plugin_colors: Vec<Color> = Vec::new();
+    // F: the features listed: name, the bounds to fit (west, south, east, north; None: stay),
+    // and for a plugin's, which one and what to show of it.
+    let mut feature_list: Vec<FeatureRow> = Vec::new();
     for (i, spec) in a.plugins.iter().enumerate() {
         let (name, layer) = match spec.split_once(':') {
             Some((n, l)) => (n.to_string(), Some(l.to_string())),
@@ -5186,7 +5296,27 @@ async fn main() -> Result<()> {
         map.add_source(&id, empty_source()?)?;
         let color = mapterm::geojson::PALETTE[(a.geojson.len() + i) % mapterm::geojson::PALETTE.len()];
         let before = under(&map, MOVING);
+        // Where the terminal shows images, its lines and outlines are smooth image lines
+        // (the braille ones hidden); points and names stay text.
+        let tiles = if mapterm::kitty::supported() {
+            let t = Arc::new(mapterm::areas::AreaTiles::default());
+            let src = mapterm::areas::tile_source_to(t.clone(), &format!("{id}-lines"), "", 18)?;
+            map.add_source(format!("{id}-tiles"), MapSource::raster(src))?;
+            map.add_layers(vec![StyleLayer::raster(format!("{id}-tiles"), format!("{id}-tiles"))], before.as_deref())?;
+            Some(t)
+        } else {
+            None
+        };
         map.add_layers(mapterm::geojson::overlay_layers(&id, color, true), before.as_deref())?;
+        if tiles.is_some() {
+            map.set_visibility(&format!("{id}-line"), false)?;
+            map.set_visibility(&format!("{id}-fill"), false)?;
+        }
+        plugin_tiles.push(tiles);
+        plugin_colors.push(color);
+        plugin_docs.push(None);
+        plugin_show.push(Show::All);
+        plugin_single.push(false);
         plugin_titles.push(name.clone());
         spawn_plugin(i, name, layer, plugtx.clone());
     }
@@ -7022,11 +7152,22 @@ async fn main() -> Result<()> {
                     Row::Base(i) => want_base = Some(i),
                     Row::SaveAs => {}
                     Row::Feature(i) => {
-                        if let Some((name, b)) = feature_list.get(i) {
-                            follow = false;
-                            let (lon, lat, z) = mapterm::geojson::fit(*b, map_area.width.max(20), map_area.height.max(10), 14.0);
-                            ctl.fly_to(Camera::new(lon, lat, z));
+                        if let Some((name, b, plugin)) = feature_list.get(i).cloned() {
                             note = Some((Instant::now(), format!("◆ {name}")));
+                            // A plugin's: show just it (or all, or none) where the layer's one at a time.
+                            if let Some((p, show)) = plugin
+                                && plugin_single.get(p).copied().unwrap_or(false)
+                            {
+                                plugin_show[p] = show;
+                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_tiles, &plugin_colors) {
+                                    note = Some((Instant::now(), format!("{e:#}")));
+                                }
+                            }
+                            if let Some(b) = b {
+                                follow = false;
+                                let (lon, lat, z) = mapterm::geojson::fit(b, map_area.width.max(20), map_area.height.max(10), 14.0);
+                                ctl.fly_to(Camera::new(lon, lat, z));
+                            }
                         }
                     }
                     Row::Place(i) => {
@@ -7703,12 +7844,20 @@ async fn main() -> Result<()> {
                             let id = format!("plugin-{i}");
                             let _ = map.set_attribution(&id, &info.attribution);
                             note = Some((Instant::now(), format!("{}: every {} s", info.title, info.refresh_secs.max(15))));
+                            if info.one_at_a_time && let Some(s) = plugin_show.get_mut(i) {
+                                *s = Show::None;
+                                plugin_single[i] = true;
+                                note = Some((Instant::now(), format!("{}: one at a time · F picks one", info.title)));
+                            }
                             if let Some(t) = plugin_titles.get_mut(i) {
                                 *t = info.title;
                             }
                         }
                         PluginEvent::Data(i, doc) => {
-                            if let Err(e) = map.set_data(&format!("plugin-{i}"), &doc) {
+                            if let Some(d) = plugin_docs.get_mut(i) {
+                                *d = Some(doc);
+                            }
+                            if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_tiles, &plugin_colors) {
                                 note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str))));
                             }
                         }
@@ -8208,7 +8357,7 @@ async fn main() -> Result<()> {
                                         }
                                         KeyCode::Enter => {
                                             let row = sw.row();
-                                            if matches!(row, Some(Row::Base(_) | Row::Session(_) | Row::Place(_))) {
+                                            if matches!(row, Some(Row::Base(_) | Row::Session(_) | Row::Place(_) | Row::Feature(_))) {
                                                 close = true;
                                             }
                                             switcher_picks.extend(row);
@@ -8716,16 +8865,32 @@ async fn main() -> Result<()> {
                                     // F: the named features of the data and plugin layers, to fly to.
                                     KeyCode::Char('F') => {
                                         finder = None;
-                                        let mut ids: Vec<(String, String)> = legend.iter().map(|(id, _)| (id.clone(), id.clone())).collect();
-                                        ids.extend(plugin_titles.iter().enumerate().map(|(i, t)| (format!("plugin-{i}"), t.clone())));
                                         feature_list.clear();
                                         let mut rows = Vec::new();
-                                        for (id, title) in &ids {
+                                        // The plugins' from their whole layers (one at a time, most
+                                        // aren't drawn): "all" and "none" first for those.
+                                        for (i, doc) in plugin_docs.iter().enumerate() {
+                                            let Some(doc) = doc else { continue };
+                                            let title = plugin_titles.get(i).cloned().unwrap_or_default();
+                                            if plugin_single.get(i).copied().unwrap_or(false) {
+                                                rows.push((format!("all: {title}"), "show every one".to_string()));
+                                                feature_list.push((format!("all: {title}"), None, Some((i, Show::All))));
+                                                rows.push((format!("none: {title}"), "show none".to_string()));
+                                                feature_list.push((format!("none: {title}"), None, Some((i, Show::None))));
+                                            }
+                                            for f in doc["features"].as_array().into_iter().flatten() {
+                                                let Some(name) = f["properties"]["name"].as_str() else { continue };
+                                                let (detail, b) = json_feature_entry(f, &title);
+                                                rows.push((name.to_string(), detail));
+                                                feature_list.push((name.to_string(), b, Some((i, Show::Group(group_of(f))))));
+                                            }
+                                        }
+                                        for (id, _) in &legend {
                                             for f in map.data_features(id) {
                                                 let Some(name) = f.label.clone() else { continue };
-                                                let (detail, b) = feature_entry(f, title);
+                                                let (detail, b) = feature_entry(f, id);
                                                 rows.push((name.clone(), detail));
-                                                feature_list.push((name, b));
+                                                feature_list.push((name, Some(b), None));
                                             }
                                         }
                                         if rows.is_empty() {
