@@ -4469,10 +4469,19 @@ fn along_at(feat: &serde_json::Value, t: f64) -> Option<(usize, f64)> {
     Some((i, if b > a { ((t - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 }))
 }
 
-/// A plugin's view in `area` (the image is placed under it later): its title and the tabs,
-/// each strip's name and range, the time axis, and at `cursor` (a time) a line down the
-/// strips and a box of each line's value there. `cell_px`: a cell's size in pixels.
-fn draw_view(f: &mut ratatui::Frame, area: Rect, layout: Option<&serde_json::Value>, cursor: Option<f64>, cell_px: (f64, f64), waiting: &str) {
+/// A plugin's view in `area` (the image is placed under it later): each strip's name and
+/// range, the time axis, and at `cursor` (a time) a line down the strip under `hover` (the
+/// pointer's cell) with the time and its value beside the pointer, or without a pointer a
+/// line down every strip. `cell_px`: a cell's size in pixels.
+fn draw_view(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    layout: Option<&serde_json::Value>,
+    cursor: Option<f64>,
+    hover: Option<(u16, u16)>,
+    cell_px: (f64, f64),
+    waiting: &str,
+) {
     use ratatui::style::Modifier;
     let dim = TStyle::new().fg(Color::Rgb(0x8a, 0x91, 0x9c));
     f.render_widget(ratatui::widgets::Clear, area);
@@ -4536,41 +4545,55 @@ fn draw_view(f: &mut ratatui::Frame, area: Rect, layout: Option<&serde_json::Val
         buf.set_string(c.min(img.right().saturating_sub(label.chars().count() as u16)), axis_row, &label, dim);
     }
     buf.set_string(img.right().saturating_sub(4), axis_row.saturating_sub(1), "UTC", dim);
-    // The cursor: a line down each strip, and the values there in a box beside it.
+    // The cursor. Under the pointer: a line down that strip and, beside the pointer, the
+    // time and that strip's value there. Without one (stepping with the arrows): a line down
+    // every strip.
     let Some(t) = cursor.filter(|t| (t0..=t1).contains(t)) else { return };
     let cx = col_of(x0 + (t - t0) / (t1 - t0).max(1e-9) * (x1 - x0));
     let accent = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc));
-    for s in &strips {
-        let (top, bottom) = (row_of(s["top"].as_f64().unwrap_or(0.0)), row_of(s["bottom"].as_f64().unwrap_or(0.0)));
-        for r in top..=bottom {
-            buf[(cx, r)].set_symbol("│").set_style(accent);
+    let rows_of = |s: &serde_json::Value| (row_of(s["top"].as_f64().unwrap_or(0.0)), row_of(s["bottom"].as_f64().unwrap_or(0.0)));
+    let under = hover.and_then(|(_, hr)| strips.iter().find(|s| (rows_of(s).0..=rows_of(s).1).contains(&hr)));
+    match (hover, under) {
+        (Some((hc, hr)), Some(s)) => {
+            let (top, bottom) = rows_of(s);
+            for r in top..=bottom {
+                buf[(cx, r)].set_symbol("│").set_style(accent);
+            }
+            let lines = s["lines"].as_array().cloned().unwrap_or_default();
+            let unit = s["unit"].as_str().unwrap_or("");
+            let vals: Vec<String> = lines
+                .iter()
+                .filter_map(|ln| {
+                    let v = line_at(ln, t)?;
+                    Some(if lines.len() > 1 { format!("{} {unit} {}", num(v), ln["label"].as_str().unwrap_or("")) } else { format!("{} {unit}", num(v)) })
+                })
+                .collect();
+            if vals.is_empty() {
+                return;
+            }
+            let text = vec![
+                Line::from(Span::styled(format!(" {} UTC", hms(t)), dim)),
+                Line::from(Span::styled(format!(" {} ", vals.join(" · ")), TStyle::new().add_modifier(Modifier::BOLD))),
+            ];
+            let w = text.iter().map(|r| r.width() as u16).max().unwrap_or(10) + 3;
+            let h = 4;
+            // Beside the pointer, on the side with room, kept inside the tab.
+            let x = if hc + 2 + w <= img.right() { hc + 2 } else { hc.saturating_sub(w + 1).max(img.x) };
+            let y = hr.saturating_sub(1).max(img.y).min(img.bottom().saturating_sub(h));
+            let pop = Rect { x, y, width: w.min(img.width), height: h.min(img.height) };
+            f.render_widget(ratatui::widgets::Clear, pop);
+            f.render_widget(Paragraph::new(text).block(Block::bordered().border_style(accent)).style(TStyle::new().bg(Color::Rgb(0x16, 0x1a, 0x20))), pop);
+        }
+        (Some(_), None) => {}
+        (None, _) => {
+            for s in &strips {
+                let (top, bottom) = rows_of(s);
+                for r in top..=bottom {
+                    buf[(cx, r)].set_symbol("│").set_style(accent);
+                }
+            }
         }
     }
-    let mut rows: Vec<Line> = vec![Line::from(Span::styled(format!(" {} ", iso_utc(t)), accent.add_modifier(Modifier::BOLD)))];
-    for s in &strips {
-        let lines = s["lines"].as_array().cloned().unwrap_or_default();
-        let unit = s["unit"].as_str().unwrap_or("");
-        let vals: Vec<String> = lines
-            .iter()
-            .filter_map(|ln| {
-                let v = line_at(ln, t)?;
-                Some(if lines.len() > 1 { format!("{} {}", num(v), ln["label"].as_str().unwrap_or("")) } else { num(v) })
-            })
-            .collect();
-        if !vals.is_empty() {
-            rows.push(Line::from(vec![
-                Span::styled(format!(" {:<11}", s["name"].as_str().unwrap_or("")), dim),
-                Span::raw(format!("{} {unit} ", vals.join(" · "))),
-            ]));
-        }
-    }
-    let w = rows.iter().map(|r| r.width() as u16).max().unwrap_or(10) + 2;
-    let h = rows.len() as u16 + 2;
-    let x = if cx + 2 + w < img.right() { cx + 2 } else { cx.saturating_sub(w + 1).max(img.x) };
-    let y = img.y + 1;
-    let pop = Rect { x, y, width: w.min(img.width), height: h.min(img.height) };
-    f.render_widget(ratatui::widgets::Clear, pop);
-    f.render_widget(Paragraph::new(rows).block(Block::bordered().border_style(accent)).style(TStyle::new().bg(Color::Rgb(0x16, 0x1a, 0x20))), pop);
 }
 
 /// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
@@ -5766,6 +5789,8 @@ async fn main() -> Result<()> {
     // Where the tab bar is (empty: none).
     let mut tab_bar = Rect::default();
     let mut view_cursor: Option<f64> = None;
+    // The pointer's cell over the view tab (None: elsewhere, or keys moved the cursor).
+    let mut view_hover: Option<(u16, u16)> = None;
     let (viewtx, mut viewrx) = mpsc::unbounded_channel::<ViewDone>();
     // A plugin feature clicked: its layer's title and the feature.
     let mut selected_plugin: Option<PluginHit> = None;
@@ -6805,7 +6830,7 @@ async fn main() -> Result<()> {
                     view_rect = Rect { y: main.y + 1, height: main.height.saturating_sub(1), ..main };
                     let layout = view_have.as_ref().filter(|(k, ..)| Some(k) == view_want.as_ref()).map(|(_, _, l)| l);
                     let waiting = if view_want.is_some() { "drawing…" } else { "pick a flight first: 1 for the map, then F (or { })" };
-                    draw_view(f, view_rect, layout, view_cursor, cpx, waiting);
+                    draw_view(f, view_rect, layout, view_cursor, view_hover, cpx, waiting);
                 } else {
                     view_rect = Rect::default();
                 }
@@ -8891,6 +8916,7 @@ async fn main() -> Result<()> {
                                                 let next = if k.code == KeyCode::Right { times.iter().find(|t| **t > at + 1e-6) } else { times.iter().rev().find(|t| **t < at - 1e-6) };
                                                 if let Some(t) = next {
                                                     view_cursor = Some(*t);
+                                                    view_hover = None;
                                                 }
                                             }
                                             continue;
@@ -9718,7 +9744,10 @@ async fn main() -> Result<()> {
                                         let (t0, t1) = (l["t0"].as_f64().unwrap_or(0.0), l["t1"].as_f64().unwrap_or(1.0));
                                         let t = t0 + ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) * (t1 - t0);
                                         match m.kind {
-                                            event::MouseEventKind::Moved | event::MouseEventKind::Drag(_) => view_cursor = Some(t),
+                                            event::MouseEventKind::Moved | event::MouseEventKind::Drag(_) => {
+                                                view_cursor = Some(t);
+                                                view_hover = Some(cell);
+                                            }
                                             event::MouseEventKind::Down(event::MouseButton::Left) => {
                                                 view_cursor = Some(t);
                                                 // On the map: the path of the first variant shown.
@@ -9735,6 +9764,9 @@ async fn main() -> Result<()> {
                                             }
                                             _ => {}
                                         }
+                                    }
+                                    if !view_rect.contains(pos) {
+                                        view_hover = None;
                                     }
                                     continue;
                                 }
