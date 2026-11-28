@@ -11,6 +11,10 @@ All notable changes to mapterm are listed here. The format follows
 - Plugin layers that say they're one at a time (`one_at_a_time` in `--describe`) start
   empty: `F` picks one to show (the features sharing its `group`), or all, or none. Where
   the terminal shows images, plugin lines and outlines are smooth image lines.
+- Plugin layer variants (`variants` in `--describe`; features carry a `variant`): `T`
+  cycles them, then the default beside each other one to compare, each in its own color; a
+  status badge names the one-at-a-time feature shown, which of how many, and the variant.
+  A click on a path marks the spot (◉, with its time) and the nearest report (○).
 - Plugin features can be clicked: the panel lists the feature's properties, and on a line
   whose `samples` property gives values per vertex (a balloon flight's reports), what was
   measured where it was clicked: the two reports around the spot, and each value

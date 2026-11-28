@@ -1712,6 +1712,7 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("B", "places: fly to one, or save this spot"),
                 ("F", "features: fly to a named feature of the data and plugin layers"),
                 ("{ }", "the previous or next one, in a one-at-a-time layer (flights)"),
+                ("T", "how a plugin layer is drawn: its variants, then two side by side (tracks)"),
                 ("w", "walk mode, from a street-level photo (WASD, Q/E)"),
             ],
         ),
@@ -4038,6 +4039,15 @@ fn feature_entry(f: &mapterm::geojson::Feature, layer: &str) -> (String, (f64, f
 /// None: stay), and for a plugin's, which plugin and what to show of it.
 type FeatureRow = (String, Option<(f64, f64, f64, f64)>, Option<(usize, Show)>);
 
+/// The status line's word on the one plugin feature shown: `◆ KC1UQM-11 Aug 2025 · 6/19 ·
+/// smoothed`.
+fn badge(name: &str, at: usize, of: usize, variant: Option<&str>) -> String {
+    match variant {
+        Some(v) => format!(" ◆ {name} · {at}/{of} · {v} "),
+        None => format!(" ◆ {name} · {at}/{of} "),
+    }
+}
+
 /// What of a plugin's layer is drawn.
 #[derive(Clone, Debug, PartialEq)]
 enum Show {
@@ -4074,7 +4084,15 @@ fn plugin_groups(doc: &serde_json::Value) -> Vec<(String, String, Option<Bounds>
 
 /// The plugin feature drawn nearest `dot` (within `within` dots): a line by its nearest
 /// segment, anything else by its points; with its plugin's title (from `titles`).
-fn plugin_near(docs: &[Option<serde_json::Value>], show: &[Show], titles: &[String], vp: &Viewport, dot: (f64, f64), within: f64) -> Option<PluginHit> {
+fn plugin_near(
+    docs: &[Option<serde_json::Value>],
+    show: &[Show],
+    variant: &[Option<String>],
+    titles: &[String],
+    vp: &Viewport,
+    dot: (f64, f64),
+    within: f64,
+) -> Option<PluginHit> {
     // Rows are twice as tall as columns in dots: count them half.
     let d2 = |a: (f64, f64)| ((a.0 - dot.0).powi(2) + ((a.1 - dot.1) / 2.0).powi(2)).sqrt();
     let seg = |a: (f64, f64), b: (f64, f64)| {
@@ -4087,12 +4105,7 @@ fn plugin_near(docs: &[Option<serde_json::Value>], show: &[Show], titles: &[Stri
     for (i, doc) in docs.iter().enumerate() {
         let Some(doc) = doc else { continue };
         for f in doc["features"].as_array().into_iter().flatten() {
-            let shown = match show.get(i) {
-                Some(Show::None) => false,
-                Some(Show::Group(g)) => group_of(f) == *g,
-                _ => true,
-            };
-            if !shown {
+            if !plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref)) {
                 continue;
             }
             // Every run of coordinates in the geometry: a line's segments, or points.
@@ -4211,6 +4224,20 @@ fn draw_plugin_feature(f: &mut ratatui::Frame, area: Rect, layer: &str, feat: &s
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
+/// A line geometry's vertices, its lines one after another (the order samples follow).
+fn path_vertices(coords: &serde_json::Value) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    fn walk(v: &serde_json::Value, out: &mut Vec<(f64, f64)>) {
+        match v.as_array() {
+            Some(a) if a.len() >= 2 && a[0].is_number() => out.push((a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0))),
+            Some(a) => a.iter().for_each(|x| walk(x, out)),
+            None => {}
+        }
+    }
+    walk(coords, &mut out);
+    out
+}
+
 /// Unix seconds as `2025-08-01 14:32:10 UTC`.
 fn iso_utc(t: f64) -> String {
     let d = mapterm::gibs::day_iso(t);
@@ -4223,6 +4250,32 @@ fn hms(t: f64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
+/// Whether plugin feature `f` is drawn: as `show` has its layer, and of the variant shown
+/// (`variant`; features without a `variant` property always are).
+fn plugin_shows(f: &serde_json::Value, show: Option<&Show>, variant: Option<&String>) -> bool {
+    let group = match show {
+        Some(Show::None) => false,
+        Some(Show::Group(g)) => group_of(f) == *g,
+        _ => true,
+    };
+    // A variant shown can be two side by side ("cleaned+smoothed").
+    group && (variant.is_none() || f["properties"]["variant"].as_str().is_none_or(|v| variant.is_some_and(|w| w.split('+').any(|x| x == v))))
+}
+
+/// The colors a layer's variants are drawn in, by their place in its list: the first in the
+/// layer's own color, then red, then cyan, and so on.
+const VARIANT_RGB: [(u8, u8, u8); 4] = [(0, 0, 0), (0xf8, 0x71, 0x71), (0x22, 0xd3, 0xee), (0xfa, 0xcc, 0x15)];
+
+/// The color variant `v` is drawn in (its place in `variants`), in words for the note.
+fn variant_color_name(variants: &[String], v: &str) -> &'static str {
+    match variants.iter().position(|x| x == v) {
+        Some(0) | None => "(layer color)",
+        Some(1) => "(red)",
+        Some(2) => "(cyan)",
+        _ => "(yellow)",
+    }
+}
+
 /// A feature's group: its `group` property, else its id, else its name.
 fn group_of(f: &serde_json::Value) -> String {
     let p = &f["properties"];
@@ -4231,33 +4284,50 @@ fn group_of(f: &serde_json::Value) -> String {
 
 /// Draw plugin `i`'s layer as `show` has it: the GeoJSON for its text and points, and where
 /// the terminal shows images, its lines and outlines as image tiles.
+#[allow(clippy::too_many_arguments)]
 fn show_plugin(
     map: &mut Map,
     i: usize,
     docs: &[Option<serde_json::Value>],
     show: &[Show],
+    variant: &[Option<String>],
+    variants: &[Vec<String>],
     tiles: &[Option<Arc<mapterm::areas::AreaTiles>>],
     colors: &[Color],
 ) -> Result<()> {
     let Some(Some(doc)) = docs.get(i) else { return Ok(()) };
-    let keep = |f: &serde_json::Value| match show.get(i) {
-        Some(Show::None) => false,
-        Some(Show::Group(g)) => group_of(f) == *g,
-        _ => true,
-    };
+    let keep = |f: &serde_json::Value| plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref));
     let features: Vec<serde_json::Value> = doc["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
     if let Some(Some(t)) = tiles.get(i) {
         let rgb = match colors.get(i) {
             Some(Color::Rgb(r, g, b)) => (*r, *g, *b),
             _ => (0xf0, 0xab, 0xfc),
         };
-        let mut lines = mapterm::areas::Shape::lines(rgb, 2.5, false);
-        let mut areas = mapterm::areas::Shape::new(rgb, false);
+        // Each variant in its own color (see VARIANT_RGB), alone or side by side.
+        let all = variants.get(i).map_or(&[][..], Vec::as_slice);
+        let rgb_of = |f: &serde_json::Value| {
+            let place = f["properties"]["variant"].as_str().and_then(|v| all.iter().position(|x| x == v));
+            match place {
+                Some(k) if k > 0 => VARIANT_RGB[k.min(VARIANT_RGB.len() - 1)],
+                _ => rgb,
+            }
+        };
+        let mut shapes = vec![mapterm::areas::Shape::new(rgb, false)];
+        let mut by_color: Vec<((u8, u8, u8), mapterm::areas::Shape)> = Vec::new();
         for f in &features {
-            lines.add(&f["geometry"]);
-            areas.add(&f["geometry"]);
+            shapes[0].add(&f["geometry"]);
+            let c = rgb_of(f);
+            match by_color.iter_mut().find(|(k, _)| *k == c) {
+                Some((_, sh)) => sh.add(&f["geometry"]),
+                None => {
+                    let mut sh = mapterm::areas::Shape::lines(c, 2.5, false);
+                    sh.add(&f["geometry"]);
+                    by_color.push((c, sh));
+                }
+            }
         }
-        t.set(vec![areas, lines]);
+        shapes.extend(by_color.into_iter().map(|(_, sh)| sh));
+        t.set(shapes);
         map.put_raster_tile(&format!("plugin-{i}-tiles"), None, true);
     }
     map.set_data(&format!("plugin-{i}"), &serde_json::json!({"type": "FeatureCollection", "features": features}))
@@ -4303,6 +4373,8 @@ fn json_feature_entry(f: &serde_json::Value, layer: &str) -> (String, Option<(f6
 /// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
 struct PluginInfo {
     title: String,
+    /// Ways the layer can be drawn (its features' `variant`), the default first.
+    variants: Vec<String>,
     /// The layer shown is one at a time: none until one is picked (F), then only it.
     one_at_a_time: bool,
     attribution: String,
@@ -4321,6 +4393,7 @@ impl PluginInfo {
         };
         Ok(PluginInfo {
             one_at_a_time: shown.is_some_and(|l| l["one_at_a_time"] == true),
+            variants: shown.and_then(|l| l["variants"].as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect(),
             title: v["title"].as_str().or(v["name"].as_str()).context("its --describe has no title")?.to_string(),
             attribution: v["attribution"].as_str().unwrap_or("").to_string(),
             refresh_secs: v["refresh_secs"].as_u64().unwrap_or(300),
@@ -5456,6 +5529,12 @@ async fn main() -> Result<()> {
     let mut plugin_show: Vec<Show> = Vec::new();
     // Which plugins' layers are one at a time (their --describe says).
     let mut plugin_single: Vec<bool> = Vec::new();
+    // Each plugin's variants (its --describe), and the one shown.
+    let mut plugin_variants: Vec<Vec<String>> = Vec::new();
+    let mut plugin_variant: Vec<Option<String>> = Vec::new();
+    // What the one-at-a-time layer shows, for the status line: the flight, which of how
+    // many, and the variant.
+    let mut plugin_badge: Option<String> = None;
     // A plugin feature clicked: its layer's title and the feature.
     let mut selected_plugin: Option<PluginHit> = None;
     // Where the terminal shows images, each plugin's lines and outlines as image tiles.
@@ -5494,6 +5573,8 @@ async fn main() -> Result<()> {
         plugin_docs.push(None);
         plugin_show.push(Show::All);
         plugin_single.push(false);
+        plugin_variants.push(Vec::new());
+        plugin_variant.push(None);
         plugin_titles.push(name.clone());
         spawn_plugin(i, name, layer, plugtx.clone());
     }
@@ -5901,6 +5982,23 @@ async fn main() -> Result<()> {
                 let glyph = if p.pano { "◎" } else { p.heading.map_or("◎", |h| ARROWS[((h.rem_euclid(360.0) + 22.5) / 45.0) as usize % 8]) };
                 let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0x05, 0xcb, 0x63)).add_modifier(ratatui::style::Modifier::BOLD);
                 overlays.push(Overlay::Marker { lon, lat, glyph: glyph.into(), style: st, label: Some((" photo ".into(), st)), priority: 102 });
+            }
+            // The spot clicked on a plugin's path: ◉ there (between two reports), ○ the report
+            // nearest it.
+            if let Some((_, feat, Some((k, t)))) = selected_plugin.as_ref() {
+                let verts = path_vertices(&feat["geometry"]["coordinates"]);
+                if let (Some(a), Some(b)) = (verts.get(*k), verts.get(*k + 1)) {
+                    let (lon, lat) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                    let near = if *t < 0.5 { a } else { b };
+                    let ring = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc)).add_modifier(ratatui::style::Modifier::BOLD);
+                    overlays.push(Overlay::Marker { lon: near.0, lat: near.1, glyph: "○".into(), style: ring, label: None, priority: 103 });
+                    let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc)).add_modifier(ratatui::style::Modifier::BOLD);
+                    let when = feat["properties"]["samples"]["time"].as_array().and_then(|ts| {
+                        let (x, y) = (ts.get(*k)?.as_f64()?, ts.get(*k + 1)?.as_f64()?);
+                        Some(hms(x + (y - x) * t))
+                    });
+                    overlays.push(Overlay::Marker { lon, lat, glyph: "◉".into(), style: st, label: when.map(|w| (format!(" {w} "), st)), priority: 104 });
+                }
             }
             // The selected ship, the same way.
             if let Some((s, at)) = selected_ship.and_then(|m| fleet.get(m, unix_now() - AIS_DELAY)) {
@@ -6525,6 +6623,12 @@ async fn main() -> Result<()> {
                         Span::styled("█", TStyle::new().fg(Color::Rgb(127, 178, 255))),
                         Span::styled("  ↑↓ choose · enter go · esc close ", dim),
                     ];
+                }
+                // The one plugin feature shown (a balloon flight), and how it's drawn.
+                if let Some(b) = &plugin_badge {
+                    let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc));
+                    spans.insert(0, Span::styled(b.clone(), st));
+                    spans.insert(1, Span::styled(if plugin_variants.iter().any(|v| v.len() > 1) { " { } flight · T track " } else { " { } step " }, dim));
                 }
                 // Walk mode says so, with its keys.
                 if walking {
@@ -7339,8 +7443,16 @@ async fn main() -> Result<()> {
                             if let Some((p, show)) = plugin
                                 && plugin_single.get(p).copied().unwrap_or(false)
                             {
-                                plugin_show[p] = show;
-                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_tiles, &plugin_colors) {
+                                plugin_show[p] = show.clone();
+                                selected_plugin = None;
+                                plugin_badge = match &show {
+                                    Show::Group(g) => {
+                                        let list = plugin_docs[p].as_ref().map(plugin_groups).unwrap_or_default();
+                                        list.iter().position(|(x, ..)| x == g).map(|k| badge(&list[k].1, k + 1, list.len(), plugin_variant[p].as_deref()))
+                                    }
+                                    _ => None,
+                                };
+                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
                                     note = Some((Instant::now(), format!("{e:#}")));
                                 }
                             }
@@ -8025,10 +8137,14 @@ async fn main() -> Result<()> {
                             let id = format!("plugin-{i}");
                             let _ = map.set_attribution(&id, &info.attribution);
                             note = Some((Instant::now(), format!("{}: every {} s", info.title, info.refresh_secs.max(15))));
+                            if let Some(first) = info.variants.first() {
+                                plugin_variant[i] = Some(first.clone());
+                                plugin_variants[i] = info.variants.clone();
+                            }
                             if info.one_at_a_time && let Some(s) = plugin_show.get_mut(i) {
                                 *s = Show::None;
                                 plugin_single[i] = true;
-                                note = Some((Instant::now(), format!("{}: one at a time · F picks one, {{ }} step", info.title)));
+                                note = Some((Instant::now(), format!("{}: one at a time · F picks one, {{ }} step{}", info.title, if info.variants.len() > 1 { ", T changes the track" } else { "" })));
                             }
                             if let Some(t) = plugin_titles.get_mut(i) {
                                 *t = info.title;
@@ -8038,7 +8154,7 @@ async fn main() -> Result<()> {
                             if let Some(d) = plugin_docs.get_mut(i) {
                                 *d = Some(doc);
                             }
-                            if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_tiles, &plugin_colors) {
+                            if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
                                 note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str))));
                             }
                         }
@@ -9065,16 +9181,42 @@ async fn main() -> Result<()> {
                                                 };
                                                 let (group, name, b) = list[next].clone();
                                                 plugin_show[p] = Show::Group(group);
-                                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_tiles, &plugin_colors) {
+                                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
                                                     note = Some((Instant::now(), format!("{e:#}")));
                                                 } else {
-                                                    note = Some((Instant::now(), format!("◆ {name} · {} of {n} · {{ }} step", next + 1)));
+                                                    note = None;
+                                                    plugin_badge = Some(badge(&name, next + 1, n, plugin_variant[p].as_deref()));
+                                                    selected_plugin = None;
                                                 }
                                                 if let Some(b) = b {
                                                     follow = false;
                                                     let (lon, lat, z) = mapterm::geojson::fit(b, map_area.width.max(20), map_area.height.max(10), 14.0);
                                                     ctl.fly_to(Camera::new(lon, lat, z));
                                                 }
+                                            }
+                                        }
+                                    }
+                                    // T: the next way to draw a plugin layer with variants (balloon
+                                    // tracks: cleaned, raw, smoothed), then the default beside each
+                                    // other one, to compare (each its own color).
+                                    KeyCode::Char('T') if plugin_variants.iter().any(|v| v.len() > 1) => {
+                                        if let Some(p) = plugin_variants.iter().position(|v| v.len() > 1) {
+                                            let mut vs = plugin_variants[p].clone();
+                                            vs.extend(plugin_variants[p][1..].iter().rev().map(|v| format!("{}+{v}", plugin_variants[p][0])));
+                                            let at = plugin_variant[p].as_ref().and_then(|c| vs.iter().position(|v| v == c)).unwrap_or(0);
+                                            let next = vs[(at + 1) % vs.len()].clone();
+                                            plugin_variant[p] = Some(next.clone());
+                                            selected_plugin = None;
+                                            if let Show::Group(g) = &plugin_show[p] {
+                                                let list = plugin_docs[p].as_ref().map(plugin_groups).unwrap_or_default();
+                                                plugin_badge = list.iter().position(|(x, ..)| x == g).map(|k| badge(&list[k].1, k + 1, list.len(), Some(&next)));
+                                            }
+                                            match show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                                Ok(()) => {
+                                                    let colors: Vec<String> = next.split('+').map(|v| format!("{v} {}", variant_color_name(&plugin_variants[p], v))).collect();
+                                                    note = Some((Instant::now(), format!("track: {}", colors.join(" · "))));
+                                                }
+                                                Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
                                             }
                                         }
                                     }
@@ -9476,7 +9618,7 @@ async fn main() -> Result<()> {
                                             || selected_site.is_some()
                                             || !selected_cells.is_empty();
                                         // A plugin's feature drawn there (a balloon flight's path or end).
-                                        selected_plugin = if picked { None } else { plugin_near(&plugin_docs, &plugin_show, &plugin_titles, &vp, dot, 6.0) };
+                                        selected_plugin = if picked { None } else { plugin_near(&plugin_docs, &plugin_show, &plugin_variant, &plugin_titles, &vp, dot, 6.0) };
                                         let picked = picked || selected_plugin.is_some();
                                         if let Some(token) = mapillary_token.clone().filter(|_| !picked && !photos_asking && !off("mapillary")) {
                                             photos_asking = true;
