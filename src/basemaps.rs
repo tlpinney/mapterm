@@ -184,6 +184,8 @@ pub enum Picker {
     Sources,
     /// Saved places, to fly to.
     Places,
+    /// The named features of the data and plugin layers, to fly to.
+    Features,
 }
 
 impl Picker {
@@ -195,6 +197,7 @@ impl Picker {
             Picker::Sessions => "sessions",
             Picker::Sources => "data sources",
             Picker::Places => "places",
+            Picker::Features => "features",
         }
     }
 }
@@ -223,6 +226,9 @@ pub enum Row {
     /// A saved place to fly to (its index in [`Switcher::sessions`], which holds the places'
     /// names and descriptions in the places picker).
     Place(usize),
+    /// A named feature to fly to (its index in [`Switcher::sessions`], which holds the
+    /// features' names and descriptions in the features picker).
+    Feature(usize),
 }
 
 /// The fixed rows' names and the words they're found by.
@@ -312,6 +318,14 @@ impl Switcher {
         s
     }
 
+    /// The features picker over `features` (each one's name and what it is).
+    pub fn features(features: Vec<(String, String)>) -> Self {
+        let mut s = Switcher { sessions: features, ..Switcher::new(Picker::Features) };
+        s.refilter(&[]);
+        s.total = s.rows.len();
+        s
+    }
+
     /// The sessions picker, with saving first; `resume`: the first session chosen.
     pub fn sessions(sessions: Vec<(String, String)>, resume: bool) -> Self {
         let mut s = Switcher { sessions, ..Switcher::new(Picker::Sessions) };
@@ -342,7 +356,7 @@ impl Switcher {
                 ("", _) => ("save this view…".into(), String::new()),
                 (q, _) => (format!("save as \"{q}\""), String::new()),
             },
-            Row::Place(i) => (self.sessions[i].0.clone(), self.sessions[i].1.clone()),
+            Row::Place(i) | Row::Feature(i) => (self.sessions[i].0.clone(), self.sessions[i].1.clone()),
         }
     }
 
@@ -363,6 +377,7 @@ impl Switcher {
                 .collect(),
             Picker::Sessions => (0..self.sessions.len()).map(Row::Session).collect(),
             Picker::Places => (0..self.sessions.len()).map(Row::Place).collect(),
+            Picker::Features => (0..self.sessions.len()).map(Row::Feature).collect(),
             Picker::Sources => self.live.iter().map(|&i| Row::Live(i)).chain((0..self.data.len()).map(Row::Data)).collect(),
         };
         let mut scored: Vec<(i32, usize, Row, Vec<usize>)> = all

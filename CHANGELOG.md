@@ -8,6 +8,11 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Added
 
+- A features picker (`F`): every named feature of the data and plugin layers, fzf-style,
+  with when and how high where they say; enter flies there, fitting its `bbox` property
+  (west, south, east, north) when it has one, as a balloon flight's end carries its whole
+  path's.
+
 - Data plugins as live layers (`--plugin NAME[:LAYER]`): mapterm runs `mapterm-NAME` (on
   the PATH, or a path) as the mapterm-plugins protocol has it: `--describe` for its title,
   credit and refresh interval, then the layer it prints, again each interval, drawn like

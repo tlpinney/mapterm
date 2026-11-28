@@ -1710,6 +1710,7 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("c", "copy the coordinates"),
                 ("S", "sessions: open one, or save this view"),
                 ("B", "places: fly to one, or save this spot"),
+                ("F", "features: fly to a named feature of the data and plugin layers"),
                 ("w", "walk mode, from a street-level photo (WASD, Q/E)"),
             ],
         ),
@@ -2140,7 +2141,8 @@ fn draw_switcher(
     // Lines: section headings (while nothing is typed) and rows.
     let mut lines: Vec<(Option<usize>, Line)> = Vec::new();
     // Sessions say more (what, when made, when opened): wider.
-    let width = if matches!(sw.kind, Picker::Sessions | Picker::Sources | Picker::Places) { 84u16 } else { 58 }.min(area.width.saturating_sub(4));
+    let width =
+        if matches!(sw.kind, Picker::Sessions | Picker::Sources | Picker::Places | Picker::Features) { 84u16 } else { 58 }.min(area.width.saturating_sub(4));
     let w = width.saturating_sub(4) as usize;
     let mut section = "";
     for (n, row) in sw.rows.iter().enumerate() {
@@ -2150,7 +2152,7 @@ fn draw_switcher(
             Row::Live(_) => "live layers",
             Row::Data(_) => "data",
             Row::Labels | Row::Vector | Row::Legends => "map",
-            Row::Session(_) | Row::SaveAs | Row::Place(_) => "",
+            Row::Session(_) | Row::SaveAs | Row::Place(_) | Row::Feature(_) => "",
             Row::Overlay(_) => "imagery overlays",
         };
         if sw.query.is_empty() && name != section {
@@ -2199,6 +2201,7 @@ fn draw_switcher(
             }
             Row::SaveAs => ("＋", sw.text(Row::SaveAs, list).0, if sw.kind == Picker::Places { "B" } else { "S" }.to_string()),
             Row::Place(i) => ("⚑", sw.sessions[*i].0.clone(), sw.sessions[*i].1.clone()),
+            Row::Feature(i) => ("◆", sw.sessions[*i].0.clone(), sw.sessions[*i].1.clone()),
             Row::Data(i) => (if data_on(*i) { "☑" } else { "☐" }, sw.data[*i].clone(), "data layer".to_string()),
             Row::Legends => (if legends { "☑" } else { "☐" }, "legends".to_string(), "keys to the colors".to_string()),
             Row::Live(i) => {
@@ -2256,6 +2259,7 @@ fn draw_switcher(
                     Picker::Sessions => " ↑↓ choose · enter open or save · esc close ",
                     Picker::Sources => " ↑↓ choose · enter or space on/off · esc close ",
                     Picker::Places => " ↑↓ choose · enter fly or save · ctrl-d twice forgets · esc close ",
+                    Picker::Features => " ↑↓ choose · enter fly there · esc close ",
                 },
                 dim,
             )
@@ -3994,6 +3998,41 @@ fn spawn_sats(
     });
 }
 
+/// A feature for the features picker: what to say about it (when and how high where it
+/// says, then its layer `layer`) and the bounds to fly to: its `bbox` property (lon/lat, west,
+/// south, east, north) when it has one, as a flight's end point carries its whole path's,
+/// else its own.
+fn feature_entry(f: &mapterm::geojson::Feature, layer: &str) -> (String, (f64, f64, f64, f64)) {
+    let prop = |k: &str| f.props.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+    let mut detail = Vec::new();
+    for k in ["launched", "date", "time", "heard", "last_heard"] {
+        if let Some(t) = prop(k).and_then(|v| v.as_str()) {
+            detail.push(t.chars().take(10).collect());
+            break;
+        }
+    }
+    if let Some(d) = prop("days").and_then(|v| v.as_f64()) {
+        detail.push(format!("{d} days"));
+    }
+    if let Some(m) = prop("max_altitude_m").and_then(|v| v.as_f64()) {
+        detail.push(format!("up to {:.1} km", m / 1000.0));
+    }
+    // The layer last: the details tell features of one layer apart.
+    detail.push(layer.to_string());
+    let own = {
+        let (w, n) = mapterm::render::to_lonlat(f.bbox[0], f.bbox[1]);
+        let (e, s) = mapterm::render::to_lonlat(f.bbox[2], f.bbox[3]);
+        (w, s, e, n)
+    };
+    let b = prop("bbox")
+        // Properties are kept as text, numbers or booleans: an array arrives as its JSON.
+        .and_then(|v| serde_json::from_str::<[f64; 4]>(v.as_str()?).ok())
+        .map(|a| (a[0], a[1], a[2], a[3]))
+        .filter(|(w, s, e, n)| w <= e && s <= n)
+        .unwrap_or(own);
+    (detail.join(" · "), b)
+}
+
 /// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
 struct PluginInfo {
     title: String,
@@ -5136,6 +5175,8 @@ async fn main() -> Result<()> {
     // --plugin: each plugin's layer, what it says it is, and its reports.
     let (plugtx, mut plugrx) = mpsc::unbounded_channel::<PluginEvent>();
     let mut plugin_titles: Vec<String> = Vec::new();
+    // F: the features listed (name, and the bounds to fit: west, south, east, north).
+    let mut feature_list: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
     for (i, spec) in a.plugins.iter().enumerate() {
         let (name, layer) = match spec.split_once(':') {
             Some((n, l)) => (n.to_string(), Some(l.to_string())),
@@ -6980,6 +7021,14 @@ async fn main() -> Result<()> {
                     }
                     Row::Base(i) => want_base = Some(i),
                     Row::SaveAs => {}
+                    Row::Feature(i) => {
+                        if let Some((name, b)) = feature_list.get(i) {
+                            follow = false;
+                            let (lon, lat, z) = mapterm::geojson::fit(*b, map_area.width.max(20), map_area.height.max(10), 14.0);
+                            ctl.fly_to(Camera::new(lon, lat, z));
+                            note = Some((Instant::now(), format!("◆ {name}")));
+                        }
+                    }
                     Row::Place(i) => {
                         if let Some(p) = place_list.get(i) {
                             follow = false;
@@ -8664,6 +8713,27 @@ async fn main() -> Result<()> {
                                     // S: save what's shown as a named session (the one opened, by default).
                                     // B: saved places, to fly to one or save this spot (the pointer's,
                                     // else the center).
+                                    // F: the named features of the data and plugin layers, to fly to.
+                                    KeyCode::Char('F') => {
+                                        finder = None;
+                                        let mut ids: Vec<(String, String)> = legend.iter().map(|(id, _)| (id.clone(), id.clone())).collect();
+                                        ids.extend(plugin_titles.iter().enumerate().map(|(i, t)| (format!("plugin-{i}"), t.clone())));
+                                        feature_list.clear();
+                                        let mut rows = Vec::new();
+                                        for (id, title) in &ids {
+                                            for f in map.data_features(id) {
+                                                let Some(name) = f.label.clone() else { continue };
+                                                let (detail, b) = feature_entry(f, title);
+                                                rows.push((name.clone(), detail));
+                                                feature_list.push((name, b));
+                                            }
+                                        }
+                                        if rows.is_empty() {
+                                            note = Some((Instant::now(), "no named features in the data layers".into()));
+                                        } else {
+                                            switcher = Some(mapterm::basemaps::Switcher::features(rows));
+                                        }
+                                    }
                                     KeyCode::Char('B') => {
                                         finder = None;
                                         let (lon, lat) = match pointer {
