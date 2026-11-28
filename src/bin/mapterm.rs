@@ -4415,6 +4415,29 @@ fn spawn_view(prog: String, key: ViewKey, tx: mpsc::UnboundedSender<ViewDone>) {
     });
 }
 
+/// The tab bar: `1 map`, `2` the view, the one shown lit, then `info`.
+fn draw_tabs(f: &mut ratatui::Frame, bar: Rect, active: usize, view: &str, info: Vec<Span<'static>>) {
+    use ratatui::style::Modifier;
+    let on = TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc)).add_modifier(Modifier::BOLD);
+    let off = TStyle::new().fg(Color::Rgb(0xc8, 0xcc, 0xd2)).bg(Color::Rgb(0x2a, 0x2f, 0x37));
+    let mut spans = vec![
+        Span::styled(" 1 map ", if active == 0 { on } else { off }),
+        Span::styled(" ", TStyle::new()),
+        Span::styled(format!(" 2 {view} "), if active == 1 { on } else { off }),
+        Span::styled("  ", TStyle::new()),
+    ];
+    spans.extend(info);
+    f.render_widget(ratatui::widgets::Clear, bar);
+    f.render_widget(Paragraph::new(Line::from(spans)).style(TStyle::new().bg(Color::Rgb(0x16, 0x1a, 0x20))), bar);
+}
+
+/// The plugin whose view the view tab shows: one with views whose one-at-a-time layer has a
+/// feature picked, else the first one-at-a-time one with views.
+fn view_plugin(views: &[Vec<(String, String)>], single: &[bool], show: &[Show]) -> Option<usize> {
+    let ok = |p: &usize| views.get(*p).is_some_and(|v| !v.is_empty()) && single.get(*p).copied().unwrap_or(false);
+    (0..views.len()).filter(ok).find(|p| matches!(show.get(*p), Some(Show::Group(_)))).or_else(|| (0..views.len()).find(ok))
+}
+
 /// A line's value at time `t` (its times and values as a view prints them), interpolated
 /// between the reports around it; None outside its times or where it has none.
 fn line_at(line: &serde_json::Value, t: f64) -> Option<f64> {
@@ -4449,25 +4472,15 @@ fn along_at(feat: &serde_json::Value, t: f64) -> Option<(usize, f64)> {
 /// A plugin's view in `area` (the image is placed under it later): its title and the tabs,
 /// each strip's name and range, the time axis, and at `cursor` (a time) a line down the
 /// strips and a box of each line's value there. `cell_px`: a cell's size in pixels.
-fn draw_view(f: &mut ratatui::Frame, area: Rect, layout: Option<&serde_json::Value>, cursor: Option<f64>, cell_px: (f64, f64), tabs: &str, waiting: &str) {
+fn draw_view(f: &mut ratatui::Frame, area: Rect, layout: Option<&serde_json::Value>, cursor: Option<f64>, cell_px: (f64, f64), waiting: &str) {
     use ratatui::style::Modifier;
     let dim = TStyle::new().fg(Color::Rgb(0x8a, 0x91, 0x9c));
     f.render_widget(ratatui::widgets::Clear, area);
-    let bar = Rect { height: 1, ..area };
-    let title = layout.and_then(|l| l["title"].as_str()).unwrap_or("");
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(tabs.to_string(), TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc)).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("  {title}"), TStyle::new().add_modifier(Modifier::BOLD)),
-            Span::styled("   move: values there · click: mark it on the map · ← → step · 1 map", dim),
-        ])),
-        bar,
-    );
     let Some(l) = layout else {
-        f.render_widget(Paragraph::new(Span::styled(format!(" {waiting}"), dim)), Rect { y: area.y + 2, height: 1, ..area });
+        f.render_widget(Paragraph::new(Span::styled(format!(" {waiting}"), dim)), Rect { y: area.y + 1, height: 1, ..area });
         return;
     };
-    let img = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
+    let img = area;
     let col_of = |px: f64| img.x + (px / cell_px.0).floor().clamp(0.0, (img.width.saturating_sub(1)) as f64) as u16;
     let row_of = |py: f64| img.y + (py / cell_px.1).floor().clamp(0.0, (img.height.saturating_sub(1)) as f64) as u16;
     let num = |v: f64| {
@@ -4563,6 +4576,8 @@ fn draw_view(f: &mut ratatui::Frame, area: Rect, layout: Option<&serde_json::Val
 /// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
 struct PluginInfo {
     title: String,
+    /// The shown layer's title (`Past flights`).
+    layer_title: String,
     /// Ways the layer can be drawn (its features' `variant`), the default first.
     variants: Vec<String>,
     /// Views it draws of a feature (name, title): a tab each.
@@ -4585,6 +4600,7 @@ impl PluginInfo {
         };
         Ok(PluginInfo {
             one_at_a_time: shown.is_some_and(|l| l["one_at_a_time"] == true),
+            layer_title: shown.and_then(|l| l["title"].as_str()).unwrap_or("").to_string(),
             views: v["views"]
                 .as_array()
                 .into_iter()
@@ -5741,11 +5757,14 @@ async fn main() -> Result<()> {
     // with the ◉ on the map).
     let mut plugin_progs: Vec<String> = Vec::new();
     let mut plugin_views: Vec<Vec<(String, String)>> = Vec::new();
+    let mut plugin_layer_titles: Vec<String> = Vec::new();
     let mut tab = 0usize;
     let mut view_have: Option<(ViewKey, Vec<u8>, serde_json::Value)> = None;
     let mut view_asking: Option<ViewKey> = None;
     let mut view_placed: Option<(ViewKey, Rect)> = None;
     let mut view_rect = Rect::default();
+    // Where the tab bar is (empty: none).
+    let mut tab_bar = Rect::default();
     let mut view_cursor: Option<f64> = None;
     let (viewtx, mut viewrx) = mpsc::unbounded_channel::<ViewDone>();
     // A plugin feature clicked: its layer's title and the feature.
@@ -5791,6 +5810,7 @@ async fn main() -> Result<()> {
         plugin_titles.push(name.clone());
         plugin_progs.push(plugin_program(&name).unwrap_or_default());
         plugin_views.push(Vec::new());
+        plugin_layer_titles.push(String::new());
         spawn_plugin(i, name, layer, plugtx.clone());
     }
     let mut photos: Vec<mapterm::mapillary::Photo> = Vec::new();
@@ -6281,7 +6301,7 @@ async fn main() -> Result<()> {
             // The view tab: ask its plugin for the picked feature's chart at the tab's size.
             let view_want: Option<ViewKey> = (tab == 1 && view_rect.width > 0)
                 .then(|| {
-                    let p = plugin_views.iter().position(|v| !v.is_empty())?;
+                    let p = view_plugin(&plugin_views, &plugin_single, &plugin_show)?;
                     let Show::Group(g) = plugin_show.get(p)? else { return None };
                     let (w, h) = ((view_rect.width as f64 * cpx.0) as u32, (view_rect.height as f64 * cpx.1) as u32);
                     Some((p, plugin_views[p][0].0.clone(), g.clone(), plugin_variant[p].clone(), w, h))
@@ -6764,12 +6784,28 @@ async fn main() -> Result<()> {
                 }
                 spans.push(Span::styled(format!("{frame_ms:.0} ms "), dim));
                 // The view tab over the map: a plugin's chart of the picked feature.
-                if tab == 1 {
+                // The tab bar on top, on both tabs, where a plugin has a view.
+                let vp_i = view_plugin(&plugin_views, &plugin_single, &plugin_show);
+                tab_bar = Rect::default();
+                if let Some(p) = vp_i {
+                    tab_bar = Rect { height: 1, ..main };
+                    let view_title = plugin_views[p].first().map_or("view".to_string(), |v| v.1.clone());
+                    let layout = view_have.as_ref().filter(|(k, ..)| Some(k) == view_want.as_ref()).map(|(_, _, l)| l);
+                    let dim = TStyle::new().fg(Color::Rgb(0x8a, 0x91, 0x9c));
+                    let info = match (tab, layout) {
+                        (1, Some(l)) => vec![
+                            Span::styled(l["title"].as_str().unwrap_or("").to_string(), TStyle::new().add_modifier(ratatui::style::Modifier::BOLD)),
+                            Span::styled("   move: values there · click: mark it on the map · ← → step", dim),
+                        ],
+                        _ => vec![Span::styled(plugin_badge.clone().unwrap_or_default().trim().to_string(), dim)],
+                    };
+                    draw_tabs(f, tab_bar, tab, &view_title, info);
+                }
+                if tab == 1 && vp_i.is_some() {
                     view_rect = Rect { y: main.y + 1, height: main.height.saturating_sub(1), ..main };
-                    let tabs = format!(" 1 map · 2 {} ", plugin_views.iter().flatten().next().map_or("view", |v| v.1.as_str()));
                     let layout = view_have.as_ref().filter(|(k, ..)| Some(k) == view_want.as_ref()).map(|(_, _, l)| l);
                     let waiting = if view_want.is_some() { "drawing…" } else { "pick a flight first: 1 for the map, then F (or { })" };
-                    draw_view(f, main, layout, view_cursor, cpx, &tabs, waiting);
+                    draw_view(f, view_rect, layout, view_cursor, cpx, waiting);
                 } else {
                     view_rect = Rect::default();
                 }
@@ -6874,6 +6910,15 @@ async fn main() -> Result<()> {
                     spans.insert(0, Span::styled(" mouse off · m ", TStyle::new().fg(Color::Black).bg(Color::Rgb(0xfb, 0xbf, 0x24))));
                 }
                 // The one plugin feature shown (a balloon flight), and how it's drawn.
+                // Flights mode: a one-at-a-time layer is up, though nothing's picked yet.
+                if plugin_badge.is_none()
+                    && let Some(p) = plugin_single.iter().position(|x| *x)
+                {
+                    let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc));
+                    let name = plugin_layer_titles.get(p).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| "one at a time".into());
+                    spans.insert(0, Span::styled(format!(" ◆ {name} · none picked "), st));
+                    spans.insert(1, Span::styled(" F pick · { } step ", dim));
+                }
                 if let Some(b) = &plugin_badge {
                     let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc));
                     spans.insert(0, Span::styled(b.clone(), st));
@@ -7000,8 +7045,9 @@ async fn main() -> Result<()> {
                     .copied()
                     .chain((panel_area.width > 0).then_some(panel_area))
                     .chain((switcher_rect.width > 0).then_some(switcher_rect))
-                    // The view tab covers the map.
+                    // The view tab covers the map; the tab bar sits over it.
                     .chain((tab == 1).then_some(map_area))
+                    .chain((tab_bar.width > 0).then_some(tab_bar))
                     .collect();
                 kstate.holes = holes.clone();
                 // A panel opened or closed: the satellite and trail images take the new holes now.
@@ -8412,6 +8458,7 @@ async fn main() -> Result<()> {
                             let _ = map.set_attribution(&id, &info.attribution);
                             note = Some((Instant::now(), format!("{}: every {} s", info.title, info.refresh_secs.max(15))));
                             plugin_views[i] = info.views.clone();
+                            plugin_layer_titles[i] = info.layer_title.clone();
                             if let Some(first) = info.variants.first() {
                                 plugin_variant[i] = Some(first.clone());
                                 plugin_variants[i] = info.variants.clone();
