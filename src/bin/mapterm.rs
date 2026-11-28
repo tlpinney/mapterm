@@ -4372,9 +4372,9 @@ fn json_feature_entry(f: &serde_json::Value, layer: &str) -> (String, Option<(f6
     (detail.join(" · "), bbox)
 }
 
-/// A plugin view asked for: the plugin, the view, the feature group, the variants shown, and
-/// the image's size in pixels.
-type ViewKey = (usize, String, String, Option<String>, u32, u32);
+/// A plugin view asked for: the plugin, the view, the feature group, the variants shown, the
+/// time span (whole seconds; None: all of it), and the image's size in pixels.
+type ViewKey = (usize, String, String, Option<String>, Option<(i64, i64)>, u32, u32);
 
 /// A plugin view drawn: its PNG and what the plugin says about it (where the plot and each
 /// strip are, in pixels, and the data drawn).
@@ -4387,12 +4387,16 @@ const VIEW_IMAGE: u32 = 4_000_000_008;
 fn spawn_view(prog: String, key: ViewKey, tx: mpsc::UnboundedSender<ViewDone>) {
     tokio::spawn(async move {
         let out = std::env::temp_dir().join(format!("mapterm-view-{}.png", std::process::id()));
-        let (_, name, group, variant, w, h) = &key;
+        let (_, name, group, variant, span, w, h) = &key;
         let size = format!("{w}x{h}");
         let out_s = out.to_string_lossy().to_string();
+        let (from, to) = span.map_or((String::new(), String::new()), |(a, b)| (a.to_string(), b.to_string()));
         let mut args = vec!["view", name.as_str(), "--group", group.as_str(), "--size", size.as_str(), "--out", out_s.as_str()];
         if let Some(v) = variant {
             args.extend(["--variant", v.as_str()]);
+        }
+        if span.is_some() {
+            args.extend(["--from", from.as_str(), "--to", to.as_str()]);
         }
         let r = async {
             let o = tokio::process::Command::new(&prog)
@@ -4438,25 +4442,6 @@ fn view_plugin(views: &[Vec<(String, String)>], single: &[bool], show: &[Show]) 
     (0..views.len()).filter(ok).find(|p| matches!(show.get(*p), Some(Show::Group(_)))).or_else(|| (0..views.len()).find(ok))
 }
 
-/// A line's value at time `t` (its times and values as a view prints them), interpolated
-/// between the reports around it; None outside its times or where it has none.
-fn line_at(line: &serde_json::Value, t: f64) -> Option<f64> {
-    let times: Vec<f64> = line["times"].as_array()?.iter().filter_map(serde_json::Value::as_f64).collect();
-    let values = line["values"].as_array()?;
-    if times.is_empty() || t < times[0] || t > *times.last()? {
-        return None;
-    }
-    let i = times.partition_point(|x| *x <= t).saturating_sub(1).min(times.len().saturating_sub(2));
-    let (a, b) = (values.get(i)?.as_f64(), values.get(i + 1).and_then(serde_json::Value::as_f64));
-    let (ta, tb) = (times[i], times.get(i + 1).copied().unwrap_or(times[i]));
-    match (a, b) {
-        (Some(a), Some(b)) if tb > ta => Some(a + (b - a) * ((t - ta) / (tb - ta)).clamp(0.0, 1.0)),
-        (Some(a), _) => Some(a),
-        (None, Some(b)) => Some(b),
-        _ => None,
-    }
-}
-
 /// Where on a path (its `samples` times, a value per vertex) time `t` falls: the vertex
 /// before it and how far on to the next.
 fn along_at(feat: &serde_json::Value, t: f64) -> Option<(usize, f64)> {
@@ -4473,12 +4458,14 @@ fn along_at(feat: &serde_json::Value, t: f64) -> Option<(usize, f64)> {
 /// range, the time axis, and at `cursor` (a time) a line down the strip under `hover` (the
 /// pointer's cell) with the time and its value beside the pointer, or without a pointer a
 /// line down every strip. `cell_px`: a cell's size in pixels.
+#[allow(clippy::too_many_arguments)]
 fn draw_view(
     f: &mut ratatui::Frame,
     area: Rect,
     layout: Option<&serde_json::Value>,
     cursor: Option<f64>,
     hover: Option<(u16, u16)>,
+    selection: Option<(f64, f64)>,
     cell_px: (f64, f64),
     waiting: &str,
 ) {
@@ -4545,54 +4532,80 @@ fn draw_view(
         buf.set_string(c.min(img.right().saturating_sub(label.chars().count() as u16)), axis_row, &label, dim);
     }
     buf.set_string(img.right().saturating_sub(4), axis_row.saturating_sub(1), "UTC", dim);
-    // The cursor. Under the pointer: a line down that strip and, beside the pointer, the
-    // time and that strip's value there. Without one (stepping with the arrows): a line down
-    // every strip.
+    // A segment being dragged across: its edges down the strips and a bar along the axis.
+    if let Some((a, b)) = selection.filter(|(a, b)| b > a) {
+        let accent = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc));
+        let (ca, cb) = (col_of(x0 + (a - t0) / (t1 - t0).max(1e-9) * (x1 - x0)), col_of(x0 + (b - t0) / (t1 - t0).max(1e-9) * (x1 - x0)));
+        for c in ca..=cb {
+            buf[(c, axis_row.saturating_sub(1))].set_symbol("━").set_style(accent);
+        }
+        for s in &strips {
+            for r in row_of(s["top"].as_f64().unwrap_or(0.0))..=row_of(s["bottom"].as_f64().unwrap_or(0.0)) {
+                buf[(ca, r)].set_symbol("┊").set_style(accent);
+                buf[(cb, r)].set_symbol("┊").set_style(accent);
+            }
+        }
+        buf.set_string(ca, axis_row.saturating_sub(2), format!(" {} – {} ", hms(a), hms(b)), accent);
+    }
+    // The cursor: on every strip, a dot on each line at the report nearest its time; beside
+    // the pointer, over a strip, that report's time and value.
     let Some(t) = cursor.filter(|t| (t0..=t1).contains(t)) else { return };
-    let cx = col_of(x0 + (t - t0) / (t1 - t0).max(1e-9) * (x1 - x0));
-    let accent = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc));
     let rows_of = |s: &serde_json::Value| (row_of(s["top"].as_f64().unwrap_or(0.0)), row_of(s["bottom"].as_f64().unwrap_or(0.0)));
-    let under = hover.and_then(|(_, hr)| strips.iter().find(|s| (rows_of(s).0..=rows_of(s).1).contains(&hr)));
-    match (hover, under) {
-        (Some((hc, hr)), Some(s)) => {
-            let (top, bottom) = rows_of(s);
-            for r in top..=bottom {
-                buf[(cx, r)].set_symbol("│").set_style(accent);
-            }
-            let lines = s["lines"].as_array().cloned().unwrap_or_default();
-            let unit = s["unit"].as_str().unwrap_or("");
-            let vals: Vec<String> = lines
-                .iter()
-                .filter_map(|ln| {
-                    let v = line_at(ln, t)?;
-                    Some(if lines.len() > 1 { format!("{} {unit} {}", num(v), ln["label"].as_str().unwrap_or("")) } else { format!("{} {unit}", num(v)) })
-                })
-                .collect();
-            if vals.is_empty() {
-                return;
-            }
-            let text = vec![
-                Line::from(Span::styled(format!(" {} UTC", hms(t)), dim)),
-                Line::from(Span::styled(format!(" {} ", vals.join(" · ")), TStyle::new().add_modifier(Modifier::BOLD))),
-            ];
-            let w = text.iter().map(|r| r.width() as u16).max().unwrap_or(10) + 3;
-            let h = 4;
-            // Beside the pointer, on the side with room, kept inside the tab.
-            let x = if hc + 2 + w <= img.right() { hc + 2 } else { hc.saturating_sub(w + 1).max(img.x) };
-            let y = hr.saturating_sub(1).max(img.y).min(img.bottom().saturating_sub(h));
-            let pop = Rect { x, y, width: w.min(img.width), height: h.min(img.height) };
-            f.render_widget(ratatui::widgets::Clear, pop);
-            f.render_widget(Paragraph::new(text).block(Block::bordered().border_style(accent)).style(TStyle::new().bg(Color::Rgb(0x16, 0x1a, 0x20))), pop);
+    let under = hover.and_then(|(_, hr)| strips.iter().position(|s| (rows_of(s).0..=rows_of(s).1).contains(&hr)));
+    let mut popup: Option<(String, Vec<String>)> = None;
+    for (si, s) in strips.iter().enumerate() {
+        let (top, bottom) = (s["top"].as_f64().unwrap_or(0.0), s["bottom"].as_f64().unwrap_or(0.0));
+        let (lo, hi) = (s["min"].as_f64().unwrap_or(0.0), s["max"].as_f64().unwrap_or(1.0));
+        let lines = s["lines"].as_array().cloned().unwrap_or_default();
+        let unit = s["unit"].as_str().unwrap_or("");
+        let mut vals = Vec::new();
+        let mut when = None;
+        for ln in &lines {
+            let Some((rt, v)) = nearest_report(ln, t) else { continue };
+            let rgb = ln["rgb"]
+                .as_array()
+                .map(|a| (a[0].as_u64().unwrap_or(255) as u8, a[1].as_u64().unwrap_or(255) as u8, a[2].as_u64().unwrap_or(255) as u8))
+                .unwrap_or((255, 255, 255));
+            let px = x0 + (rt - t0) / (t1 - t0).max(1e-9) * (x1 - x0);
+            let py = bottom - (v - lo) / (hi - lo).max(1e-12) * (bottom - top);
+            buf[(col_of(px), row_of(py))].set_symbol("●").set_style(TStyle::new().fg(Color::Rgb(rgb.0, rgb.1, rgb.2)).add_modifier(Modifier::BOLD));
+            vals.push(if lines.len() > 1 { format!("{} {unit} {}", num(v), ln["label"].as_str().unwrap_or("")) } else { format!("{} {unit}", num(v)) });
+            when.get_or_insert(rt);
         }
-        (Some(_), None) => {}
-        (None, _) => {
-            for s in &strips {
-                let (top, bottom) = rows_of(s);
-                for r in top..=bottom {
-                    buf[(cx, r)].set_symbol("│").set_style(accent);
-                }
-            }
+        if Some(si) == under
+            && let Some(rt) = when
+        {
+            popup = Some((format!(" {} UTC", hms(rt)), vals));
         }
+    }
+    if let (Some((hc, hr)), Some((time, vals))) = (hover, popup) {
+        let accent = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc));
+        let text =
+            vec![Line::from(Span::styled(time, dim)), Line::from(Span::styled(format!(" {} ", vals.join(" · ")), TStyle::new().add_modifier(Modifier::BOLD)))];
+        let w = text.iter().map(|r| r.width() as u16).max().unwrap_or(10) + 3;
+        let h = 4;
+        // Beside the pointer, on the side with room, kept inside the tab.
+        let x = if hc + 2 + w <= img.right() { hc + 2 } else { hc.saturating_sub(w + 1).max(img.x) };
+        let y = hr.saturating_sub(1).max(img.y).min(img.bottom().saturating_sub(h));
+        let pop = Rect { x, y, width: w.min(img.width), height: h.min(img.height) };
+        f.render_widget(ratatui::widgets::Clear, pop);
+        f.render_widget(Paragraph::new(text).block(Block::bordered().border_style(accent)).style(TStyle::new().bg(Color::Rgb(0x16, 0x1a, 0x20))), pop);
+    }
+}
+
+/// The report of a line (its times and values as a view prints them) nearest time `t` that
+/// has a value: its time and value.
+fn nearest_report(line: &serde_json::Value, t: f64) -> Option<(f64, f64)> {
+    let times = line["times"].as_array()?;
+    let values = line["values"].as_array()?;
+    let at = |k: usize| Some((times.get(k)?.as_f64()?, values.get(k)?.as_f64()?));
+    let i = times.partition_point(|x| x.as_f64().is_some_and(|x| x <= t));
+    // The nearest with a value before `t`, and after.
+    let before = (0..i).rev().find_map(at);
+    let after = (i..times.len()).find_map(at);
+    match (before, after) {
+        (Some(a), Some(b)) => Some(if t - a.0 <= b.0 - t { a } else { b }),
+        (a, b) => a.or(b),
     }
 }
 
@@ -5791,6 +5804,11 @@ async fn main() -> Result<()> {
     let mut view_cursor: Option<f64> = None;
     // The pointer's cell over the view tab (None: elsewhere, or keys moved the cursor).
     let mut view_hover: Option<(u16, u16)> = None;
+    // The view's zoom: the feature it's for and the span shown (None: all of it); the whole
+    // span of the feature last drawn whole; a drag across it (its start cell and time).
+    let mut view_span: Option<(String, f64, f64)> = None;
+    let mut view_full: Option<(String, f64, f64)> = None;
+    let mut view_drag: Option<(u16, f64)> = None;
     let (viewtx, mut viewrx) = mpsc::unbounded_channel::<ViewDone>();
     // A plugin feature clicked: its layer's title and the feature.
     let mut selected_plugin: Option<PluginHit> = None;
@@ -6329,7 +6347,8 @@ async fn main() -> Result<()> {
                     let p = view_plugin(&plugin_views, &plugin_single, &plugin_show)?;
                     let Show::Group(g) = plugin_show.get(p)? else { return None };
                     let (w, h) = ((view_rect.width as f64 * cpx.0) as u32, (view_rect.height as f64 * cpx.1) as u32);
-                    Some((p, plugin_views[p][0].0.clone(), g.clone(), plugin_variant[p].clone(), w, h))
+                    let span = view_span.as_ref().filter(|(sg, ..)| sg == g).map(|(_, a, b)| (*a as i64, *b as i64));
+                    Some((p, plugin_views[p][0].0.clone(), g.clone(), plugin_variant[p].clone(), span, w, h))
                 })
                 .flatten();
             if let Some(want) = view_want.clone()
@@ -6815,12 +6834,12 @@ async fn main() -> Result<()> {
                 if let Some(p) = vp_i {
                     tab_bar = Rect { height: 1, ..main };
                     let view_title = plugin_views[p].first().map_or("view".to_string(), |v| v.1.clone());
-                    let layout = view_have.as_ref().filter(|(k, ..)| Some(k) == view_want.as_ref()).map(|(_, _, l)| l);
+                    let layout = view_have.as_ref().filter(|(k, ..)| view_want.as_ref().is_some_and(|w| w.2 == k.2)).map(|(_, _, l)| l);
                     let dim = TStyle::new().fg(Color::Rgb(0x8a, 0x91, 0x9c));
                     let info = match (tab, layout) {
                         (1, Some(l)) => vec![
                             Span::styled(l["title"].as_str().unwrap_or("").to_string(), TStyle::new().add_modifier(ratatui::style::Modifier::BOLD)),
-                            Span::styled("   move: values there · click: mark it on the map · ← → step", dim),
+                            Span::styled("   hover: values · click: mark on map · drag: zoom to it · wheel ± · 0 all · ← → step", dim),
                         ],
                         _ => vec![Span::styled(plugin_badge.clone().unwrap_or_default().trim().to_string(), dim)],
                     };
@@ -6828,9 +6847,10 @@ async fn main() -> Result<()> {
                 }
                 if tab == 1 && vp_i.is_some() {
                     view_rect = Rect { y: main.y + 1, height: main.height.saturating_sub(1), ..main };
-                    let layout = view_have.as_ref().filter(|(k, ..)| Some(k) == view_want.as_ref()).map(|(_, _, l)| l);
+                    let layout = view_have.as_ref().filter(|(k, ..)| view_want.as_ref().is_some_and(|w| w.2 == k.2)).map(|(_, _, l)| l);
                     let waiting = if view_want.is_some() { "drawing…" } else { "pick a flight first: 1 for the map, then F (or { })" };
-                    draw_view(f, view_rect, layout, view_cursor, view_hover, cpx, waiting);
+                    let selection = view_drag.zip(view_cursor).map(|((_, a), b)| (a.min(b), a.max(b)));
+                    draw_view(f, view_rect, layout, view_cursor, view_hover, selection, cpx, waiting);
                 } else {
                     view_rect = Rect::default();
                 }
@@ -7047,7 +7067,8 @@ async fn main() -> Result<()> {
                     photo_placed = want;
                 }
                 // The view tab's chart, sent once and placed over the tab, a pixel a pixel.
-                let want_view = view_have.as_ref().filter(|(k, ..)| tab == 1 && kitty && view_rect.width > 0 && Some(k) == view_want.as_ref()).map(|(k, ..)| (k.clone(), view_rect));
+                // (The last one drawn of the same feature stays up while a new one is drawn.)
+                let want_view = view_have.as_ref().filter(|(k, ..)| tab == 1 && kitty && view_rect.width > 0 && view_want.as_ref().is_some_and(|w| w.2 == k.2)).map(|(k, ..)| (k.clone(), view_rect));
                 if want_view != view_placed {
                     if view_placed.is_some() {
                         out.write_all(mapterm::kitty::free(VIEW_IMAGE).as_bytes())?;
@@ -8472,7 +8493,14 @@ async fn main() -> Result<()> {
                         view_asking = None;
                     }
                     match r {
-                        Ok((png, layout)) => view_have = Some((key, png, layout)),
+                        Ok((png, layout)) => {
+                            if key.4.is_none()
+                                && let (Some(a), Some(b)) = (layout["t0"].as_f64(), layout["t1"].as_f64())
+                            {
+                                view_full = Some((key.2.clone(), a, b));
+                            }
+                            view_have = Some((key, png, layout));
+                        }
                         Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
                     }
                 }
@@ -8906,6 +8934,22 @@ async fn main() -> Result<()> {
                                     match k.code {
                                         KeyCode::Esc | KeyCode::Char('1') => {
                                             tab = 0;
+                                            continue;
+                                        }
+                                        // + -: zoom about the cursor (else the middle); 0: all of it.
+                                        KeyCode::Char(c @ ('+' | '=' | '-' | '0')) => {
+                                            if let Some(((_, _, g, ..), _, l)) = view_have.as_ref() {
+                                                let (t0, t1) = (l["t0"].as_f64().unwrap_or(0.0), l["t1"].as_f64().unwrap_or(1.0));
+                                                let full = view_full.as_ref().filter(|(fg, ..)| fg == g).map(|(_, a, b)| (*a, *b)).unwrap_or((t0, t1));
+                                                if c == '0' {
+                                                    view_span = None;
+                                                } else {
+                                                    let at = view_cursor.filter(|t| (t0..=t1).contains(t)).unwrap_or((t0 + t1) / 2.0);
+                                                    let f = if c == '-' { 1.0 / 0.7 } else { 0.7 };
+                                                    let (a, b) = ((at - (at - t0) * f).max(full.0), (at + (t1 - at) * f).min(full.1));
+                                                    view_span = (b - a >= 60.0 && (a > full.0 + 1.0 || b < full.1 - 1.0)).then(|| (g.clone(), a, b));
+                                                }
+                                            }
                                             continue;
                                         }
                                         KeyCode::Left | KeyCode::Right => {
@@ -9743,12 +9787,50 @@ async fn main() -> Result<()> {
                                         let (x0, x1) = (l["x0"].as_f64().unwrap_or(0.0), l["x1"].as_f64().unwrap_or(1.0));
                                         let (t0, t1) = (l["t0"].as_f64().unwrap_or(0.0), l["t1"].as_f64().unwrap_or(1.0));
                                         let t = t0 + ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) * (t1 - t0);
+                                        let group = g.clone();
+                                        // Zoom by `f` about time `at` (f < 1 in), kept inside the
+                                        // feature's whole span; all of it is no zoom.
+                                        let full = view_full.as_ref().filter(|(fg, ..)| *fg == group).map(|(_, a, b)| (*a, *b)).unwrap_or((t0, t1));
+                                        let zoom_to = |a: f64, b: f64| -> Option<(String, f64, f64)> {
+                                            let (a, b) = (a.max(full.0), b.min(full.1));
+                                            (b - a >= 60.0 && (a > full.0 + 1.0 || b < full.1 - 1.0)).then(|| (group.clone(), a, b))
+                                        };
                                         match m.kind {
-                                            event::MouseEventKind::Moved | event::MouseEventKind::Drag(_) => {
+                                            event::MouseEventKind::Moved => {
                                                 view_cursor = Some(t);
                                                 view_hover = Some(cell);
                                             }
+                                            // Dragging marks a segment, zoomed to when let go.
+                                            event::MouseEventKind::Drag(event::MouseButton::Left) => {
+                                                view_cursor = Some(t);
+                                                view_hover = None;
+                                            }
+                                            event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown => {
+                                                let span = t1 - t0;
+                                                let shift = m.modifiers.contains(event::KeyModifiers::SHIFT);
+                                                let (a, b) = if shift {
+                                                    // Pan by a tenth of the span.
+                                                    let d = span * 0.1 * if m.kind == event::MouseEventKind::ScrollUp { -1.0 } else { 1.0 };
+                                                    let d = d.clamp(full.0 - t0, full.1 - t1);
+                                                    (t0 + d, t1 + d)
+                                                } else {
+                                                    let f = if m.kind == event::MouseEventKind::ScrollUp { 0.7 } else { 1.0 / 0.7 };
+                                                    (t - (t - t0) * f, t + (t1 - t) * f)
+                                                };
+                                                view_span = zoom_to(a, b);
+                                            }
                                             event::MouseEventKind::Down(event::MouseButton::Left) => {
+                                                view_drag = Some((cell.0, t));
+                                                view_cursor = Some(t);
+                                            }
+                                            event::MouseEventKind::Up(event::MouseButton::Left) if view_drag.is_some_and(|(c, _)| c.abs_diff(cell.0) >= 2) => {
+                                                // A segment: zoom to it.
+                                                let (_, a) = view_drag.take().expect("checked");
+                                                view_span = zoom_to(a.min(t), a.max(t));
+                                                note = Some((Instant::now(), format!("{} – {} · wheel zooms · 0 all of it", hms(a.min(t)), hms(a.max(t)))));
+                                            }
+                                            event::MouseEventKind::Up(event::MouseButton::Left) => {
+                                                view_drag = None;
                                                 view_cursor = Some(t);
                                                 // On the map: the path of the first variant shown.
                                                 let first = variant.as_deref().and_then(|v| v.split('+').next()).map(str::to_string);
@@ -9767,6 +9849,9 @@ async fn main() -> Result<()> {
                                     }
                                     if !view_rect.contains(pos) {
                                         view_hover = None;
+                                        if matches!(m.kind, event::MouseEventKind::Up(_)) {
+                                            view_drag = None;
+                                        }
                                     }
                                     continue;
                                 }
@@ -10219,6 +10304,16 @@ impl Bucket {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nearest_reports() {
+        let l = serde_json::json!({"times": [0.0, 10.0, 20.0, 30.0], "values": [1.0, null, 3.0, 4.0]});
+        // 10 has no value: 0 is 9 away, 20 is 11.
+        assert_eq!(super::nearest_report(&l, 9.0), Some((0.0, 1.0)));
+        assert_eq!(super::nearest_report(&l, 16.0), Some((20.0, 3.0)));
+        assert_eq!(super::nearest_report(&l, 99.0), Some((30.0, 4.0)));
+        assert_eq!(super::nearest_report(&l, -5.0), Some((0.0, 1.0)));
+    }
+
     #[test]
     fn credits_break_between_credits() {
         let items: Vec<String> =
