@@ -4468,13 +4468,13 @@ fn draw_view(
     selection: Option<(f64, f64)>,
     cell_px: (f64, f64),
     waiting: &str,
-) {
+) -> Vec<ViewDot> {
     use ratatui::style::Modifier;
     let dim = TStyle::new().fg(Color::Rgb(0x8a, 0x91, 0x9c));
     f.render_widget(ratatui::widgets::Clear, area);
     let Some(l) = layout else {
         f.render_widget(Paragraph::new(Span::styled(format!(" {waiting}"), dim)), Rect { y: area.y + 1, height: 1, ..area });
-        return;
+        return Vec::new();
     };
     let img = area;
     let col_of = |px: f64| img.x + (px / cell_px.0).floor().clamp(0.0, (img.width.saturating_sub(1)) as f64) as u16;
@@ -4549,8 +4549,9 @@ fn draw_view(
     }
     // The cursor: on every strip, a dot on each line at the report nearest its time; beside
     // the pointer, over a strip, that report's time and value.
-    let Some(t) = cursor.filter(|t| (t0..=t1).contains(t)) else { return };
+    let Some(t) = cursor.filter(|t| (t0..=t1).contains(t)) else { return Vec::new() };
     let rows_of = |s: &serde_json::Value| (row_of(s["top"].as_f64().unwrap_or(0.0)), row_of(s["bottom"].as_f64().unwrap_or(0.0)));
+    let mut dots = Vec::new();
     let under = hover.and_then(|(_, hr)| strips.iter().position(|s| (rows_of(s).0..=rows_of(s).1).contains(&hr)));
     let mut popup: Option<(String, Vec<String>)> = None;
     for (si, s) in strips.iter().enumerate() {
@@ -4568,7 +4569,8 @@ fn draw_view(
                 .unwrap_or((255, 255, 255));
             let px = x0 + (rt - t0) / (t1 - t0).max(1e-9) * (x1 - x0);
             let py = bottom - (v - lo) / (hi - lo).max(1e-12) * (bottom - top);
-            buf[(col_of(px), row_of(py))].set_symbol("●").set_style(TStyle::new().fg(Color::Rgb(rgb.0, rgb.1, rgb.2)).add_modifier(Modifier::BOLD));
+            // A dot on the line, drawn as an image at that pixel (placed later).
+            dots.push((rgb, px, py));
             vals.push(if lines.len() > 1 { format!("{} {unit} {}", num(v), ln["label"].as_str().unwrap_or("")) } else { format!("{} {unit}", num(v)) });
             when.get_or_insert(rt);
         }
@@ -4591,6 +4593,42 @@ fn draw_view(
         f.render_widget(ratatui::widgets::Clear, pop);
         f.render_widget(Paragraph::new(text).block(Block::bordered().border_style(accent)).style(TStyle::new().bg(Color::Rgb(0x16, 0x1a, 0x20))), pop);
     }
+    dots
+}
+
+/// A view dot as placed: its image, color, size, and cell and offset in it (pixels).
+type DotPlaced = (u32, (u8, u8, u8), u32, u16, u16, u32, u32);
+
+/// A dot to draw on a view's line: its color, and where (pixels from the view's top left).
+type ViewDot = ((u8, u8, u8), f64, f64);
+
+/// The view's chart image and its dots sit below cells with a background of their own (kitty
+/// draws images at or past this under them), so the hover box covers them.
+const VIEW_Z: i32 = -2_000_000_000;
+/// The dots, over the chart.
+const VIEW_DOT_Z: i32 = -1_900_000_000;
+/// The first kitty image of a view's dots (one each).
+const VIEW_DOT_IMAGE: u32 = 4_000_000_100;
+
+/// A dot `d` pixels across in `rgb`, with a dark ring round it, as RGBA.
+fn dot_rgba(d: u32, rgb: (u8, u8, u8)) -> Vec<u8> {
+    let mut out = vec![0u8; (d * d * 4) as usize];
+    let r = d as f64 / 2.0;
+    for y in 0..d {
+        for x in 0..d {
+            let dist = ((x as f64 + 0.5 - r).powi(2) + (y as f64 + 0.5 - r).powi(2)).sqrt();
+            // Antialiased edge; the outer 2 px a dark ring.
+            let alpha = (r - dist + 0.5).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let ring = dist > r - 2.0;
+            let c = if ring { (0x10, 0x12, 0x16) } else { rgb };
+            let i = ((y * d + x) * 4) as usize;
+            out[i..i + 4].copy_from_slice(&[c.0, c.1, c.2, (alpha * 255.0) as u8]);
+        }
+    }
+    out
 }
 
 /// The report of a line (its times and values as a view prints them) nearest time `t` that
@@ -5809,6 +5847,9 @@ async fn main() -> Result<()> {
     let mut view_span: Option<(String, f64, f64)> = None;
     let mut view_full: Option<(String, f64, f64)> = None;
     let mut view_drag: Option<(u16, f64)> = None;
+    // The dots on the view's lines this frame, and those placed (image, color, size, where).
+    let mut view_dots: Vec<ViewDot> = Vec::new();
+    let mut dots_placed: Vec<DotPlaced> = Vec::new();
     let (viewtx, mut viewrx) = mpsc::unbounded_channel::<ViewDone>();
     // A plugin feature clicked: its layer's title and the feature.
     let mut selected_plugin: Option<PluginHit> = None;
@@ -6839,7 +6880,7 @@ async fn main() -> Result<()> {
                     let info = match (tab, layout) {
                         (1, Some(l)) => vec![
                             Span::styled(l["title"].as_str().unwrap_or("").to_string(), TStyle::new().add_modifier(ratatui::style::Modifier::BOLD)),
-                            Span::styled("   hover: values · click: mark on map · drag: zoom to it · wheel ± · 0 all · ← → step", dim),
+                            Span::styled("   hover: values · click: mark on map · drag: zoom to it · wheel ± · esc/0 all · ← → step", dim),
                         ],
                         _ => vec![Span::styled(plugin_badge.clone().unwrap_or_default().trim().to_string(), dim)],
                     };
@@ -6850,9 +6891,10 @@ async fn main() -> Result<()> {
                     let layout = view_have.as_ref().filter(|(k, ..)| view_want.as_ref().is_some_and(|w| w.2 == k.2)).map(|(_, _, l)| l);
                     let waiting = if view_want.is_some() { "drawing…" } else { "pick a flight first: 1 for the map, then F (or { })" };
                     let selection = view_drag.zip(view_cursor).map(|((_, a), b)| (a.min(b), a.max(b)));
-                    draw_view(f, view_rect, layout, view_cursor, view_hover, selection, cpx, waiting);
+                    view_dots = draw_view(f, view_rect, layout, view_cursor, view_hover, selection, cpx, waiting);
                 } else {
                     view_rect = Rect::default();
+                    view_dots.clear();
                 }
                 // The base map switcher over everything on the map.
                 (switcher_rect, switcher_rows) = match &switcher {
@@ -7076,9 +7118,45 @@ async fn main() -> Result<()> {
                     if let (Some((_, png, _)), Some(((.., w, h), r))) = (view_have.as_ref(), want_view.as_ref()) {
                         let sent = if shm { mapterm::kitty::transmit_shm(VIEW_IMAGE, png) } else { None }.unwrap_or_else(|| mapterm::kitty::transmit(VIEW_IMAGE, png));
                         out.write_all(sent.as_bytes())?;
-                        out.write_all(mapterm::kitty::place(VIEW_IMAGE, 1, r.x, r.y, (0, 0, *w, *h), r.width, r.height, -1).as_bytes())?;
+                        out.write_all(mapterm::kitty::place(VIEW_IMAGE, 1, r.x, r.y, (0, 0, *w, *h), r.width, r.height, VIEW_Z).as_bytes())?;
                     }
                     view_placed = want_view;
+                }
+                // The dots on the view's lines: each its own small image, at its pixel.
+                {
+                    let d = ((cpx.1 * 0.45).round() as u32).clamp(8, 24);
+                    let want: Vec<DotPlaced> = if tab == 1 && kitty && view_placed.is_some() {
+                        view_dots
+                            .iter()
+                            .enumerate()
+                            .take(32)
+                            .map(|(n, (rgb, px, py))| {
+                                let (ax, ay) = (view_rect.x as f64 * cpx.0 + px - d as f64 / 2.0, view_rect.y as f64 * cpx.1 + py - d as f64 / 2.0);
+                                let (col, row) = ((ax / cpx.0).floor().max(0.0), (ay / cpx.1).floor().max(0.0));
+                                (VIEW_DOT_IMAGE + n as u32, *rgb, d, col as u16, row as u16, (ax - col * cpx.0).max(0.0) as u32, (ay - row * cpx.1).max(0.0) as u32)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if want != dots_placed {
+                        for old in &dots_placed {
+                            if !want.iter().any(|w| w.0 == old.0) {
+                                out.write_all(mapterm::kitty::free(old.0).as_bytes())?;
+                            }
+                        }
+                        for w in &want {
+                            let prev = dots_placed.iter().find(|p| p.0 == w.0);
+                            // A new color or size: the image again.
+                            if prev.is_none_or(|p| p.1 != w.1 || p.2 != w.2) {
+                                out.write_all(mapterm::kitty::transmit_rgba(w.0, w.2, w.2, &dot_rgba(w.2, w.1), shm).as_bytes())?;
+                            }
+                            if prev != Some(w) {
+                                out.write_all(mapterm::kitty::place_px(w.0, w.3, w.4, w.5, w.6, (0, 0, w.2, w.2), VIEW_DOT_Z).as_bytes())?;
+                            }
+                        }
+                        dots_placed = want;
+                    }
                 }
                 // Images of live layers just turned off.
                 for id in free_images.drain(..) {
@@ -8932,8 +9010,21 @@ async fn main() -> Result<()> {
                                 // back to the map. Other keys work as on the map.
                                 if tab == 1 {
                                     match k.code {
-                                        KeyCode::Esc | KeyCode::Char('1') => {
+                                        KeyCode::Char('1') => {
                                             tab = 0;
+                                            continue;
+                                        }
+                                        // esc: a drag let go of, else the zoom undone, else the
+                                        // cursor taken away. (1 is the map.)
+                                        KeyCode::Esc => {
+                                            if view_drag.is_some() {
+                                                view_drag = None;
+                                            } else if view_span.is_some() {
+                                                view_span = None;
+                                                note = Some((Instant::now(), "all of it".into()));
+                                            } else {
+                                                (view_cursor, view_hover) = (None, None);
+                                            }
                                             continue;
                                         }
                                         // + -: zoom about the cursor (else the middle); 0: all of it.
