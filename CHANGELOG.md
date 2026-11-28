@@ -6,6 +6,11 @@ All notable changes to mapterm are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `m` turns the mouse off and on (off, the terminal selects text and scrolls; the status
+  line says so); the next base map moved to `M` (`'` goes back, `b` lists them).
+
 ### Added
 
 - Plugin layers that say they're one at a time (`one_at_a_time` in `--describe`) start

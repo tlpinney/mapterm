@@ -50,7 +50,7 @@ mapterm goes easy on these free services:
 
 - The map switches to `mapterm-aviation`, a dark, quiet style for this: dim land
   and water, only motorways and larger places, and airports standing out (codes
-  from zoom 7, runways from zoom 10, taxiways and aprons closer in). `m` cycles to
+  from zoom 7, runways from zoom 10, taxiways and aprons closer in). `M` cycles to
   the others; `--raster esri-dark` or `--raster esri` with `v` twice (roads and
   labels off) puts the planes over imagery alone.
 - Each aircraft is an arrow along its track, colored by altitude (gray on the
@@ -292,7 +292,7 @@ mapterm --radar --at here -z 6
 
 Rain and snow worldwide from [RainViewer](https://www.rainviewer.com) (no key), drawn over
 the map. With `--radar` or `--alerts` the map switches to `mapterm-weather` (unless you give
-`--style`, a source or `--light`; `m` cycles styles): greys only, so the radar and alert
+`--style`, a source or `--light`; `M` cycles styles): greys only, so the radar and alert
 colors are the only color on it, with water a slightly different grey rather than blue
 (light rain is blue), coastlines and state and country borders as lines that stay readable
 over the radar, motorways faintly, and city names light enough to read over rain. The radar

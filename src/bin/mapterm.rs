@@ -1711,6 +1711,7 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("S", "sessions: open one, or save this view"),
                 ("B", "places: fly to one, or save this spot"),
                 ("F", "features: fly to a named feature of the data and plugin layers"),
+                ("m", "mouse on or off (off: the terminal selects text and scrolls)"),
                 ("{ }", "the previous or next one, in a one-at-a-time layer (flights)"),
                 ("T", "how a plugin layer is drawn: its variants, then two side by side (tracks)"),
                 ("w", "walk mode, from a street-level photo (WASD, Q/E)"),
@@ -1723,7 +1724,7 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("L", "layers: live, imagery overlays, data, legends"),
                 ("K", "legends on or off"),
                 ("D", "data sources: updated when, errors, time"),
-                ("m M", "next or previous base map"),
+                ("M", "next base map (' the one before, b all of them)"),
                 ("'", "back to the base map before"),
                 ("t", "light or dark"),
                 ("n", "labels on or off"),
@@ -5129,7 +5130,7 @@ async fn main() -> Result<()> {
 
     // Raster drawing: real images with kitty graphics, else cell background colors.
     let has_raster = map.sources().any(|(_, s)| matches!(s, MapSource::Raster(_)));
-    // Imagery picked later (b, m) turns it on then.
+    // Imagery picked later (b) turns it on then.
     let mut kitty = (has_raster || a.radar || a.sky.is_some() || a.scenes.is_some()) && mapterm::kitty::supported();
     // Experimental pixel mode: fills and lines as an image, labels as text (MAPTERM_PIXELS=1).
     let pixels_on = std::env::var("MAPTERM_PIXELS").is_ok_and(|v| !v.is_empty() && v != "0") && mapterm::kitty::supported();
@@ -5181,6 +5182,9 @@ async fn main() -> Result<()> {
     // Fading sends each new tile a few more times: cheap through shared memory, not inline.
     map.pixel_fade = pixels_on && pixels_shm;
     crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+    // m: the mouse to mapterm (clicks, drags, the wheel) or, off, to the terminal (selecting
+    // and copying text, its scrollback).
+    let mut mouse_on = true;
     let (ktx, mut krx) = mpsc::unbounded_channel::<Event>();
     std::thread::spawn(move || {
         while let Ok(ev) = event::read() {
@@ -6623,6 +6627,10 @@ async fn main() -> Result<()> {
                         Span::styled("█", TStyle::new().fg(Color::Rgb(127, 178, 255))),
                         Span::styled("  ↑↓ choose · enter go · esc close ", dim),
                     ];
+                }
+                // The mouse left to the terminal says so.
+                if !mouse_on {
+                    spans.insert(0, Span::styled(" mouse off · m ", TStyle::new().fg(Color::Black).bg(Color::Rgb(0xfb, 0xbf, 0x24))));
                 }
                 // The one plugin feature shown (a balloon flight), and how it's drawn.
                 if let Some(b) = &plugin_badge {
@@ -9146,10 +9154,10 @@ async fn main() -> Result<()> {
                                             out.flush()?;
                                         }
                                     }
-                                    // m / M: the next or previous base map; ': the one before; b: the
-                                    // switcher.
-                                    KeyCode::Char(c @ ('m' | 'M')) => {
-                                        let i = mapterm::basemaps::step(bases.len(), want_base.unwrap_or(base_at), c == 'm');
+                                    // M: the next base map; ': the one before; b: the switcher. (m is
+                                    // the mouse.)
+                                    KeyCode::Char('M') => {
+                                        let i = mapterm::basemaps::step(bases.len(), want_base.unwrap_or(base_at), true);
                                         want_base = Some(i);
                                         note = Some((Instant::now(), format!("base map: {}", bases[i].label)));
                                     }
@@ -9219,6 +9227,23 @@ async fn main() -> Result<()> {
                                                 Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
                                             }
                                         }
+                                    }
+                                    // m: the mouse on or off.
+                                    KeyCode::Char('m') => {
+                                        mouse_on = !mouse_on;
+                                        let r = if mouse_on {
+                                            crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)
+                                        } else {
+                                            crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)
+                                        };
+                                        note = Some((
+                                            Instant::now(),
+                                            match (r, mouse_on) {
+                                                (Err(e), _) => format!("mouse: {e}"),
+                                                (_, true) => "mouse on".into(),
+                                                (_, false) => "mouse off: the terminal selects and scrolls · m turns it back on".into(),
+                                            },
+                                        ));
                                     }
                                     // F: the named features of the data and plugin layers, to fly to.
                                     KeyCode::Char('F') => {
