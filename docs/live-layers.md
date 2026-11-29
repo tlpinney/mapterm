@@ -219,6 +219,16 @@ home value, working from home, the average commute, and born abroad. Small tract
 figures have wide margins of error; the county and state columns are there to compare.
 Outlines are kept 90 days and profiles 30 in `~/.cache/mapterm/census`.
 
+`--census-map [MEASURE]` shades the map instead: every county when zoomed out, and from
+zoom 8 every census tract of the states in view, in seven classes (quantiles: about as
+many areas in each) by `density` (the default), `income`, `age`, `rent`, `home-value`,
+`poverty`, `degree`, `wfh` or `population`, with a legend; `C` steps through them. It
+needs no key: it reads the Census Bureau's bulk files, the ACS 5-year tables (2020-2024),
+each the whole country in one 18-27 MB download, and the 2024 cartographic boundary files
+(counties 12 MB, a state's tracts 1-4 MB). Each is downloaded once and kept; of a table,
+only its county and tract rows (about 2 MB). Clicking an area gives its profile, as with
+`--census`.
+
 ## Street-level photos
 
 `--streetview` shows street-level photos from [Mapillary](https://www.mapillary.com)

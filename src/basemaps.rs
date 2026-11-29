@@ -153,6 +153,7 @@ pub const LIVE: &[Live] = &[
     Live { key: "cells", label: "mobile cells", detail: "OpenCelliD, estimated" },
     Live { key: "mapillary", label: "street view", detail: "Mapillary photos: where, and click for one" },
     Live { key: "census", label: "census", detail: "US tracts: people and homes where you click" },
+    Live { key: "census-map", label: "census map", detail: "counties and tracts shaded by a measure · C" },
     Live { key: "radar", label: "radar", detail: "rain and snow · R" },
     Live { key: "sky", label: "weather satellites", detail: "GOES, Himawari or VIIRS pictures (NASA)" },
     Live { key: "scenes", label: "image history", detail: "Sentinel-2 and Landsat images of this spot, by date" },

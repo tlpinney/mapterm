@@ -214,6 +214,12 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 need no key, the profile a free Census API key
                 (api.census.gov/data/key_signup.html): --census-key-cmd 'pass census/key',
                 else CENSUS_API_KEY
+  --census-map [density|income|age|rent|home-value|poverty|degree|wfh|population]
+                counties (zoomed out) and census tracts (from zoom 8) shaded by a measure
+                from the ACS 5-year estimates (2020-2024), with a legend; C changes the
+                measure. From the Census Bureau's bulk files, no key: each table and
+                boundary file is downloaded once and kept in ~/.cache/mapterm/census.
+                Clicking an area gives its profile, as --census
   --streetview  street-level photos from Mapillary (CC BY-SA 4.0): click the map where
                 nothing else is and the panel shows the nearest photo (an image where the
                 terminal shows them), when and which way it was taken, who took it and its
@@ -377,6 +383,8 @@ struct Args {
     census: bool,
     /// --census-key-cmd: prints the Census Data API key.
     census_key_cmd: Option<String>,
+    /// --census-map [MEASURE]: counties and tracts shaded by a measure (its index).
+    census_map: Option<usize>,
     /// --streetview: Mapillary's street-level photos where the map is clicked.
     streetview: bool,
     /// --mapillary-key-cmd: prints the Mapillary token.
@@ -480,6 +488,7 @@ fn args() -> Result<Args> {
         streetview: false,
         census: false,
         census_key_cmd: None,
+        census_map: None,
         mapillary_key_cmd: None,
         cells_download: None,
         opencellid_key_cmd: None,
@@ -660,6 +669,12 @@ fn args() -> Result<Args> {
             "--cells" => a.cells = true,
             "--streetview" | "--mapillary" => a.streetview = true,
             "--census" => a.census = true,
+            "--census-map" => {
+                // The measure is optional: take the next argument only if it names one.
+                let m = it.next_if(|n| mapterm::census::map_measure(n).is_some());
+                a.census_map = Some(m.and_then(|n| mapterm::census::map_measure(&n)).unwrap_or(0));
+                a.census = true;
+            }
             "--census-key-cmd" => a.census_key_cmd = Some(it.next().context("--census-key-cmd CMD")?),
             "--mapillary-key-cmd" => a.mapillary_key_cmd = Some(it.next().context("--mapillary-key-cmd CMD")?),
             "--cells-download" => {
@@ -862,6 +877,7 @@ fn live_sources(key: &str) -> &'static [&'static str] {
         "cells" => &[CELLS],
         "mapillary" => &[MLY, MLY_TILES],
         "census" => &[CENSUS],
+        "census-map" => &[CMAP, CMAP_TILES],
         "alerts" => &[ALERTS, ALERT_TILES],
         "quakes" => &[QUAKES],
         "fires" => &[FIRES, FIRE_AREAS, FIRE_TILES],
@@ -1418,6 +1434,9 @@ const TOWERS: &str = "fcc-towers";
 const TOWERS_MIN_ZOOM: f64 = 8.0;
 /// The census tract clicked (with --census): its outline.
 const CENSUS: &str = "census-tract";
+/// The census map (--census-map): areas shaded by a measure, and their image tiles.
+const CMAP: &str = "census-map";
+const CMAP_TILES: &str = "census-map-tiles";
 /// Where Mapillary has street-level photos (with --streetview).
 const MLY: &str = "mapillary-coverage";
 /// Its sequence lines as image tiles, where the terminal shows images.
@@ -1732,6 +1751,7 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("B", "places: fly to one, or save this spot"),
                 ("F", "features: fly to a named feature of the data and plugin layers"),
                 ("m", "mouse on or off (off: the terminal selects text and scrolls)"),
+                ("C", "the census map's next measure"),
                 ("1 2", "tabs: the map, a plugin's view of the picked feature (telemetry)"),
                 ("{ }", "the previous or next one, in a one-at-a-time layer (flights)"),
                 ("T", "how a plugin layer is drawn: its variants, then two side by side (tracks)"),
@@ -3591,6 +3611,7 @@ const STARTABLE: &[(&str, &str)] = &[
     ("cells", "--cells"),
     ("mapillary", "--streetview"),
     ("census", "--census"),
+    ("census-map", "--census-map"),
     ("alerts", "--alerts"),
     ("quakes", "--quakes"),
     ("fires", "--fires"),
@@ -3611,6 +3632,45 @@ fn add_census(map: &mut Map) -> Result<()> {
     map.add_source(CENSUS, empty_source()?)?;
     let before = under(map, MOVING);
     map.add_layers(mapterm::geojson::overlay_layers(CENSUS, Color::Rgb(0x2d, 0xd4, 0xbf), true), before.as_deref())
+}
+
+/// The census map's source and layers ([`CMAP`]): fills in each area's `color`, with an
+/// outline; where the terminal shows images, as tiles ([`CMAP_TILES`]), the braille ones
+/// hidden. Under the census tract outline, and what moves.
+fn add_census_map(map: &mut Map, tiles: &Arc<mapterm::areas::AreaTiles>) -> Result<()> {
+    let docs = [
+        serde_json::json!({"id": format!("{CMAP}-fill"), "type": "fill", "source": CMAP, "paint": {"fill-color": ["get", "color"], "fill-opacity": 0.55}}),
+        serde_json::json!({"id": format!("{CMAP}-line"), "type": "line", "source": CMAP, "paint": {"line-color": ["get", "color"], "line-width": 1}}),
+    ];
+    let layers: Vec<StyleLayer> = docs.iter().map(|d| StyleLayer::from_json(d).map(|l| l.0)).collect::<Result<_>>()?;
+    let before = under(map, &[CENSUS]).or_else(|| under(map, MOVING));
+    let fills = [format!("{CMAP}-fill"), format!("{CMAP}-line")];
+    let hide: Vec<&str> = fills.iter().map(String::as_str).collect();
+    let tiles = mapterm::kitty::supported()
+        .then(|| mapterm::areas::tile_source(tiles.clone(), "census-map", mapterm::census::CREDIT).map(|s| (CMAP_TILES, MapSource::raster(s), &hide[..])))
+        .transpose()?;
+    add_areas(map, CMAP, mapterm::census::CREDIT, layers, tiles, before.as_deref())
+}
+
+/// What the census map's downloads bring back.
+enum CmapEvent {
+    Counties(Result<Vec<mapterm::census::Shape>>),
+    States(Result<Vec<mapterm::census::Shape>>),
+    Tracts(String, Result<Vec<mapterm::census::Shape>>),
+    Table(String, Result<mapterm::census::Table>),
+}
+
+/// Fetch something for the census map in the background, once (`key` in `loading`).
+fn cmap_fetch<F>(key: String, loading: &mut std::collections::HashSet<String>, tx: &mpsc::UnboundedSender<CmapEvent>, fut: F)
+where
+    F: std::future::Future<Output = CmapEvent> + Send + 'static,
+{
+    if loading.insert(key) {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+    }
 }
 
 /// Mapillary's coverage (where there are street-level photos) as source and layers [`MLY`],
@@ -6008,6 +6068,20 @@ async fn main() -> Result<()> {
     let mut census_pick: Option<CensusPick> = None;
     let mut census_asking = false;
     let (censustx, mut censusrx) = mpsc::unbounded_channel::<CensusEvent>();
+    // --census-map: what's downloaded (each once: counties, states, each state's tracts, the
+    // tables), what's under way, what was last drawn, and its legend.
+    let cmap_tiles = Arc::new(mapterm::areas::AreaTiles::default());
+    let mut cmap_counties: Option<Arc<Vec<mapterm::census::Shape>>> = None;
+    let mut cmap_states: Option<Arc<Vec<mapterm::census::Shape>>> = None;
+    let mut cmap_tracts: std::collections::HashMap<String, Arc<Vec<mapterm::census::Shape>>> = std::collections::HashMap::new();
+    let mut cmap_tables: std::collections::HashMap<String, mapterm::census::Table> = std::collections::HashMap::new();
+    let mut cmap_loading: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cmap_drawn: Option<(mapterm::census::Level, usize, Vec<String>, usize)> = None;
+    let mut cmap_legend: Option<mapterm::legend::Legend> = None;
+    let (cmaptx, mut cmaprx) = mpsc::unbounded_channel::<CmapEvent>();
+    if a.census_map.is_some() {
+        add_census_map(&mut map, &cmap_tiles)?;
+    }
     if a.census {
         add_census(&mut map)?;
     }
@@ -6165,6 +6239,7 @@ async fn main() -> Result<()> {
             "cells" => a.cells,
             "mapillary" => a.streetview,
             "census" => a.census,
+            "census-map" => a.census_map.is_some(),
             "radar" => radar.is_some(),
             "sky" => sky.is_some(),
             "scenes" => scenes.is_some(),
@@ -6254,6 +6329,80 @@ async fn main() -> Result<()> {
                     1
                 };
                 r.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
+            }
+            // The census map: what the view needs (counties, or the tracts of the states in it,
+            // and the measure's tables), fetched once each; drawn again when that changes.
+            if let Some(mi) = a.census_map.filter(|_| !live_off.contains_key("census-map")) {
+                let m = &mapterm::census::MAP_MEASURES[mi];
+                let level = mapterm::census::Level::at(draw_cam.zoom);
+                cmap_fetch("counties".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::Counties(mapterm::census::counties().await) });
+                cmap_fetch("states".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::States(mapterm::census::states().await) });
+                for t in mapterm::census::tables_for(m) {
+                    let key = format!("table-{t}");
+                    cmap_fetch(key, &mut cmap_loading, &cmaptx, async move { CmapEvent::Table(t.clone(), mapterm::census::bulk_table(&t).await) });
+                }
+                // The states in view (for their tracts).
+                let vp = Viewport::new(&draw_cam, map_area);
+                let (w, n) = vp.cell_to_lonlat(0, 0);
+                let (e, so) = vp.cell_to_lonlat(map_area.width, map_area.height);
+                let in_view = |b: &(f64, f64, f64, f64)| b.0 <= e && b.2 >= w && b.1 <= n && b.3 >= so;
+                let mut states_here: Vec<String> = Vec::new();
+                if level == mapterm::census::Level::Tract
+                    && let Some(st) = &cmap_states
+                {
+                    states_here = st.iter().filter(|s| in_view(&s.bbox)).map(|s| s.geoid.clone()).collect();
+                    states_here.sort();
+                    for fips in &states_here {
+                        let f = fips.clone();
+                        cmap_fetch(format!("tracts-{fips}"), &mut cmap_loading, &cmaptx, async move { CmapEvent::Tracts(f.clone(), mapterm::census::tracts(&f).await) });
+                    }
+                }
+                let tables_in = mapterm::census::tables_for(m).iter().filter(|t| cmap_tables.contains_key(*t)).count();
+                let loaded: Vec<String> = states_here.iter().filter(|f| cmap_tracts.contains_key(*f)).cloned().collect();
+                let want = (level, mi, if level == mapterm::census::Level::Tract { loaded.clone() } else { vec![format!("{}", cmap_counties.as_ref().map_or(0, |c| c.len()))] }, tables_in);
+                if cmap_drawn.as_ref() != Some(&want) && tables_in == mapterm::census::tables_for(m).len() {
+                    let shapes: Vec<&mapterm::census::Shape> = match level {
+                        mapterm::census::Level::County => cmap_counties.iter().flat_map(|c| c.iter()).collect(),
+                        mapterm::census::Level::Tract => loaded.iter().filter_map(|f| cmap_tracts.get(f)).flat_map(|t| t.iter()).collect(),
+                    };
+                    let owned: Vec<mapterm::census::Shape> = shapes.iter().map(|s| (*s).clone()).collect();
+                    let vals = mapterm::census::values(m, &owned, &cmap_tables);
+                    let br = mapterm::census::breaks(vals.values().copied());
+                    let mut counts = [0usize; mapterm::census::RAMP.len()];
+                    let mut feats = Vec::with_capacity(owned.len());
+                    let mut tiles_shapes = Vec::with_capacity(owned.len());
+                    for sh in &owned {
+                        let Some(v) = vals.get(&sh.geoid) else { continue };
+                        let c = mapterm::census::class(*v, &br);
+                        counts[c] += 1;
+                        let (r, g, b) = mapterm::census::RAMP[c];
+                        feats.push(serde_json::json!({"type": "Feature", "geometry": sh.geometry, "properties": {
+                            "geoid": sh.geoid, "name": sh.name, m.label: mapterm::census::show(m.kind, Some(*v)), "color": format!("#{r:02x}{g:02x}{b:02x}")}}));
+                        let mut shp = mapterm::areas::Shape::new((r, g, b), false);
+                        (shp.fill, shp.line) = (150, 90);
+                        shp.add(&sh.geometry);
+                        tiles_shapes.push(shp);
+                    }
+                    map.set_data(CMAP, &serde_json::json!({"type": "FeatureCollection", "features": feats}))?;
+                    cmap_tiles.set(tiles_shapes);
+                    map.put_raster_tile(CMAP_TILES, None, true);
+                    // The legend: each class's range, high to low, and how many there are.
+                    let mut lg = mapterm::legend::Legend::new(format!("{} · {} · C", m.label, level.name()));
+                    for k in (0..mapterm::census::RAMP.len()).rev() {
+                        let lo = if k == 0 { None } else { br.get(k - 1).copied() };
+                        let hi = br.get(k).copied();
+                        let label = match (lo, hi) {
+                            (None, Some(h)) => format!("under {}", mapterm::census::show(m.kind, Some(h))),
+                            (Some(l), None) => format!("{} and up", mapterm::census::show(m.kind, Some(l))),
+                            (Some(l), Some(h)) => format!("{} – {}", mapterm::census::show(m.kind, Some(l)), mapterm::census::show(m.kind, Some(h))),
+                            (None, None) => "–".into(),
+                        };
+                        let (r, g, b) = mapterm::census::RAMP[k];
+                        lg = lg.entry("■", Color::Rgb(r, g, b), label, Some(counts[k]));
+                    }
+                    cmap_legend = Some(lg);
+                    cmap_drawn = Some(want);
+                }
             }
             // Image history: search when the view's center is somewhere new (15 km on) and has
             // stayed put a moment, close enough in to show them; then the image for the clock.
@@ -6593,6 +6742,9 @@ async fn main() -> Result<()> {
                     }
                     if ais_key.is_some() && !fleet.is_empty() && !live_off.contains_key("ships") {
                         legends.push(mapterm::ais::legend(&fleet));
+                    }
+                    if let Some(lg) = cmap_legend.as_ref().filter(|_| a.census_map.is_some() && !live_off.contains_key("census-map")) {
+                        legends.push(lg.clone());
                     }
                     if a.outages && !live_off.contains_key("outages") {
                         legends.extend(outages.legends(mapterm::outages::Level::at(cam.zoom)));
@@ -8070,6 +8222,14 @@ async fn main() -> Result<()> {
                                         bail!("no cells downloaded yet: mapterm --cells-download us (or world)");
                                     }
                                 }
+                                "census-map" => {
+                                    a.census_map = Some(0);
+                                    add_census_map(&mut map, &cmap_tiles)?;
+                                    if !a.census {
+                                        a.census = true;
+                                        add_census(&mut map)?;
+                                    }
+                                }
                                 "census" => {
                                     a.census = true;
                                     add_census(&mut map)?;
@@ -8688,6 +8848,23 @@ async fn main() -> Result<()> {
                             launch_sites = v;
                         }
                         Err(e) => note = Some((Instant::now(), format!("launch sites: {e:#}"))),
+                    }
+                }
+                Some(ev) = cmaprx.recv() => {
+                    let fail = |what: &str, e: anyhow::Error| Some((Instant::now(), format!("census map {what}: {e:#}")));
+                    match ev {
+                        CmapEvent::Counties(Ok(v)) => cmap_counties = Some(Arc::new(v)),
+                        CmapEvent::States(Ok(v)) => cmap_states = Some(Arc::new(v)),
+                        CmapEvent::Tracts(f, Ok(v)) => {
+                            cmap_tracts.insert(f, Arc::new(v));
+                        }
+                        CmapEvent::Table(t, Ok(v)) => {
+                            cmap_tables.insert(t, v);
+                        }
+                        CmapEvent::Counties(Err(e)) => note = fail("counties", e),
+                        CmapEvent::States(Err(e)) => note = fail("states", e),
+                        CmapEvent::Tracts(f, Err(e)) => note = fail(&format!("tracts of {f}"), e),
+                        CmapEvent::Table(t, Err(e)) => note = fail(&format!("table {t}"), e),
                     }
                 }
                 Some(ev) = censusrx.recv() => {
@@ -9871,6 +10048,13 @@ async fn main() -> Result<()> {
                                                 }
                                             }
                                         }
+                                    }
+                                    // C: the census map's next measure.
+                                    KeyCode::Char('C') if a.census_map.is_some() => {
+                                        let next = (a.census_map.unwrap_or(0) + 1) % mapterm::census::MAP_MEASURES.len();
+                                        a.census_map = Some(next);
+                                        let m = &mapterm::census::MAP_MEASURES[next];
+                                        note = Some((Instant::now(), format!("census map: {} (downloading its table the first time)", m.label)));
                                     }
                                     // 2: the view tab (a plugin's chart of the picked feature).
                                     KeyCode::Char('2') if plugin_views.iter().any(|v| !v.is_empty()) => {

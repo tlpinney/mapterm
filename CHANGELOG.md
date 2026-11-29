@@ -13,6 +13,13 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Added
 
+- A census map (`--census-map [MEASURE]`, or "census map" in `L`): counties, then census
+  tracts from zoom 8 (each state's as it comes into view), shaded in seven quantile
+  classes by population density, household income, median age, rent, home value,
+  poverty, degrees, working from home or population, with a legend; `C` changes the
+  measure. From the Census Bureau's bulk files (ACS 2020-2024 tables and the 2024
+  cartographic boundaries), no key: each downloaded once and kept (a table's county and
+  tract rows, about 2 MB). Clicking an area gives its profile, as `--census`.
 - US census data where the map is clicked (`--census`, or "census" in `L`): the tract, town,
   county and state there (the Census Geocoder) and the tract's outline (TIGERweb), and with
   a free Census API key (`--census-key-cmd`, else `CENSUS_API_KEY`) a profile of the people

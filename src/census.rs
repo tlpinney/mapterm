@@ -328,3 +328,312 @@ mod tests {
         assert_eq!(show(Kind::PerKm2, Some(1234.4)), "1,234/km²");
     }
 }
+
+// The census map (`--census-map`): counties or tracts shaded by a measure, from the Census
+// Bureau's bulk files (no key): the ACS 5-year tables, each every geography in the country
+// in one download, and the cartographic boundary files. A release doesn't change, so each
+// file is downloaded once and kept: of a table, only its county and tract rows.
+
+/// The ACS 5-year release and boundary vintage the map uses.
+pub const MAP_YEAR: u32 = 2024;
+
+/// A measure the map can shade by: its key, label, how it's shown, and the bulk table
+/// columns it's made of (a sum, or a ratio of sums: `top` over `bottom`).
+#[derive(Debug)]
+pub struct MapMeasure {
+    /// What `--census-map` takes (`income`).
+    pub key: &'static str,
+    /// What the legend says (`household income`).
+    pub label: &'static str,
+    /// How its values are shown.
+    pub kind: Kind,
+    /// The columns summed on top.
+    pub top: &'static [&'static str],
+    /// The columns summed underneath (none: no ratio; density divides by land area).
+    pub bottom: &'static [&'static str],
+}
+
+/// The measures, the default first.
+pub const MAP_MEASURES: &[MapMeasure] = &[
+    MapMeasure { key: "density", label: "people per km²", kind: Kind::PerKm2, top: &["B01003_E001"], bottom: &[] },
+    MapMeasure { key: "income", label: "household income", kind: Kind::Dollars, top: &["B19013_E001"], bottom: &[] },
+    MapMeasure { key: "age", label: "median age", kind: Kind::Years, top: &["B01002_E001"], bottom: &[] },
+    MapMeasure { key: "rent", label: "median rent", kind: Kind::Dollars, top: &["B25064_E001"], bottom: &[] },
+    MapMeasure { key: "home-value", label: "median home value", kind: Kind::Dollars, top: &["B25077_E001"], bottom: &[] },
+    MapMeasure { key: "poverty", label: "in poverty", kind: Kind::Percent, top: &["B17001_E002"], bottom: &["B17001_E001"] },
+    MapMeasure {
+        key: "degree",
+        label: "bachelor's or more",
+        kind: Kind::Percent,
+        top: &["B15003_E022", "B15003_E023", "B15003_E024", "B15003_E025"],
+        bottom: &["B15003_E001"],
+    },
+    MapMeasure { key: "wfh", label: "work from home", kind: Kind::Percent, top: &["B08301_E021"], bottom: &["B08301_E001"] },
+    MapMeasure { key: "population", label: "population", kind: Kind::Count, top: &["B01003_E001"], bottom: &[] },
+];
+
+/// The measure `key` names.
+pub fn map_measure(key: &str) -> Option<usize> {
+    MAP_MEASURES.iter().position(|m| m.key == key)
+}
+
+/// What the map shades: counties (zoomed out) or tracts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Level {
+    /// Counties and county equivalents, the whole country.
+    County,
+    /// Census tracts, a state at a time.
+    Tract,
+}
+
+impl Level {
+    /// The level shown at `zoom`.
+    pub fn at(zoom: f64) -> Level {
+        if zoom >= 8.0 { Level::Tract } else { Level::County }
+    }
+
+    /// The GEO_ID prefix of its rows in the bulk tables.
+    fn prefix(self) -> &'static str {
+        match self {
+            Level::County => "0500000US",
+            Level::Tract => "1400000US",
+        }
+    }
+
+    /// Its name, plural.
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::County => "counties",
+            Level::Tract => "tracts",
+        }
+    }
+}
+
+/// One bulk table's county and tract rows: its columns, and each GEOID's values.
+#[derive(Debug, Default)]
+pub struct Table {
+    /// The columns (`B01003_E001`).
+    pub cols: Vec<String>,
+    /// GEOID (`51059`, `51059480902`) to a value per column.
+    pub rows: std::collections::HashMap<String, Vec<Option<f64>>>,
+}
+
+impl Table {
+    /// As kept on disk: `{"cols": [...], "rows": {"51059": [...], ...}}`.
+    fn to_json(&self) -> Value {
+        let rows: serde_json::Map<String, Value> = self.rows.iter().map(|(k, v)| (k.clone(), serde_json::json!(v))).collect();
+        serde_json::json!({"cols": self.cols, "rows": rows})
+    }
+
+    /// From [`Table::to_json`].
+    fn from_json(v: &Value) -> Option<Table> {
+        let cols = v["cols"].as_array()?.iter().filter_map(|c| c.as_str().map(str::to_string)).collect();
+        let rows = v["rows"].as_object()?.iter().map(|(k, r)| (k.clone(), r.as_array().into_iter().flatten().map(Value::as_f64).collect())).collect();
+        Some(Table { cols, rows })
+    }
+
+    /// Column `col` of `geoid`.
+    pub fn get(&self, geoid: &str, col: &str) -> Option<f64> {
+        let i = self.cols.iter().position(|c| c == col)?;
+        self.rows.get(geoid)?.get(i).copied().flatten()
+    }
+
+    /// The county and tract rows of a bulk table file (pipe-separated, `GEO_ID|B01003_E001|…`).
+    pub fn parse(text: &str) -> Table {
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next().unwrap_or("").split('|').collect();
+        // Estimates only (the margins of error are the _M columns).
+        let keep: Vec<usize> = (1..head.len()).filter(|&i| head[i].contains("_E")).collect();
+        let mut t = Table { cols: keep.iter().map(|&i| head[i].to_string()).collect(), ..Table::default() };
+        for line in lines {
+            let mut f = line.split('|');
+            let Some(id) = f.next() else { continue };
+            let geoid = [Level::County, Level::Tract].iter().find_map(|l| id.strip_prefix(l.prefix()));
+            let Some(geoid) = geoid else { continue };
+            let vals: Vec<&str> = std::iter::once("").chain(f).collect();
+            let row = keep.iter().map(|&i| vals.get(i).and_then(|v| v.parse::<f64>().ok()).filter(|n| *n > -1e8)).collect();
+            t.rows.insert(geoid.to_string(), row);
+        }
+        t
+    }
+}
+
+/// Bulk table `table` (`b01003`): downloaded once (18-27 MB each) and its county and tract
+/// rows kept.
+pub async fn bulk_table(table: &str) -> Result<Table> {
+    if !table.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        bail!("not a table: {table}");
+    }
+    let path = cache_dir().join("bulk").join(format!("{MAP_YEAR}-{table}.json"));
+    if let Ok(b) = std::fs::read(&path)
+        && let Some(t) = serde_json::from_slice::<Value>(&b).ok().as_ref().and_then(Table::from_json)
+    {
+        return Ok(t);
+    }
+    let url = format!("https://www2.census.gov/programs-surveys/acs/summary_file/{MAP_YEAR}/table-based-SF/data/5YRData/acsdt5y{MAP_YEAR}-{table}.dat");
+    let body = crate::source::get_limited(&crate::source::http_client(), &url, &[], 96 << 20).await?.with_context(|| format!("no ACS table {table}"))?;
+    let t = Table::parse(&String::from_utf8_lossy(&body));
+    if t.rows.is_empty() {
+        bail!("ACS table {table}: no counties or tracts in it");
+    }
+    keep(&path, t.to_json().to_string().as_bytes());
+    Ok(t)
+}
+
+/// One shaded area: its GEOID, name, land area and outline (GeoJSON geometry).
+#[derive(Clone, Debug)]
+pub struct Shape {
+    /// `51059` or `51059480902`.
+    pub geoid: String,
+    /// `Fairfax County, Virginia` or `Census Tract 4809.02, Fairfax County, Virginia`.
+    pub name: String,
+    /// Square meters.
+    pub land_m2: f64,
+    /// West, south, east, north.
+    pub bbox: (f64, f64, f64, f64),
+    /// Its outline.
+    pub geometry: Value,
+}
+
+/// A cartographic boundary file (`cb_2024_us_county_500k`), downloaded once and kept, as
+/// its shapes.
+async fn boundaries(name: &str) -> Result<Vec<Shape>> {
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        bail!("not a boundary file: {name}");
+    }
+    let path = cache_dir().join("boundaries").join(format!("{name}.zip"));
+    let zip = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => {
+            let year = name.split('_').nth(1).unwrap_or("2024");
+            let url = format!("https://www2.census.gov/geo/tiger/GENZ{year}/shp/{name}.zip");
+            let b = crate::source::get_limited(&crate::source::http_client(), &url, &[], 64 << 20).await?.with_context(|| format!("no {name}"))?;
+            keep(&path, &b);
+            b
+        }
+    };
+    let files = crate::towers::unzip(&zip, |n| [".shp", ".dbf", ".prj", ".cpg"].iter().any(|e| n.ends_with(e)))?;
+    let part = |ext: &str| files.iter().find(|(n, _)| n.ends_with(ext)).map(|(_, b)| b.as_slice());
+    let shp = part(".shp").with_context(|| format!("{name}: no .shp"))?;
+    let gj = crate::shp::to_geojson(&crate::shp::Parts { shp, dbf: part(".dbf"), prj: part(".prj"), cpg: part(".cpg") })?;
+    Ok(gj["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let p = &f["properties"];
+            let geoid = p["GEOID"].as_str()?.to_string();
+            let lsad = p["NAMELSAD"].as_str().or(p["NAME"].as_str()).unwrap_or("").to_string();
+            let name = match (p["NAMELSADCO"].as_str(), p["STATE_NAME"].as_str()) {
+                (Some(co), Some(st)) => format!("{lsad}, {co}, {st}"),
+                (None, Some(st)) => format!("{lsad}, {st}"),
+                _ => lsad,
+            };
+            let mut b = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+            fn walk(v: &Value, b: &mut (f64, f64, f64, f64)) {
+                match v.as_array() {
+                    Some(a) if a.len() >= 2 && a[0].is_number() => {
+                        let (x, y) = (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0));
+                        *b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                    }
+                    Some(a) => a.iter().for_each(|x| walk(x, b)),
+                    None => {}
+                }
+            }
+            walk(&f["geometry"]["coordinates"], &mut b);
+            Some(Shape { geoid, name, land_m2: p["ALAND"].as_f64().unwrap_or(0.0), bbox: b, geometry: f["geometry"].clone() })
+        })
+        .collect())
+}
+
+/// Every county (and county equivalent) in the country.
+pub async fn counties() -> Result<Vec<Shape>> {
+    boundaries(&format!("cb_{MAP_YEAR}_us_county_500k")).await
+}
+
+/// The states (to know which are in view).
+pub async fn states() -> Result<Vec<Shape>> {
+    boundaries(&format!("cb_{MAP_YEAR}_us_state_500k")).await
+}
+
+/// The tracts of state `fips` (`51`).
+pub async fn tracts(fips: &str) -> Result<Vec<Shape>> {
+    if fips.len() != 2 || !fips.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("not a state: {fips}");
+    }
+    boundaries(&format!("cb_{MAP_YEAR}_{fips}_tract_500k")).await
+}
+
+/// The tables measure `m` needs.
+pub fn tables_for(m: &MapMeasure) -> Vec<String> {
+    let mut t: Vec<String> = m.top.iter().chain(m.bottom).map(|c| c.split('_').next().unwrap_or("").to_ascii_lowercase()).collect();
+    t.sort();
+    t.dedup();
+    t
+}
+
+/// Measure `m` of each of `shapes` from `tables` (by table name).
+pub fn values(m: &MapMeasure, shapes: &[Shape], tables: &std::collections::HashMap<String, Table>) -> std::collections::HashMap<String, f64> {
+    let get = |geoid: &str, col: &str| tables.get(&col.split('_').next().unwrap_or("").to_ascii_lowercase())?.get(geoid, col);
+    let sum = |geoid: &str, cols: &[&str]| cols.iter().try_fold(0.0, |a, c| Some(a + get(geoid, c)?));
+    shapes
+        .iter()
+        .filter_map(|s| {
+            let top = sum(&s.geoid, m.top)?;
+            let v = match m.kind {
+                Kind::PerKm2 => (s.land_m2 > 0.0).then(|| top / (s.land_m2 / 1e6))?,
+                _ if m.bottom.is_empty() => top,
+                Kind::Percent => 100.0 * top / sum(&s.geoid, m.bottom).filter(|b| *b > 0.0)?,
+                _ => top / sum(&s.geoid, m.bottom).filter(|b| *b > 0.0)?,
+            };
+            Some((s.geoid.clone(), v))
+        })
+        .collect()
+}
+
+/// The colors of the classes, low to high (viridis).
+pub const RAMP: [(u8, u8, u8); 7] =
+    [(0x44, 0x01, 0x54), (0x44, 0x3a, 0x83), (0x31, 0x68, 0x8e), (0x21, 0x90, 0x8d), (0x35, 0xb7, 0x79), (0x8f, 0xd7, 0x44), (0xfd, 0xe7, 0x25)];
+
+/// Class breaks splitting `values` into [`RAMP`]'s classes of about as many each (quantiles):
+/// the upper bound of each but the last.
+pub fn breaks(values: impl Iterator<Item = f64>) -> Vec<f64> {
+    let mut v: Vec<f64> = values.filter(|x| x.is_finite()).collect();
+    v.sort_by(f64::total_cmp);
+    if v.is_empty() {
+        return Vec::new();
+    }
+    (1..RAMP.len()).map(|k| v[(v.len() * k / RAMP.len()).min(v.len() - 1)]).collect()
+}
+
+/// The class of `v` given `breaks`.
+pub fn class(v: f64, breaks: &[f64]) -> usize {
+    breaks.iter().position(|b| v < *b).unwrap_or(breaks.len()).min(RAMP.len() - 1)
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_rows_and_classes() {
+        let t = Table::parse(
+            "GEO_ID|B01003_E001|B01003_M001\n0100000US|332387540|-555555555\n0500000US51059|1150000|-555555555\n1400000US51059480902|4800|300\n1400000US51059480903|-666666666|0\n",
+        );
+        assert_eq!(t.cols, vec!["B01003_E001"]);
+        assert_eq!(t.rows.len(), 3, "the nation's row left out");
+        assert_eq!(t.get("51059", "B01003_E001"), Some(1_150_000.0));
+        assert_eq!(t.get("51059480903", "B01003_E001"), None, "not estimated");
+        let shapes = vec![Shape { geoid: "51059480902".into(), name: "t".into(), land_m2: 2_400_000.0, bbox: (0.0, 0.0, 1.0, 1.0), geometry: Value::Null }];
+        let tables = std::collections::HashMap::from([("b01003".to_string(), t)]);
+        let v = values(&MAP_MEASURES[0], &shapes, &tables);
+        assert_eq!(v["51059480902"], 2000.0);
+        let b = breaks((1..=70).map(f64::from));
+        assert_eq!(b.len(), 6);
+        assert_eq!(class(1.0, &b), 0);
+        assert_eq!(class(70.0, &b), 6);
+        assert_eq!(tables_for(&MAP_MEASURES[6]), vec!["b15003"]);
+        let back = Table::from_json(&tables["b01003"].to_json()).unwrap();
+        assert_eq!(back.get("51059", "B01003_E001"), Some(1_150_000.0));
+    }
+}
