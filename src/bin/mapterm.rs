@@ -205,6 +205,15 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 once in 12 hours (OpenCelliD allows two a day), then exit
   --opencellid-key-cmd CMD
                 print your OpenCelliD key with a command (e.g. pass opencellid/token)
+  --census      US census data where the map is clicked: the tract (a few thousand
+                people), town, county and state there, the tract's outline, and a profile
+                of the people and homes there beside the county's and the state's
+                (population, density, age, income, poverty, degrees, ownership, rent,
+                home value, working from home, commute, born abroad) from the American
+                Community Survey 5-year estimates. Public domain; the place and outline
+                need no key, the profile a free Census API key
+                (api.census.gov/data/key_signup.html): --census-key-cmd 'pass census/key',
+                else CENSUS_API_KEY
   --streetview  street-level photos from Mapillary (CC BY-SA 4.0): click the map where
                 nothing else is and the panel shows the nearest photo (an image where the
                 terminal shows them), when and which way it was taken, who took it and its
@@ -364,6 +373,10 @@ struct Args {
     towers: bool,
     /// --cells: OpenCelliD's cells, from the files downloaded.
     cells: bool,
+    /// --census: the US Census Bureau's profile of the tract where the map is clicked.
+    census: bool,
+    /// --census-key-cmd: prints the Census Data API key.
+    census_key_cmd: Option<String>,
     /// --streetview: Mapillary's street-level photos where the map is clicked.
     streetview: bool,
     /// --mapillary-key-cmd: prints the Mapillary token.
@@ -465,6 +478,8 @@ fn args() -> Result<Args> {
         towers: false,
         cells: false,
         streetview: false,
+        census: false,
+        census_key_cmd: None,
         mapillary_key_cmd: None,
         cells_download: None,
         opencellid_key_cmd: None,
@@ -644,6 +659,8 @@ fn args() -> Result<Args> {
             "--towers" => a.towers = true,
             "--cells" => a.cells = true,
             "--streetview" | "--mapillary" => a.streetview = true,
+            "--census" => a.census = true,
+            "--census-key-cmd" => a.census_key_cmd = Some(it.next().context("--census-key-cmd CMD")?),
             "--mapillary-key-cmd" => a.mapillary_key_cmd = Some(it.next().context("--mapillary-key-cmd CMD")?),
             "--cells-download" => {
                 use mapterm::opencellid::Area;
@@ -844,6 +861,7 @@ fn live_sources(key: &str) -> &'static [&'static str] {
         "towers" => &[TOWERS],
         "cells" => &[CELLS],
         "mapillary" => &[MLY, MLY_TILES],
+        "census" => &[CENSUS],
         "alerts" => &[ALERTS, ALERT_TILES],
         "quakes" => &[QUAKES],
         "fires" => &[FIRES, FIRE_AREAS, FIRE_TILES],
@@ -1398,6 +1416,8 @@ const NASA: &str = "nasa-balloons";
 const TOWERS: &str = "fcc-towers";
 /// Towers are drawn from this zoom (142,000 of them).
 const TOWERS_MIN_ZOOM: f64 = 8.0;
+/// The census tract clicked (with --census): its outline.
+const CENSUS: &str = "census-tract";
 /// Where Mapillary has street-level photos (with --streetview).
 const MLY: &str = "mapillary-coverage";
 /// Its sequence lines as image tiles, where the terminal shows images.
@@ -3570,6 +3590,7 @@ const STARTABLE: &[(&str, &str)] = &[
     ("towers", "--towers"),
     ("cells", "--cells"),
     ("mapillary", "--streetview"),
+    ("census", "--census"),
     ("alerts", "--alerts"),
     ("quakes", "--quakes"),
     ("fires", "--fires"),
@@ -3584,6 +3605,13 @@ const STARTABLE: &[(&str, &str)] = &[
     ("ships", "--ais"),
     ("outages", "--outages"),
 ];
+
+/// The census tract outline: source and layers [`CENSUS`], under what moves.
+fn add_census(map: &mut Map) -> Result<()> {
+    map.add_source(CENSUS, empty_source()?)?;
+    let before = under(map, MOVING);
+    map.add_layers(mapterm::geojson::overlay_layers(CENSUS, Color::Rgb(0x2d, 0xd4, 0xbf), true), before.as_deref())
+}
 
 /// Mapillary's coverage (where there are street-level photos) as source and layers [`MLY`],
 /// under what moves.
@@ -4645,6 +4673,83 @@ fn nearest_report(line: &serde_json::Value, t: f64) -> Option<(f64, f64)> {
         (Some(a), Some(b)) => Some(if t - a.0 <= b.0 - t { a } else { b }),
         (a, b) => a.or(b),
     }
+}
+
+/// The census tract clicked, and its profiles once in (or why they aren't).
+type CensusPick = (mapterm::census::Place, Option<Result<[mapterm::census::Profile; 3], String>>);
+
+/// What the census lookups bring back.
+enum CensusEvent {
+    /// Where the click was, in census geography.
+    Place(Result<mapterm::census::Place>),
+    /// A tract's outline (its GEOID, GeoJSON geometry).
+    Outline(String, Result<serde_json::Value>),
+    /// The tract's, county's and state's profiles (the tract's GEOID).
+    Profiles(String, Result<[mapterm::census::Profile; 3]>),
+}
+
+/// The census panel: where the click was (tract, town, county, state, land area), then a
+/// table of the tract against its county and state, or why there isn't one.
+fn draw_census(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    place: &mapterm::census::Place,
+    profiles: Option<&Result<[mapterm::census::Profile; 3], String>>,
+    keyed: bool,
+) {
+    use mapterm::census::{MEASURES, show};
+    use ratatui::style::Modifier;
+    use ratatui::widgets::{Borders, Wrap};
+    let dim = TStyle::new().fg(Color::DarkGray);
+    let teal = TStyle::new().fg(Color::Rgb(0x2d, 0xd4, 0xbf));
+    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" census ");
+    let inner = block.inner(area);
+    f.render_widget(ratatui::widgets::Clear, area);
+    f.render_widget(block, area);
+    let km2 = |m2: f64| if m2 >= 1e7 { format!("{:.0} km²", m2 / 1e6) } else { format!("{:.2} km²", m2 / 1e6) };
+    let mut l = vec![Line::from(Span::styled(format!(" {}", place.tract.name), teal.add_modifier(Modifier::BOLD)))];
+    let mut where_ = Vec::new();
+    if let Some(t) = &place.town {
+        where_.push(t.name.clone());
+    }
+    where_.push(place.county.name.clone());
+    where_.push(place.state.name.clone());
+    l.push(Line::from(Span::raw(format!(" {}", where_.join(", ")))));
+    l.push(Line::from(Span::styled(format!(" {} of land · tract {}", km2(place.tract.land_m2), place.tract.geoid), dim)));
+    l.push(Line::default());
+    match profiles {
+        None if !keyed => {
+            l.push(Line::from(Span::styled(" The numbers come from the Census Bureau's API, which", dim)));
+            l.push(Line::from(Span::styled(" wants a free key:", dim)));
+            l.push(Line::from(Span::styled(format!(" {}", mapterm::census::KEY_SIGNUP), TStyle::new().fg(Color::Rgb(127, 178, 255)))));
+            l.push(Line::from(Span::styled(" then CENSUS_API_KEY or --census-key-cmd", dim)));
+        }
+        None => l.push(Line::from(Span::styled(" looking it up…", dim))),
+        Some(Err(e)) => l.push(Line::from(Span::styled(format!(" {e}"), dim))),
+        Some(Ok([tract, county, state])) => {
+            let col = 12usize;
+            l.push(Line::from(vec![
+                Span::styled(format!(" {:<19}", ""), dim),
+                Span::styled(format!("{:>col$}", "tract"), teal),
+                Span::styled(format!("{:>col$}", "county"), dim),
+                Span::styled(format!("{:>col$}", "state"), dim),
+            ]));
+            for (i, (label, kind, ..)) in MEASURES.iter().enumerate() {
+                let v = |p: &mapterm::census::Profile| show(*kind, p.values.get(i).copied().flatten());
+                l.push(Line::from(vec![
+                    Span::styled(format!(" {label:<19}"), dim),
+                    Span::styled(format!("{:>col$}", v(tract)), TStyle::new().add_modifier(Modifier::BOLD)),
+                    Span::raw(format!("{:>col$}", v(county))),
+                    Span::raw(format!("{:>col$}", v(state))),
+                ]));
+            }
+            l.push(Line::default());
+            l.push(Line::from(Span::styled(format!(" ACS 5-year estimates, {}–{}", tract.year - 4, tract.year), dim)));
+        }
+    }
+    l.push(Line::default());
+    l.push(Line::from(Span::styled(format!(" {} · esc close", mapterm::census::CREDIT), dim)));
+    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
 /// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
@@ -5897,6 +6002,15 @@ async fn main() -> Result<()> {
         plugin_layer_titles.push(String::new());
         spawn_plugin(i, name, layer, plugtx.clone());
     }
+    // --census: the key (optional: without it, the place and outline only), the place
+    // clicked and its profiles (or why not), and the lookups' answers.
+    let mut census_key = mapterm::raster::find_key(a.census_key_cmd.as_deref(), &["CENSUS_API_KEY"]).ok().flatten();
+    let mut census_pick: Option<CensusPick> = None;
+    let mut census_asking = false;
+    let (censustx, mut censusrx) = mpsc::unbounded_channel::<CensusEvent>();
+    if a.census {
+        add_census(&mut map)?;
+    }
     let mut photos: Vec<mapterm::mapillary::Photo> = Vec::new();
     let mut photo_at = 0usize;
     let mut photos_asking = false;
@@ -6050,6 +6164,7 @@ async fn main() -> Result<()> {
             "towers" => a.towers,
             "cells" => a.cells,
             "mapillary" => a.streetview,
+            "census" => a.census,
             "radar" => radar.is_some(),
             "sky" => sky.is_some(),
             "scenes" => scenes.is_some(),
@@ -6455,7 +6570,7 @@ async fn main() -> Result<()> {
                 let gauge = selected_gauge.as_deref().and_then(|id| gauges.iter().find(|g| g.lid == id));
                 let site = selected_site.as_deref().and_then(|id| launch_sites.iter().find(|s| s.id == id));
                 let panel_w =
-                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || quake.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !selected_cells.is_empty() || !photos.is_empty() || selected_plugin.is_some() {
+                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || quake.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !selected_cells.is_empty() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
                         // Walking, the photo takes more of the screen.
                         if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
@@ -6546,6 +6661,10 @@ async fn main() -> Result<()> {
                     }
                     _ if !selected_cells.is_empty() => {
                         draw_cells(f, panel, &selected_cells, unix_now());
+                        Vec::new()
+                    }
+                    _ if let Some((place, profiles)) = census_pick.as_ref() => {
+                        draw_census(f, panel, place, profiles.as_ref(), census_key.is_some());
                         Vec::new()
                     }
                     _ if let Some((layer, feat, along)) = selected_plugin.as_ref() => {
@@ -7951,6 +8070,11 @@ async fn main() -> Result<()> {
                                         bail!("no cells downloaded yet: mapterm --cells-download us (or world)");
                                     }
                                 }
+                                "census" => {
+                                    a.census = true;
+                                    add_census(&mut map)?;
+                                    census_key = mapterm::raster::find_key(a.census_key_cmd.as_deref(), &["CENSUS_API_KEY"]).ok().flatten();
+                                }
                                 "mapillary" => {
                                     let token = mapterm::raster::find_key(a.mapillary_key_cmd.as_deref(), &["MAPILLARY_TOKEN"])?.context(
                                         "street view needs your Mapillary token: set MAPILLARY_TOKEN or pass --mapillary-key-cmd",
@@ -8564,6 +8688,48 @@ async fn main() -> Result<()> {
                             launch_sites = v;
                         }
                         Err(e) => note = Some((Instant::now(), format!("launch sites: {e:#}"))),
+                    }
+                }
+                Some(ev) = censusrx.recv() => {
+                    match ev {
+                        CensusEvent::Place(Ok(place)) => {
+                            census_asking = false;
+                            let geoid = place.tract.geoid.clone();
+                            let tx = censustx.clone();
+                            let g = geoid.clone();
+                            tokio::spawn(async move {
+                                let _ = tx.send(CensusEvent::Outline(g.clone(), mapterm::census::outline(8, &g).await));
+                            });
+                            if let Some(key) = census_key.clone() {
+                                let (tx, p, g) = (censustx.clone(), place.clone(), geoid.clone());
+                                tokio::spawn(async move {
+                                    let _ = tx.send(CensusEvent::Profiles(g, mapterm::census::profiles(&p, &key).await));
+                                });
+                            }
+                            note = Some((Instant::now(), format!("{} · {}", place.tract.name, place.county.name)));
+                            census_pick = Some((place, None));
+                        }
+                        CensusEvent::Place(Err(e)) => {
+                            census_asking = false;
+                            note = Some((Instant::now(), format!("census: {e:#}")));
+                        }
+                        CensusEvent::Outline(g, r) => {
+                            if census_pick.as_ref().is_some_and(|(p, _)| p.tract.geoid == g) {
+                                match r {
+                                    Ok(geom) => {
+                                        map.set_data(CENSUS, &serde_json::json!({"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": geom, "properties": {}}]}))?;
+                                    }
+                                    Err(e) => note = Some((Instant::now(), format!("census outline: {e:#}"))),
+                                }
+                            }
+                        }
+                        CensusEvent::Profiles(g, r) => {
+                            if let Some((p, slot)) = census_pick.as_mut()
+                                && p.tract.geoid == g
+                            {
+                                *slot = Some(r.map_err(|e| format!("{e:#}")));
+                            }
+                        }
                     }
                 }
                 Some((key, r)) = viewrx.recv() => {
@@ -9495,6 +9661,10 @@ async fn main() -> Result<()> {
                                     KeyCode::Esc if selected_site.is_some() && !inspect => selected_site = None,
                                     KeyCode::Esc if !selected_cells.is_empty() && !inspect => selected_cells.clear(),
                                     KeyCode::Esc if selected_plugin.is_some() && !inspect => selected_plugin = None,
+                                    KeyCode::Esc if census_pick.is_some() && !inspect => {
+                                        census_pick = None;
+                                        let _ = map.set_data(CENSUS, &serde_json::json!({"type": "FeatureCollection", "features": []}));
+                                    }
                                     KeyCode::Esc if !photos.is_empty() && !inspect => {
                                         (photos, photo_img) = (Vec::new(), None);
                                         walking = false;
@@ -10070,7 +10240,7 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.quakes.is_some() || a.fires || a.floods || a.tfrs || a.closures || a.cells || a.streetview || !a.plugins.is_empty() {
+                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.quakes.is_some() || a.fires || a.floods || a.tfrs || a.closures || a.cells || a.streetview || a.census || !a.plugins.is_empty() {
                                         // A click on (or next to) an aircraft, else a balloon, else a
                                         // ship, selects it.
                                         let vp = Viewport::new(&last_cam, map_area);
@@ -10238,6 +10408,20 @@ async fn main() -> Result<()> {
                                             view_cursor = Some(a + (b - a) * fr);
                                         }
                                         let picked = picked || selected_plugin.is_some();
+                                        // Census: the tract there (before street view, which wants the same click).
+                                        let census_click = a.census && !picked && !off("census") && !census_asking;
+                                        if census_click {
+                                            census_asking = true;
+                                            let tx = censustx.clone();
+                                            let (lon, lat) = (k.lon, k.lat);
+                                            note = Some((Instant::now(), "looking up the census tract here…".into()));
+                                            tokio::spawn(async move {
+                                                let _ = tx.send(CensusEvent::Place(mapterm::census::locate(lon, lat).await));
+                                            });
+                                        } else if picked {
+                                            census_pick = None;
+                                        }
+                                        let picked = picked || census_click;
                                         if let Some(token) = mapillary_token.clone().filter(|_| !picked && !photos_asking && !off("mapillary")) {
                                             photos_asking = true;
                                             (photos, photo_at, photo_img) = (Vec::new(), 0, None);

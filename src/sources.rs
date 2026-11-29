@@ -78,6 +78,7 @@ pub fn live_desc(key: &str) -> Option<Desc> {
         "ships" => ("ships", "aisstream.io (AIS), streamed", TimeKind::Tracks, "AIS: aisstream.io"),
         "satellites" => ("satellites", "CelesTrak orbital elements; SatNOGS for radios", TimeKind::Computed, "Orbits: CelesTrak"),
         "balloons" => ("weather balloons", "SondeHub radiosondes, streamed", TimeKind::Tracks, "Radiosondes: SondeHub"),
+        "census" => ("census", "Census Geocoder, TIGERweb, ACS 5-year (the profile with your key)", TimeKind::Timeless, crate::census::CREDIT),
         "mapillary" => ("street view", "Mapillary coverage tiles (with your token)", TimeKind::Timeless, crate::mapillary::CREDIT),
         "cells" => ("mobile cells", "OpenCelliD country files (downloaded with your key)", TimeKind::Timeless, crate::opencellid::CREDIT),
         "towers" => ("antenna structures", "FCC Antenna Structure Registration, weekly file", TimeKind::Timeless, crate::towers::CREDIT),

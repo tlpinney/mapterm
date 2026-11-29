@@ -73,6 +73,7 @@ pub mod ais;
 pub mod areas;
 pub mod basemaps;
 pub mod cache;
+pub mod census;
 pub mod clock;
 pub mod closures;
 pub mod cluster;

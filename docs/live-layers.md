@@ -202,6 +202,23 @@ magenta ┃), `,` and `.` step from one to the next, space plays them, `<` and `
 backward and forward, and `.` at the newest goes back to live. It's "weather satellites"
 in `L`, to start while running and turn off and on.
 
+## Census
+
+`--census` (or "census" in `L`) answers a click on the map with the US Census Bureau's
+picture of the place: the census tract there (a neighborhood of a few thousand people),
+the town, county and state it's in, its land area, and its outline on the map. All
+public domain, from the [Census Geocoder](https://geocoding.geo.census.gov) and
+[TIGERweb](https://tigerweb.geo.census.gov), with no key.
+
+With a Census Data API key (free: [sign up](https://api.census.gov/data/key_signup.html),
+then `--census-key-cmd 'pass census/key'` or `CENSUS_API_KEY`), the panel adds a profile
+from the American Community Survey 5-year estimates, the tract beside its county and
+state: population and density, median age, household income and income per person, the
+share in poverty, with a bachelor's degree or more, owner-occupied homes, median rent and
+home value, working from home, the average commute, and born abroad. Small tracts' ACS
+figures have wide margins of error; the county and state columns are there to compare.
+Outlines are kept 90 days and profiles 30 in `~/.cache/mapterm/census`.
+
 ## Street-level photos
 
 `--streetview` shows street-level photos from [Mapillary](https://www.mapillary.com)

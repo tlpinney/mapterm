@@ -13,6 +13,14 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Added
 
+- US census data where the map is clicked (`--census`, or "census" in `L`): the tract, town,
+  county and state there (the Census Geocoder) and the tract's outline (TIGERweb), and with
+  a free Census API key (`--census-key-cmd`, else `CENSUS_API_KEY`) a profile of the people
+  and homes there beside the county's and state's from the ACS 5-year estimates:
+  population, density, age, income, poverty, degrees, ownership, rent, home value, working
+  from home, commute and born abroad. Public domain; outlines kept 90 days, profiles 30.
+  `mapterm::census`.
+
 - Plugin layers that say they're one at a time (`one_at_a_time` in `--describe`) start
   empty: `F` picks one to show (the features sharing its `group`), or all, or none. Where
   the terminal shows images, plugin lines and outlines are smooth image lines.
