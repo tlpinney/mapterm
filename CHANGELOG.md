@@ -227,6 +227,10 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Fixed
 
+- GeoParquet in any lon/lat coordinate system reads (NAD83, as the Census Bureau's files on
+  Planetary Computer are), not only WGS84; projected ones are still refused. A layer from a
+  URL with a query string (an access token) is named after its file, not the token's end.
+
 - Layers turned off in `L` no longer catch clicks (an outage area, a restriction, a quake...
   under the pointer was still picked).
 - Weather balloon receiving stations and NASA balloons no longer disappear with the map's

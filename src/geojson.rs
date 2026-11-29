@@ -172,7 +172,7 @@ pub async fn load_in(spec: &str, color: Color, bbox: Option<crate::geoparquet::B
             let p = spec.strip_prefix("file://").unwrap_or(spec).to_string();
             tokio::task::spawn_blocking(move || crate::geoparquet::read_file(&p, bbox)).await??
         };
-        let file = spec.rsplit('/').next().unwrap_or(spec).split(['?', '#']).next().unwrap_or(spec);
+        let file = spec.split(['?', '#']).next().unwrap_or(spec).rsplit('/').next().unwrap_or(spec);
         let name = file.rsplit_once('.').map_or(file, |(stem, _)| stem).to_string();
         let (features, bbox) = tokio::task::spawn_blocking(move || features(&doc)).await??;
         return Ok(GeoJson { name, color, features, bbox, fill: true, labels: true });
@@ -185,7 +185,7 @@ pub async fn load_in(spec: &str, color: Color, bbox: Option<crate::geoparquet::B
         (None, None, None)
     };
     // The layer's name: the file name without its extension.
-    let file = spec.rsplit('/').next().unwrap_or(spec).split(['?', '#']).next().unwrap_or(spec);
+    let file = spec.split(['?', '#']).next().unwrap_or(spec).rsplit('/').next().unwrap_or(spec);
     let name = match file.rsplit_once('.') {
         Some((stem, ext))
             if ["geojson", "json", "csv", "tsv", "txt", "gpx", "kml", "fgb", "shp", "parquet", "geoparquet"].contains(&ext.to_ascii_lowercase().as_str()) =>
