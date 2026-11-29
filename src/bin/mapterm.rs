@@ -877,7 +877,7 @@ fn live_sources(key: &str) -> &'static [&'static str] {
         "cells" => &[CELLS],
         "mapillary" => &[MLY, MLY_TILES],
         "census" => &[CENSUS],
-        "census-map" => &[CMAP, CMAP_TILES],
+        "census-map" => &[CMAP, CMAP_TILES, CMAP_BG],
         "alerts" => &[ALERTS, ALERT_TILES],
         "quakes" => &[QUAKES],
         "fires" => &[FIRES, FIRE_AREAS, FIRE_TILES],
@@ -1437,6 +1437,8 @@ const CENSUS: &str = "census-tract";
 /// The census map (--census-map): areas shaded by a measure, and their image tiles.
 const CMAP: &str = "census-map";
 const CMAP_TILES: &str = "census-map-tiles";
+/// The census map's block groups (vector tiles), close in.
+const CMAP_BG: &str = "census-map-bg";
 /// Where Mapillary has street-level photos (with --streetview).
 const MLY: &str = "mapillary-coverage";
 /// Its sequence lines as image tiles, where the terminal shows images.
@@ -3658,6 +3660,8 @@ enum CmapEvent {
     States(Result<Vec<mapterm::census::Shape>>),
     Tracts(String, Result<Vec<mapterm::census::Shape>>),
     Table(String, Result<mapterm::census::Table>),
+    /// The block groups' tiles, opened.
+    BlockGroups(Result<Source>),
 }
 
 /// Fetch something for the census map in the background, once (`key` in `loading`).
@@ -6334,7 +6338,10 @@ async fn main() -> Result<()> {
             // and the measure's tables), fetched once each; drawn again when that changes.
             if let Some(mi) = a.census_map.filter(|_| !live_off.contains_key("census-map")) {
                 let m = &mapterm::census::MAP_MEASURES[mi];
-                let level = mapterm::census::Level::at(draw_cam.zoom);
+                let level = mapterm::census::Level::at(draw_cam.zoom, m.key);
+                if level == mapterm::census::Level::BlockGroup {
+                    cmap_fetch("blockgroups".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::BlockGroups(Source::open(mapterm::census::BLOCKGROUP_TILES).await) });
+                }
                 cmap_fetch("counties".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::Counties(mapterm::census::counties().await) });
                 cmap_fetch("states".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::States(mapterm::census::states().await) });
                 for t in mapterm::census::tables_for(m) {
@@ -6347,7 +6354,7 @@ async fn main() -> Result<()> {
                 let (e, so) = vp.cell_to_lonlat(map_area.width, map_area.height);
                 let in_view = |b: &(f64, f64, f64, f64)| b.0 <= e && b.2 >= w && b.1 <= n && b.3 >= so;
                 let mut states_here: Vec<String> = Vec::new();
-                if level == mapterm::census::Level::Tract
+                if level != mapterm::census::Level::County
                     && let Some(st) = &cmap_states
                 {
                     states_here = st.iter().filter(|s| in_view(&s.bbox)).map(|s| s.geoid.clone()).collect();
@@ -6359,19 +6366,29 @@ async fn main() -> Result<()> {
                 }
                 let tables_in = mapterm::census::tables_for(m).iter().filter(|t| cmap_tables.contains_key(*t)).count();
                 let loaded: Vec<String> = states_here.iter().filter(|f| cmap_tracts.contains_key(*f)).cloned().collect();
-                let want = (level, mi, if level == mapterm::census::Level::Tract { loaded.clone() } else { vec![format!("{}", cmap_counties.as_ref().map_or(0, |c| c.len()))] }, tables_in);
+                let want = (level, mi, if level != mapterm::census::Level::County { loaded.clone() } else { vec![format!("{}", cmap_counties.as_ref().map_or(0, |c| c.len()))] }, tables_in);
                 if cmap_drawn.as_ref() != Some(&want) && tables_in == mapterm::census::tables_for(m).len() {
                     let shapes: Vec<&mapterm::census::Shape> = match level {
                         mapterm::census::Level::County => cmap_counties.iter().flat_map(|c| c.iter()).collect(),
-                        mapterm::census::Level::Tract => loaded.iter().filter_map(|f| cmap_tracts.get(f)).flat_map(|t| t.iter()).collect(),
+                        _ => loaded.iter().filter_map(|f| cmap_tracts.get(f)).flat_map(|t| t.iter()).collect(),
                     };
                     let owned: Vec<mapterm::census::Shape> = shapes.iter().map(|s| (*s).clone()).collect();
                     let vals = mapterm::census::values(m, &owned, &cmap_tables);
                     let br = mapterm::census::breaks(vals.values().copied());
+                    // Block groups: the tiles colored by the tracts' classes; the tracts not drawn.
+                    let bg = level == mapterm::census::Level::BlockGroup;
+                    // (Clear otherwise: another measure, or not close enough in.)
+                    let color = mapterm::census::blockgroup_color(m.key, &br).filter(|_| bg).unwrap_or_else(|| serde_json::json!("rgba(0,0,0,0)"));
+                    if map.source(CMAP_BG).is_some() {
+                        for id in [format!("{CMAP_BG}-fill"), format!("{CMAP_BG}-line")] {
+                            let prop = if id.ends_with("fill") { "fill-color" } else { "line-color" };
+                            let _ = map.set_paint(&id, prop, &color);
+                        }
+                    }
                     let mut counts = [0usize; mapterm::census::RAMP.len()];
                     let mut feats = Vec::with_capacity(owned.len());
                     let mut tiles_shapes = Vec::with_capacity(owned.len());
-                    for sh in &owned {
+                    for sh in owned.iter().filter(|_| !bg) {
                         let Some(v) = vals.get(&sh.geoid) else { continue };
                         let c = mapterm::census::class(*v, &br);
                         counts[c] += 1;
@@ -6388,6 +6405,7 @@ async fn main() -> Result<()> {
                     map.put_raster_tile(CMAP_TILES, None, true);
                     // The legend: each class's range, high to low, and how many there are.
                     let mut lg = mapterm::legend::Legend::new(format!("{} · {} · C", m.label, level.name()));
+                    // Block groups: the tracts' classes (their counts are the tracts').
                     for k in (0..mapterm::census::RAMP.len()).rev() {
                         let lo = if k == 0 { None } else { br.get(k - 1).copied() };
                         let hi = br.get(k).copied();
@@ -8865,6 +8883,22 @@ async fn main() -> Result<()> {
                         CmapEvent::States(Err(e)) => note = fail("states", e),
                         CmapEvent::Tracts(f, Err(e)) => note = fail(&format!("tracts of {f}"), e),
                         CmapEvent::Table(t, Err(e)) => note = fail(&format!("table {t}"), e),
+                        CmapEvent::BlockGroups(Ok(src)) => {
+                            // Fills and outlines from zoom 12, under the tract outline; colored
+                            // when the classes are known.
+                            map.add_source(CMAP_BG, MapSource::vector(src))?;
+                            map.set_attribution(CMAP_BG, mapterm::census::BLOCKGROUP_CREDIT)?;
+                            let z = mapterm::census::BLOCKGROUP_ZOOM;
+                            let docs = [
+                                serde_json::json!({"id": format!("{CMAP_BG}-fill"), "type": "fill", "source": CMAP_BG, "source-layer": "blockgroup", "minzoom": z, "paint": {"fill-color": "rgba(0,0,0,0)", "fill-opacity": 0.55}}),
+                                serde_json::json!({"id": format!("{CMAP_BG}-line"), "type": "line", "source": CMAP_BG, "source-layer": "blockgroup", "minzoom": z, "paint": {"line-color": "rgba(0,0,0,0)", "line-width": 1}}),
+                            ];
+                            let layers: Vec<StyleLayer> = docs.iter().map(|d| StyleLayer::from_json(d).map(|l| l.0)).collect::<Result<_>>()?;
+                            let before = under(&map, &[CENSUS]).or_else(|| under(&map, MOVING));
+                            map.add_layers(layers, before.as_deref())?;
+                            cmap_drawn = None;
+                        }
+                        CmapEvent::BlockGroups(Err(e)) => note = fail("block groups", e),
                     }
                 }
                 Some(ev) = censusrx.recv() => {

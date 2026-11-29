@@ -229,6 +229,13 @@ each the whole country in one 18-27 MB download, and the 2024 cartographic bound
 only its county and tract rows (about 2 MB). Clicking an area gives its profile, as with
 `--census`.
 
+From zoom 12, `density`, `income`, `poverty` and `population` go a level finer, to block
+groups (a few hundred to a few thousand people each), from the ACS 2020-2024 block groups
+joined to their 2024 shapes that [Source Cooperative](https://source.coop/cboettig/census/acs-2020-2024/blockgroup)
+publishes as PMTiles (public domain): streamed a tile at a time and kept in mapterm's tile
+cache, colored in the tracts' classes so the colors mean the same as you zoom in. The
+other measures aren't in those tiles and stay at tracts.
+
 ## Street-level photos
 
 `--streetview` shows street-level photos from [Mapillary](https://www.mapillary.com)

@@ -20,6 +20,9 @@ All notable changes to mapterm are listed here. The format follows
   measure. From the Census Bureau's bulk files (ACS 2020-2024 tables and the 2024
   cartographic boundaries), no key: each downloaded once and kept (a table's county and
   tract rows, about 2 MB). Clicking an area gives its profile, as `--census`.
+  From zoom 12, density, income, poverty and population go down to block groups, from
+  Source Cooperative's ACS 2020-2024 block groups (cboettig/census, PMTiles, streamed and
+  kept in the tile cache), colored in the tracts' classes.
 - US census data where the map is clicked (`--census`, or "census" in `L`): the tract, town,
   county and state there (the Census Geocoder) and the tract's outline (TIGERweb), and with
   a free Census API key (`--census-key-cmd`, else `CENSUS_API_KEY`) a profile of the people

@@ -377,26 +377,55 @@ pub fn map_measure(key: &str) -> Option<usize> {
     MAP_MEASURES.iter().position(|m| m.key == key)
 }
 
-/// What the map shades: counties (zoomed out) or tracts.
+/// What the map shades: counties (zoomed out), tracts, or block groups (close in).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Level {
     /// Counties and county equivalents, the whole country.
     County,
     /// Census tracts, a state at a time.
     Tract,
+    /// Block groups (a few hundred to a few thousand people), from vector tiles, for the
+    /// measures they carry ([`blockgroup_value`]).
+    BlockGroup,
+}
+
+/// Block groups' tiles: the ACS 2020-2024 block groups joined to their 2024 shapes, as
+/// PMTiles (layer `blockgroup`), from Source Cooperative (cboettig/census; public domain).
+pub const BLOCKGROUP_TILES: &str = "https://data.source.coop/cboettig/census/acs-2020-2024/blockgroup.pmtiles";
+/// Credit for them.
+pub const BLOCKGROUP_CREDIT: &str = "ACS block groups: U.S. Census Bureau via Source Cooperative (cboettig/census)";
+/// Block groups from this zoom.
+pub const BLOCKGROUP_ZOOM: f64 = 12.0;
+
+/// Measure `key` of a block group as a style expression over the tiles' properties, and the
+/// property that has to be a number for it to mean anything; None where the tiles don't
+/// carry it (the map stays at tracts then).
+pub fn blockgroup_value(key: &str) -> Option<(Value, &'static str)> {
+    use serde_json::json;
+    Some(match key {
+        "density" => (json!(["/", ["get", "TotPop"], ["max", 0.001, ["/", ["get", "ALAND"], 1_000_000]]]), "TotPop"),
+        "income" => (json!(["get", "MHHI"]), "MHHI"),
+        "poverty" => (json!(["*", 100, ["/", ["get", "PovInd"], ["max", 1, ["get", "TotPop"]]]]), "PovInd"),
+        "population" => (json!(["get", "TotPop"]), "TotPop"),
+        _ => return None,
+    })
 }
 
 impl Level {
-    /// The level shown at `zoom`.
-    pub fn at(zoom: f64) -> Level {
-        if zoom >= 8.0 { Level::Tract } else { Level::County }
+    /// The level shown at `zoom` for measure `key`.
+    pub fn at(zoom: f64, key: &str) -> Level {
+        match zoom {
+            z if z >= BLOCKGROUP_ZOOM && blockgroup_value(key).is_some() => Level::BlockGroup,
+            z if z >= 8.0 => Level::Tract,
+            _ => Level::County,
+        }
     }
 
     /// The GEO_ID prefix of its rows in the bulk tables.
     fn prefix(self) -> &'static str {
         match self {
             Level::County => "0500000US",
-            Level::Tract => "1400000US",
+            Level::Tract | Level::BlockGroup => "1400000US",
         }
     }
 
@@ -405,6 +434,7 @@ impl Level {
         match self {
             Level::County => "counties",
             Level::Tract => "tracts",
+            Level::BlockGroup => "block groups",
         }
     }
 }
@@ -606,6 +636,19 @@ pub fn breaks(values: impl Iterator<Item = f64>) -> Vec<f64> {
     (1..RAMP.len()).map(|k| v[(v.len() * k / RAMP.len()).min(v.len() - 1)]).collect()
 }
 
+/// A style expression coloring a block group by measure `key` in [`RAMP`]'s classes split at
+/// `breaks`, clear where it has no value.
+pub fn blockgroup_color(key: &str, breaks: &[f64]) -> Option<Value> {
+    let (v, need) = blockgroup_value(key)?;
+    let hex = |(r, g, b): (u8, u8, u8)| format!("#{r:02x}{g:02x}{b:02x}");
+    let mut step = vec![serde_json::json!("step"), v, serde_json::json!(hex(RAMP[0]))];
+    for (k, b) in breaks.iter().enumerate().take(RAMP.len() - 1) {
+        step.push(serde_json::json!(b));
+        step.push(serde_json::json!(hex(RAMP[k + 1])));
+    }
+    Some(serde_json::json!(["case", ["==", ["typeof", ["get", need]], "number"], Value::Array(step), "rgba(0,0,0,0)"]))
+}
+
 /// The class of `v` given `breaks`.
 pub fn class(v: f64, breaks: &[f64]) -> usize {
     breaks.iter().position(|b| v < *b).unwrap_or(breaks.len()).min(RAMP.len() - 1)
@@ -633,6 +676,11 @@ mod map_tests {
         assert_eq!(class(1.0, &b), 0);
         assert_eq!(class(70.0, &b), 6);
         assert_eq!(tables_for(&MAP_MEASURES[6]), vec!["b15003"]);
+        assert_eq!(Level::at(13.0, "income"), Level::BlockGroup);
+        assert_eq!(Level::at(13.0, "age"), Level::Tract, "the tiles don't carry it");
+        let c = blockgroup_color("income", &b).unwrap();
+        assert_eq!(c[0], "case");
+        assert_eq!(c[2][0], "step");
         let back = Table::from_json(&tables["b01003"].to_json()).unwrap();
         assert_eq!(back.get("51059", "B01003_E001"), Some(1_150_000.0));
     }
