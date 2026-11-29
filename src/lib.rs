@@ -125,6 +125,7 @@ pub mod satellites;
 pub mod satnogs;
 pub mod scenes;
 pub mod sessions;
+pub mod settings;
 pub mod shp;
 pub mod smooth;
 pub mod sondehub;

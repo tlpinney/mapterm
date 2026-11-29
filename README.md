@@ -132,6 +132,21 @@ with the keys for whatever layers are on (radar, alerts, live aircraft and satel
   `lat, lon` to the clipboard (OSC 52).
 - Terminal extras: sideways swipes pan; `i` inspect, `v` vector overlay, `n` labels, `t` light/dark theme (built-in style), `q` quit
 
+
+### Your defaults
+
+Options you always want go in `~/.config/mapterm/config` (or
+`$XDG_CONFIG_HOME/mapterm/config`), written as you'd type them, any number a line, `#` for
+comments. The command line (and a session) wins over them, and `--no-config` leaves them
+out for a run:
+
+```text
+# a dark canvas, no labels
+--raster esri-dark
+--no-labels
+--overlay none
+```
+
 ## More
 
 - [Snapshots and scripting](docs/snapshots.md): `--snapshot`, `--format describe` and

@@ -280,7 +280,19 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
   --version     print mapterm's version and exit
   --light       light theme (the built-in style; t switches)
   --no-labels   start with labels and symbols hidden (n shows them); with --snapshot, a
-                frame of map lines and fills only
+                frame of map lines and fills only. --labels: shown (over a default)
+  --overlay all|names|none
+                what's drawn over imagery to start with: roads and names (all), names
+                only, or nothing (v cycles them)
+  --no-config   leave out your defaults (the settings file) for this run
+
+Settings: your default options go in ~/.config/mapterm/config (or
+$XDG_CONFIG_HOME/mapterm/config), written as you'd type them, any number a line, #
+for comments; anything given on the command line (or by a session) wins over them:
+
+    --raster esri-dark
+    --no-labels
+    --overlay none
   --snapshot   render one frame to stdout as text and exit
   --format      with --snapshot: text (default), ansi (24-bit color), html (a <pre> fragment),
                 describe (the view in words: labels, areas and roads with positions) or
@@ -385,6 +397,8 @@ struct Args {
     census_key_cmd: Option<String>,
     /// --census-map [MEASURE]: counties and tracts shaded by a measure (its index).
     census_map: Option<usize>,
+    /// --overlay: what's drawn over imagery (0 roads and names, 1 names, 2 nothing).
+    overlay: Option<u8>,
     /// --streetview: Mapillary's street-level photos where the map is clicked.
     streetview: bool,
     /// --mapillary-key-cmd: prints the Mapillary token.
@@ -486,6 +500,7 @@ fn args() -> Result<Args> {
         towers: false,
         cells: false,
         streetview: false,
+        overlay: None,
         census: false,
         census_key_cmd: None,
         census_map: None,
@@ -549,6 +564,7 @@ fn args() -> Result<Args> {
     let given: Vec<String> = std::env::args().skip(1).collect();
     let mut argv: Vec<String> = Vec::new();
     let mut session: Option<mapterm::sessions::Session> = None;
+    let mut no_config = false;
     let mut gi = given.into_iter().peekable();
     while let Some(x) = gi.next() {
         match x.as_str() {
@@ -564,6 +580,7 @@ fn args() -> Result<Args> {
                 }
                 std::process::exit(0);
             }
+            "--no-config" => no_config = true,
             "--continue" | "-c" => {
                 session = Some(mapterm::sessions::latest().context("--continue: no earlier run kept yet")?);
             }
@@ -583,6 +600,11 @@ fn args() -> Result<Args> {
     }
     a.kept = mapterm::sessions::keep_args(&argv);
     a.session = session;
+    // Your defaults (the settings file) before all that, which wins over them. Sessions keep
+    // only what was given, so changing the defaults changes them too.
+    if !no_config {
+        argv = mapterm::settings::options().into_iter().chain(argv).collect();
+    }
     let mut it = argv.into_iter().peekable();
     while let Some(x) = it.next() {
         match x.as_str() {
@@ -606,6 +628,16 @@ fn args() -> Result<Args> {
             "-z" | "--zoom" => a.zoom = Some(it.next().context("-z ZOOM")?.parse()?),
             "--light" => a.light = true,
             "--no-labels" => a.no_labels = true,
+            "--labels" => a.no_labels = false,
+            "--overlay" => {
+                let v = it.next().context("--overlay all|names|none")?;
+                a.overlay = Some(match v.as_str() {
+                    "all" => 0,
+                    "names" => 1,
+                    "none" => 2,
+                    _ => bail!("--overlay all|names|none, not {v}"),
+                });
+            }
             "--raster" => a.raster = Some(it.next().context("--raster URL")?),
             "--tms" => a.tms = true,
             "--geojson" => a.geojson.push(it.next().context("--geojson FILE|URL")?),
@@ -5455,7 +5487,7 @@ async fn main() -> Result<()> {
     let mut base = base_visibility(&map);
     let mut labels = !a.no_labels;
     // Vector overlay: 0 = everything (no fills over a raster), 1 = labels only, 2 = off.
-    let mut vector: u8 = if closures_raster { 1 } else { 0 };
+    let mut vector: u8 = a.overlay.unwrap_or(if closures_raster { 1 } else { 0 });
     apply_toggles(&mut map, &base, labels, vector, raster.is_some());
 
     let sem = Arc::new(Semaphore::new(VECTOR_SLOTS));

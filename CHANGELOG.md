@@ -13,6 +13,12 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Added
 
+- Settings: your default options in `~/.config/mapterm/config` (or
+  `$XDG_CONFIG_HOME/mapterm/config`), written as you'd type them with `#` comments, before a
+  session's and the command line's, which win (`--no-config` skips it). `--overlay
+  all|names|none` sets what's drawn over imagery to start with, and `--labels` undoes a
+  default `--no-labels`. `mapterm::settings`.
+
 - A census map (`--census-map [MEASURE]`, or "census map" in `L`): counties, then census
   tracts from zoom 8 (each state's as it comes into view), shaded in seven quantile
   classes by population density, household income, median age, rent, home value,
