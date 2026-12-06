@@ -194,17 +194,6 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
   --towers      antenna structures registered with the FCC (US; no key): Ψ with their height,
                 from zoom 8; inspect (i) for the structure type, owner and registration.
                 The FCC's weekly file (~38 MB) is kept for a week
-  --cells       mobile network cells from OpenCelliD (CC BY-SA 4.0): ▴ at each cell's
-                estimated position, colored by radio (5G magenta, LTE blue, 3G green, 2G
-                grey), from zoom 11; inspect for the carrier, ids and range. Reads the files
-                --cells-download fetched
-  --cells-download [us|world|MCC,...]
-                download OpenCelliD's files (the US by default, the world's 5.5 million
-                cells, or mobile country codes) and keep them as GeoParquet
-                with your free key (--opencellid-key-cmd, else OPENCELLID_KEY), each at most
-                once in 12 hours (OpenCelliD allows two a day), then exit
-  --opencellid-key-cmd CMD
-                print your OpenCelliD key with a command (e.g. pass opencellid/token)
   --census      US census data where the map is clicked: the tract (a few thousand
                 people), town, county and state there, the tract's outline, and a profile
                 of the people and homes there beside the county's and the state's
@@ -389,8 +378,6 @@ struct Args {
     nasa: Option<bool>,
     /// --towers: the FCC's registered antenna structures.
     towers: bool,
-    /// --cells: OpenCelliD's cells, from the files downloaded.
-    cells: bool,
     /// --census: the US Census Bureau's profile of the tract where the map is clicked.
     census: bool,
     /// --census-key-cmd: prints the Census Data API key.
@@ -403,10 +390,6 @@ struct Args {
     streetview: bool,
     /// --mapillary-key-cmd: prints the Mapillary token.
     mapillary_key_cmd: Option<String>,
-    /// --cells-download: the areas to download (and turn into GeoParquet), then exit.
-    cells_download: Option<Vec<mapterm::opencellid::Area>>,
-    /// --opencellid-key-cmd: prints the OpenCelliD key.
-    opencellid_key_cmd: Option<String>,
     /// --alerts: US weather alerts from the NWS.
     alerts: bool,
     /// --floods: river and creek gauges from NOAA NWPS.
@@ -498,15 +481,12 @@ fn args() -> Result<Args> {
         sondes: false,
         nasa: None,
         towers: false,
-        cells: false,
         streetview: false,
         overlay: None,
         census: false,
         census_key_cmd: None,
         census_map: None,
         mapillary_key_cmd: None,
-        cells_download: None,
-        opencellid_key_cmd: None,
         alerts: false,
         outages: false,
         quakes: None,
@@ -698,7 +678,6 @@ fn args() -> Result<Args> {
             "--sondes" | "--balloons" => a.sondes = true,
             "--nasa-balloons" => a.nasa = Some(it.next_if(|n| n == "all").is_some()),
             "--towers" => a.towers = true,
-            "--cells" => a.cells = true,
             "--streetview" | "--mapillary" => a.streetview = true,
             "--census" => a.census = true,
             "--census-map" => {
@@ -709,25 +688,6 @@ fn args() -> Result<Args> {
             }
             "--census-key-cmd" => a.census_key_cmd = Some(it.next().context("--census-key-cmd CMD")?),
             "--mapillary-key-cmd" => a.mapillary_key_cmd = Some(it.next().context("--mapillary-key-cmd CMD")?),
-            "--cells-download" => {
-                use mapterm::opencellid::Area;
-                let v = it.next_if(|n| !n.starts_with('-')).unwrap_or_else(|| "us".into());
-                let areas: Vec<Area> = match v.to_ascii_lowercase().as_str() {
-                    "us" => mapterm::opencellid::US.iter().map(|&m| Area::Mcc(m)).collect(),
-                    "world" => vec![Area::World],
-                    _ => v
-                        .split(',')
-                        .map(|m| {
-                            m.trim()
-                                .parse::<u16>()
-                                .map(Area::Mcc)
-                                .with_context(|| format!("--cells-download {v}: `us`, `world`, or mobile country codes (310,311)"))
-                        })
-                        .collect::<Result<_>>()?,
-                };
-                a.cells_download = Some(areas);
-            }
-            "--opencellid-key-cmd" => a.opencellid_key_cmd = Some(it.next().context("--opencellid-key-cmd CMD")?),
             "--radar" => a.radar = true,
             "--scenes" | "--image-history" => {
                 // Which satellites is optional: take the next argument only if it names a set.
@@ -906,7 +866,6 @@ fn live_sources(key: &str) -> &'static [&'static str] {
         "balloons" => &[BALLOONS, STATIONS, STATION_LINKS, STATION_AREAS, STATION_LINK_TILES, LAUNCH_SITES],
         "nasa" => &[NASA, NASA_TRACKS],
         "towers" => &[TOWERS],
-        "cells" => &[CELLS],
         "mapillary" => &[MLY, MLY_TILES],
         "census" => &[CENSUS],
         "census-map" => &[CMAP, CMAP_TILES, CMAP_BG],
@@ -1117,83 +1076,6 @@ fn beside_panel(target: Camera, map: Rect, panel: Rect) -> Camera {
     let (lon0, _) = vp.cell_to_lonlat(cx, cy);
     let (lon1, _) = vp.cell_to_lonlat(cx + panel.width / 2, cy);
     Camera::new(target.lon + (lon1 - lon0), target.lat, target.zoom)
-}
-
-/// The cells (GeoJSON features, as read for the view) drawn within `within` dots of `dot`.
-fn cells_near(cells: &[serde_json::Value], vp: &Viewport, dot: (f64, f64), within: f64) -> Vec<serde_json::Value> {
-    cells
-        .iter()
-        .filter(|f| {
-            let c = &f["geometry"]["coordinates"];
-            let (Some(lon), Some(lat)) = (c[0].as_f64(), c[1].as_f64()) else { return false };
-            let (x, y) = vp.dot_ll(lon, lat);
-            ((x - dot.0).powi(2) + ((y - dot.1) / 2.0).powi(2)).sqrt() <= within
-        })
-        .cloned()
-        .collect()
-}
-
-/// The panel for cells clicked: how many, then each carrier's, newest radio first, with ids,
-/// estimated range, how many measurements and when last seen.
-fn draw_cells(f: &mut ratatui::Frame, area: Rect, cells: &[serde_json::Value], now: f64) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" mobile cells ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let prop = |c: &serde_json::Value, k: &str| c["properties"][k].clone();
-    let text = |c: &serde_json::Value, k: &str| prop(c, k).as_str().unwrap_or("").to_string();
-    let num = |c: &serde_json::Value, k: &str| prop(c, k).as_i64().unwrap_or(0);
-    // Newest radio first: 5G, LTE, 3G, 2G.
-    let rank = |r: &str| match r {
-        "NR" => 0,
-        "LTE" => 1,
-        "UMTS" | "CDMA" => 2,
-        _ => 3,
-    };
-    let mut by_net: std::collections::BTreeMap<String, Vec<&serde_json::Value>> = std::collections::BTreeMap::new();
-    for c in cells {
-        by_net.entry(text(c, "network")).or_default().push(c);
-    }
-    let mut l = vec![
-        Line::from(Span::styled(
-            format!(" ▴ {} cell{} here", cells.len(), if cells.len() == 1 { "" } else { "s" }),
-            TStyle::new().fg(Color::Rgb(0x60, 0xa5, 0xfa)).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(" positions are estimates from phones' measurements, not the mast", dim)),
-    ];
-    for (net, mut list) in by_net {
-        list.sort_by_key(|c| (rank(&text(c, "radio")), std::cmp::Reverse(num(c, "samples"))));
-        l.push(Line::default());
-        l.push(Line::from(Span::styled(format!(" {net}"), TStyle::new().add_modifier(Modifier::BOLD))));
-        for c in list.iter().take(12) {
-            let radio = text(c, "radio");
-            let color = match radio.as_str() {
-                "NR" => Color::Rgb(0xe8, 0x79, 0xf9),
-                "LTE" => Color::Rgb(0x60, 0xa5, 0xfa),
-                "UMTS" | "CDMA" => Color::Rgb(0x4a, 0xde, 0x80),
-                _ => Color::Rgb(0x9c, 0xa3, 0xaf),
-            };
-            let name = if radio == "NR" { "5G".to_string() } else { radio.clone() };
-            let range = num(c, "range_m");
-            let range = if range >= 1000 { format!("~{:.1} km", range as f64 / 1000.0) } else { format!("~{range} m") };
-            let seen = num(c, "updated");
-            let seen = if seen > 0 { format!(" · seen {}", mapterm::sessions::ago(seen as f64, now)) } else { String::new() };
-            l.push(Line::from(vec![
-                Span::styled(format!("   {name:<4}"), TStyle::new().fg(color)),
-                Span::raw(format!(" cell {} · area {}", num(c, "cell"), num(c, "area"))),
-            ]));
-            l.push(Line::from(Span::styled(format!("        range {range} · {} samples{seen}", num(c, "samples")), dim)));
-        }
-        if list.len() > 12 {
-            l.push(Line::from(Span::styled(format!("   and {} more", list.len() - 12), dim)));
-        }
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" OpenCelliD, CC BY-SA 4.0 · esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
 /// The street-level photo panel: the photo (where the terminal shows images, placed later in
@@ -1475,10 +1357,6 @@ const CMAP_BG: &str = "census-map-bg";
 const MLY: &str = "mapillary-coverage";
 /// Its sequence lines as image tiles, where the terminal shows images.
 const MLY_TILES: &str = "mapillary-coverage-tiles";
-/// OpenCelliD's cells (--cells), drawn from this zoom, at most this many.
-const CELLS: &str = "opencellid-cells";
-const CELLS_MIN_ZOOM: f64 = 11.0;
-const CELLS_MAX: usize = 4000;
 const NASA_TRACKS: &str = "nasa-tracks";
 const STATION_LINKS: &str = "balloon-links";
 /// The stations' areas (where each is, somewhere inside).
@@ -3605,7 +3483,7 @@ fn apply_toggles(map: &mut Map, base: &std::collections::HashMap<String, bool>, 
             || id == ROUTE
             || id == format!("{ROUTE}-line")
             || [CLOSURES, GAUGES, FIRES, QUAKES, TRAFFIC].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
-            || [STATIONS, STATION_LINKS, NASA, NASA_TRACKS, LAUNCH_SITES, TOWERS, CELLS].contains(&id.as_str())
+            || [STATIONS, STATION_LINKS, NASA, NASA_TRACKS, LAUNCH_SITES, TOWERS].contains(&id.as_str())
             || id.starts_with(MLY)
             || id.starts_with(STATION_AREAS);
         if live || id == AIRCRAFT || id == TRAILS || id == SHIPS || id == SATS || id == ALERT_TILES || id == BALLOONS || ALERT_LAYERS.contains(&id.as_str()) {
@@ -3642,7 +3520,6 @@ const STARTABLE: &[(&str, &str)] = &[
     ("balloons", "--sondes"),
     ("nasa", "--nasa-balloons"),
     ("towers", "--towers"),
-    ("cells", "--cells"),
     ("mapillary", "--streetview"),
     ("census", "--census"),
     ("census-map", "--census-map"),
@@ -5036,19 +4913,6 @@ fn spawn_outages(outx: mpsc::UnboundedSender<OutageMsg>) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut a = args()?;
-    // --cells-download: fetch OpenCelliD's files with your key, then exit.
-    if let Some(areas) = a.cells_download.take() {
-        let key = mapterm::raster::find_key(a.opencellid_key_cmd.as_deref(), &["OPENCELLID_KEY"])?
-            .context("--cells-download needs your OpenCelliD key: sign up free at opencellid.org, then set OPENCELLID_KEY or pass --opencellid-key-cmd")?;
-        for (name, r) in mapterm::opencellid::download(&areas, &key).await {
-            match r {
-                Ok(what) => println!("{name}: {what}"),
-                Err(e) => println!("{name}: {e:#}"),
-            }
-        }
-        println!("kept in {} · show them with mapterm --cells", mapterm::opencellid::dir().display());
-        return Ok(());
-    }
     // Live or hazard data on the map: the disclaimer shows with the credits.
     let live_data = a.adsb.is_some()
         || a.ais
@@ -5415,10 +5279,6 @@ async fn main() -> Result<()> {
     if a.towers {
         let above = under(&map, MOVING);
         add_points(&mut map, TOWERS, mapterm::towers::CREDIT, mapterm::towers::layer(TOWERS, TOWERS), above.as_deref())?;
-    }
-    if a.cells {
-        let above = under(&map, MOVING);
-        add_points(&mut map, CELLS, mapterm::opencellid::CREDIT, mapterm::opencellid::layer(CELLS, CELLS), above.as_deref())?;
     }
     // The lines from a selected balloon to the stations hearing it, as image tiles.
     let link_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
@@ -5996,10 +5856,6 @@ async fn main() -> Result<()> {
     // Where balloons are launched (NOAA's list, kept 30 days), and the one clicked.
     let mut launch_sites: Vec<mapterm::upperair::Site> = Vec::new();
     let mut selected_site: Option<String> = None;
-    // --cells: the cells last read for the view (to click), and those clicked: all within a
-    // few dots of the click, as a mast often has several.
-    let mut cells_data: Vec<serde_json::Value> = Vec::new();
-    let mut selected_cells: Vec<serde_json::Value> = Vec::new();
     // --streetview: the token, the photos near the spot clicked and the one shown, its image
     // (photo id, width, height, RGBA), where in the panel it goes and what was last placed.
     let mut mapillary_token = if a.streetview {
@@ -6180,16 +6036,6 @@ async fn main() -> Result<()> {
     if a.towers {
         load_towers(towertx.clone());
     }
-    // --cells: OpenCelliD's GeoParquet files (only the chunks in view are read, as it moves),
-    // the view last asked for, whether a read is under way, and how many cells came.
-    let mut cell_files: Vec<std::path::PathBuf> = if a.cells { mapterm::opencellid::files() } else { Vec::new() };
-    let mut cells_drawn: Option<(i32, i64, i64)> = None;
-    let mut cells_reading = false;
-    let mut cells_shown: Option<usize> = None;
-    let (celltx, mut cellrx) = mpsc::unbounded_channel::<Result<serde_json::Value>>();
-    if a.cells && cell_files.is_empty() {
-        note = Some((Instant::now(), "no cells downloaded yet: mapterm --cells-download us (or world)".into()));
-    }
     if let Some(all) = a.nasa {
         spawn_nasa(nasatx.clone(), all);
     }
@@ -6272,7 +6118,6 @@ async fn main() -> Result<()> {
             "balloons" => a.sondes,
             "nasa" => a.nasa.is_some(),
             "towers" => a.towers,
-            "cells" => a.cells,
             "mapillary" => a.streetview,
             "census" => a.census,
             "census-map" => a.census_map.is_some(),
@@ -6769,7 +6614,7 @@ async fn main() -> Result<()> {
                 let gauge = selected_gauge.as_deref().and_then(|id| gauges.iter().find(|g| g.lid == id));
                 let site = selected_site.as_deref().and_then(|id| launch_sites.iter().find(|s| s.id == id));
                 let panel_w =
-                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || quake.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !selected_cells.is_empty() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
+                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || quake.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
                         // Walking, the photo takes more of the screen.
                         if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
@@ -6859,10 +6704,6 @@ async fn main() -> Result<()> {
                         let dims = photo_img.as_ref().map(|(_, w, h, _)| (*w, *h));
                         let loading = photos.get(photo_at).is_some_and(|p| photo_img.as_ref().is_none_or(|(id, ..)| *id != p.id));
                         photo_rect = draw_photo(f, panel, &photos, photo_at, dims, loading, kitty, cpx, unix_now());
-                        Vec::new()
-                    }
-                    _ if !selected_cells.is_empty() => {
-                        draw_cells(f, panel, &selected_cells, unix_now());
                         Vec::new()
                     }
                     _ if let Some((place, profiles)) = census_pick.as_ref() => {
@@ -7023,16 +6864,6 @@ async fn main() -> Result<()> {
                     let st = TStyle::new().fg(Color::Rgb(127, 178, 255));
                     let of = sat_filter.describe();
                     spans.push(Span::styled(format!("◇ {} sats{of} ", sats.len()), st));
-                }
-                if a.cells && !live_off.contains_key("cells") {
-                    let text = match (cell_files.is_empty(), cells_shown) {
-                        (true, _) => "▴ no cells downloaded ".to_string(),
-                        _ if cam.zoom < CELLS_MIN_ZOOM => "▴ zoom in for cells ".to_string(),
-                        (_, None) => "▴ … ".to_string(),
-                        (_, Some(n)) if n >= CELLS_MAX => format!("▴ {}+ cells (the most measured) ", thousands(n)),
-                        (_, Some(n)) => format!("▴ {} cells ", thousands(n)),
-                    };
-                    spans.push(Span::styled(text, TStyle::new().fg(Color::Rgb(0x60, 0xa5, 0xfa))));
                 }
                 if a.towers && !live_off.contains_key("towers") {
                     let text = if towers.is_empty() {
@@ -7916,30 +7747,6 @@ async fn main() -> Result<()> {
                     map.set_data(TOWERS, &pts)?;
                 }
             }
-            // Cells around the view, the same way (more of them: from zoom 11, capped).
-            if a.cells && !cell_files.is_empty() && map_area.width > 0 && !cells_reading {
-                let vp = Viewport::new(&cam, map_area);
-                let (west, north) = vp.cell_to_lonlat(0, 0);
-                let (east, south) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                let step = ((east - west).abs() / 4.0).max(1e-9);
-                let key = if cam.zoom >= CELLS_MIN_ZOOM { (cam.zoom.floor() as i32, (cam.lon / step).round() as i64, (cam.lat / step).round() as i64) } else { (-1, 0, 0) };
-                if cells_drawn != Some(key) {
-                    cells_drawn = Some(key);
-                    if key.0 < 0 {
-                        cells_shown = None;
-                        map.set_data(CELLS, &serde_json::json!({"type": "FeatureCollection", "features": []}))?;
-                    } else {
-                        // Read in the background: only the chunks this view covers.
-                        let (dx, dy) = ((east - west).abs() / 2.0, (north - south).abs() / 2.0);
-                        let bounds = (west - dx, south - dy, east + dx, north + dy);
-                        let (files, tx) = (cell_files.clone(), celltx.clone());
-                        cells_reading = true;
-                        tokio::task::spawn_blocking(move || {
-                            let _ = tx.send(mapterm::opencellid::read_view(&files, bounds, CELLS_MAX));
-                        });
-                    }
-                }
-            }
             if let (Some(all), true) = (a.nasa, nasa_new) {
                 nasa_new = false;
                 let now = unix_now();
@@ -8262,15 +8069,6 @@ async fn main() -> Result<()> {
                                         let _ = map.set_visibility(TRAILS, false);
                                     }
                                     adsb_feed = Some(feed);
-                                }
-                                "cells" => {
-                                    a.cells = true;
-                                    let before = under(&map, MOVING);
-                                    add_points(&mut map, CELLS, mapterm::opencellid::CREDIT, mapterm::opencellid::layer(CELLS, CELLS), before.as_deref())?;
-                                    cell_files = mapterm::opencellid::files();
-                                    if cell_files.is_empty() {
-                                        bail!("no cells downloaded yet: mapterm --cells-download us (or world)");
-                                    }
                                 }
                                 "census-map" => {
                                     a.census_map = Some(0);
@@ -9094,22 +8892,6 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                Some(r) = cellrx.recv() => {
-                    cells_reading = false;
-                    match r {
-                        Ok(v) => {
-                            let n = v["features"].as_array().map_or(0, Vec::len);
-                            status.entry("cells").or_default().heard(unix_now(), Some(n));
-                            cells_shown = Some(n);
-                            map.set_data(CELLS, &v)?;
-                            cells_data = v["features"].as_array().cloned().unwrap_or_default();
-                        }
-                        Err(e) => {
-                            status.entry("cells").or_default().fail(unix_now(), format!("{e:#}"));
-                            note = Some((Instant::now(), format!("cells: {e:#}")));
-                        }
-                    }
-                }
                 Some(r) = towerrx.recv() => {
                     match r {
                         Ok(v) => {
@@ -9902,7 +9684,6 @@ async fn main() -> Result<()> {
                                         route_new = true;
                                     }
                                     KeyCode::Esc if selected_site.is_some() && !inspect => selected_site = None,
-                                    KeyCode::Esc if !selected_cells.is_empty() && !inspect => selected_cells.clear(),
                                     KeyCode::Esc if selected_plugin.is_some() && !inspect => selected_plugin = None,
                                     KeyCode::Esc if census_pick.is_some() && !inspect => {
                                         census_pick = None;
@@ -10490,13 +10271,12 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.quakes.is_some() || a.fires || a.floods || a.tfrs || a.closures || a.cells || a.streetview || a.census || !a.plugins.is_empty() {
+                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.quakes.is_some() || a.fires || a.floods || a.tfrs || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
                                         // A click on (or next to) an aircraft, else a balloon, else a
                                         // ship, selects it.
                                         let vp = Viewport::new(&last_cam, map_area);
                                         let dot = vp.dot_ll(k.lon, k.lat);
                                         selected_site = None;
-                                        selected_cells.clear();
                                         // Layers turned off in L don't catch clicks.
                                         let off = |k: &str| live_off.contains_key(k);
                                         if let Some(hex) = aircraft.nearest(unix_now() - adsb_delay, &vp, dot, 6.0).filter(|_| !off("aircraft")) {
@@ -10562,15 +10342,6 @@ async fn main() -> Result<()> {
                                         {
                                             // A weather balloon launch site.
                                             selected_site = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake, selected_fire) =
-                                                (None, None, None, None, None, None, None, None);
-                                            follow = false;
-                                        } else if let Some(near) = (a.cells && !off("cells") && cam.zoom >= CELLS_MIN_ZOOM)
-                                            .then(|| cells_near(&cells_data, &vp, dot, 4.0))
-                                            .filter(|v| !v.is_empty())
-                                        {
-                                            // The cells there (a mast often carries several).
-                                            selected_cells = near;
                                             (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake, selected_fire) =
                                                 (None, None, None, None, None, None, None, None);
                                             follow = false;
@@ -10646,8 +10417,7 @@ async fn main() -> Result<()> {
                                             || selected_gauge.is_some()
                                             || selected_tfr.is_some()
                                             || selected_closure.is_some()
-                                            || selected_site.is_some()
-                                            || !selected_cells.is_empty();
+                                            || selected_site.is_some();
                                         // A plugin's feature drawn there (a balloon flight's path or end).
                                         selected_plugin = if picked { None } else { plugin_near(&plugin_docs, &plugin_show, &plugin_variant, &plugin_titles, &vp, dot, 6.0) };
                                         // The spot clicked on a path is the view tab's cursor too.

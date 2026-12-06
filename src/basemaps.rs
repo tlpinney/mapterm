@@ -150,7 +150,6 @@ pub const LIVE: &[Live] = &[
     Live { key: "balloons", label: "weather balloons", detail: "radiosondes, SondeHub" },
     Live { key: "nasa", label: "NASA balloons", detail: "scientific balloons, CSBF" },
     Live { key: "towers", label: "antenna structures", detail: "FCC tower registrations" },
-    Live { key: "cells", label: "mobile cells", detail: "OpenCelliD, estimated" },
     Live { key: "mapillary", label: "street view", detail: "Mapillary photos: where, and click for one" },
     Live { key: "census", label: "census", detail: "US tracts: people and homes where you click" },
     Live { key: "census-map", label: "census map", detail: "counties and tracts shaded by a measure · C" },
