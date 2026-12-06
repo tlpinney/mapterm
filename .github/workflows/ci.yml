@@ -99,7 +99,7 @@ jobs:
           fetch-depth: 0
       - name: The latest release's source
         run: |
-          tag=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+          tag=$(git -c versionsort.suffix=- tag --list 'v*' --sort=-v:refname | head -n 1)
           test -n "$tag" || { echo "no release tag"; exit 1; }
           echo "Scanning $tag"
           mkdir scan-release
