@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/8bf59b7f-3156-4820-aeeb-2b138fc5bc2b
   earthquakes worldwide from USGS; US wildfires and their perimeters (NIFC); river and
   creek levels with flood stages (NOAA); FAA flight restrictions (TFRs, the DC SFRA,
   prohibited areas); county road closures and work zones (MD, VA, DE, NJ); power outages
-  by county across the US (ODIN), and by town and ZIP code in Pennsylvania and Maryland;
+  by county, town and ZIP code in Pennsylvania and Maryland;
   and your own location.
 - **Search and inspect:** find a place and fly there; point at anything to see its
   features and properties, and copy them as JSON.

@@ -92,7 +92,7 @@ pub struct Feed {
     pub id: &'static str,
     /// The state's postal code, for the status line: "PA".
     pub state: &'static str,
-    /// The state's FIPS code: "42". Other sources (ODIN) leave its counties to this feed.
+    /// The state's FIPS code: "42".
     pub fips: &'static str,
     /// Who to credit: "PEMA / PennDOT".
     pub credit: &'static str,
@@ -215,17 +215,17 @@ pub struct Area {
     pub county_out: Option<u64>,
     /// When the utilities' figures were gathered (Unix seconds).
     pub updated: Option<f64>,
-    /// Who the figures are from, for the panel: "PEMA / PennDOT", "ODIN".
+    /// Who the figures are from, for the panel: "PEMA / PennDOT".
     pub source: &'static str,
-    /// What it's counted with in a legend by customers out: "MD ZIP codes", "ODIN counties".
+    /// What it's counted with in a legend by customers out: "MD ZIP codes".
     pub group: &'static str,
-    /// The utilities reporting it, with their customers out (ODIN).
+    /// The utilities reporting it, with their customers out, where the source gives them.
     pub utilities: Vec<(String, u64)>,
-    /// The latest estimated restoration time given (Unix seconds; ODIN).
+    /// The latest estimated restoration time given (Unix seconds), where the source gives it.
     pub restore: Option<f64>,
-    /// The causes given (ODIN).
+    /// The causes given, where the source gives them.
     pub causes: Vec<String>,
-    /// A utility's disclaimer about its figures (ODIN).
+    /// A utility's disclaimer about its figures, where the source gives one.
     pub disclaimer: Option<String>,
 }
 
@@ -466,12 +466,6 @@ pub async fn outlines(feed: &Feed, level: Level) -> Result<HashMap<String, Value
 pub struct Outages {
     counts: HashMap<(usize, Level), Vec<Area>>,
     outlines: HashMap<(usize, Level), HashMap<String, Value>>,
-    /// ODIN's counties (outside the states above), shown at both levels.
-    odin: Vec<Area>,
-    /// Their outlines, by key.
-    odin_outlines: HashMap<String, Value>,
-    /// ODIN utilities left out as not reporting lately.
-    odin_stale: usize,
 }
 
 impl Outages {
@@ -485,34 +479,19 @@ impl Outages {
         self.outlines.insert((feed, level), outlines);
     }
 
-    /// ODIN's counties, and how many utilities were left out as not reporting lately.
-    pub fn set_odin(&mut self, areas: Vec<Area>, stale: usize) {
-        (self.odin, self.odin_stale) = (areas, stale);
-    }
-
-    /// Outlines of ODIN's counties, by key (added to those already in).
-    pub fn add_odin_outlines(&mut self, outlines: HashMap<String, Value>) {
-        self.odin_outlines.extend(outlines);
-    }
-
-    /// The ODIN counties without an outline yet.
-    pub fn odin_missing(&self) -> Vec<String> {
-        self.odin.iter().filter(|a| !self.odin_outlines.contains_key(&a.key)).map(|a| a.key.clone()).collect()
-    }
-
     /// Whether any county figures have arrived.
     pub fn has_counts(&self) -> bool {
-        self.counts.keys().any(|(_, l)| *l == Level::County) || !self.odin.is_empty()
+        self.counts.keys().any(|(_, l)| *l == Level::County)
     }
 
     /// The area with this key, at either level.
     pub fn find(&self, key: &str) -> Option<&Area> {
-        self.counts.values().flatten().chain(&self.odin).find(|a| a.key == key)
+        self.counts.values().flatten().find(|a| a.key == key)
     }
 
-    /// The areas at `level`, the states' and ODIN's.
+    /// The areas at `level`, every state's.
     fn at_level(&self, level: Level) -> impl Iterator<Item = &Area> {
-        self.counts.iter().filter(move |((_, l), _)| *l == level).flat_map(|(_, v)| v).chain(&self.odin)
+        self.counts.iter().filter(move |((_, l), _)| *l == level).flat_map(|(_, v)| v)
     }
 
     /// Every feed's areas at `level`, each with its outline where it's in: counties with
@@ -527,7 +506,6 @@ impl Outages {
                 let outlines = self.outlines.get(&(*f, *l));
                 areas.iter().filter_map(move |a| Some((a, outlines?.get(&a.key)?)))
             })
-            .chain(self.odin.iter().filter_map(|a| Some((a, self.odin_outlines.get(&a.key)?))))
             .filter(|(a, _)| level == Level::County || a.out > 0)
             .collect();
         let rank = |a: &Area| (Some(a.key.as_str()) == selected, band(a).map_or(-1, |b| b as i64), a.out);
@@ -599,29 +577,20 @@ impl Outages {
                 k
             };
             let title = format!("{} by customers out", groups.join(", "));
-            let mut l = COUNT_BANDS
+            let l = COUNT_BANDS
                 .iter()
                 .zip(BANDS.iter())
                 .zip(by_count)
                 .rev()
                 .fold(crate::legend::Legend::new(title), |l, (((_, label), (_, _, (r, g, b))), n)| l.entry("■", Color::Rgb(*r, *g, *b), *label, Some(n)));
-            if self.odin_stale > 0 {
-                l = l.entry("·", Color::DarkGray, "ODIN utilities not reporting", Some(self.odin_stale));
-            }
             out.push(l);
         }
         out
     }
 
-    /// Each state's customers out (from its counties), in [`FEEDS`] order, then ODIN's
-    /// elsewhere: ("PA", 197069), ("ODIN", 25431).
+    /// Each state's customers out (from its counties), in [`FEEDS`] order: ("PA", 197069).
     pub fn totals(&self) -> Vec<(&'static str, u64)> {
-        let mut t: Vec<(&'static str, u64)> =
-            (0..FEEDS.len()).filter_map(|f| Some((FEEDS[f].state, self.counts.get(&(f, Level::County))?.iter().map(|a| a.out).sum()))).collect();
-        if !self.odin.is_empty() {
-            t.push(("ODIN", self.odin.iter().map(|a| a.out).sum()));
-        }
-        t
+        (0..FEEDS.len()).filter_map(|f| Some((FEEDS[f].state, self.counts.get(&(f, Level::County))?.iter().map(|a| a.out).sum()))).collect()
     }
 }
 
@@ -636,9 +605,9 @@ pub fn layers(source: &str) -> Result<Vec<crate::StyleLayer>> {
     [fill, line, selected].iter().map(|j| Ok(crate::StyleLayer::from_json(j)?.0)).collect()
 }
 
-/// The credit shown while outages are on: every feed's, and ODIN's.
+/// The credit shown while outages are on: every feed's.
 pub fn credit() -> String {
-    format!("Power outages: {}, {}", FEEDS.iter().map(|f| f.credit).collect::<Vec<_>>().join(", "), crate::odin::CREDIT)
+    format!("Power outages: {}", FEEDS.iter().map(|f| f.credit).collect::<Vec<_>>().join(", "))
 }
 
 #[cfg(test)]
@@ -722,10 +691,7 @@ mod tests {
                 assert!(f.layer(l).is_some_and(|l| l.url.starts_with("https://")));
             }
         }
-        assert_eq!(
-            credit(),
-            "Power outages: PEMA / PennDOT, Maryland Dept. of Emergency Management, Outage Data Initiative Nationwide (ODIN), ORNL / U.S. DOE"
-        );
+        assert_eq!(credit(), "Power outages: PEMA / PennDOT, Maryland Dept. of Emergency Management");
     }
 
     #[test]
