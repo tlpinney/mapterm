@@ -140,17 +140,6 @@ fn state_power_outages() {
 
 #[test]
 #[ignore = "nightly provider check"]
-fn odin_outages() {
-    block_on(async {
-        let s = mapterm::odin::status().await.expect("ODIN status");
-        assert!(s.len() > 50, "only {} reporting utilities", s.len());
-        assert!(s.values().any(|u| u.received > now() - 3600.0), "no utility reported in the last hour");
-        mapterm::odin::reports(None).await.expect("ODIN outages").expect("an answer");
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
 fn celestrak_orbits() {
     block_on(async {
         // The smallest useful group, once a night (CelesTrak asks for one download per update).

@@ -154,6 +154,13 @@ All notable changes to mapterm are listed here. The format follows
   area renderer (`mapterm::areas::Shape::lines`) now draws open lines too, and
   `areas::tile_source_to` takes a max zoom.
 
+### Removed
+
+- ODIN, the nationwide county power outages in `--outages` (and `mapterm::odin`): its
+  server (odin.ornl.gov) has answered every request with 404 since about 2026-12-12.
+  `--outages` now has Pennsylvania and Maryland only. Nationwide outage data is to come back
+  as a plugin.
+
 ### Fixed
 
 - Layers turned off in `L` no longer catch clicks (an outage area, a restriction, a quake...

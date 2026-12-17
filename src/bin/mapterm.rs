@@ -120,12 +120,10 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 text. Areas that name forecast zones fill in as their outlines arrive
                 (one a second, kept 90 days). With --radar, the alerts in force at the
                 radar's time
-  --outages     power outages by county across the US from ODIN (the Outage Data
-                Initiative Nationwide, ORNL / U.S. DOE; participating utilities only),
-                and from the states that publish a feed: Pennsylvania (PEMA / PennDOT)
-                and Maryland (MDEM), with municipalities or ZIP codes from zoom 9.
-                Shaded by the share of customers out, or by how many where that isn't
-                given; click one for its numbers, and ODIN's restoration estimates.
+  --outages     power outages by county from the states that publish a feed:
+                Pennsylvania (PEMA / PennDOT) and Maryland (MDEM), with municipalities
+                or ZIP codes from zoom 9. Shaded by the share of customers out, or by
+                how many where that isn't given; click one for its numbers.
                 Asked for every 5 minutes; no key
   --quakes [PERIOD]
                 earthquakes worldwide from USGS (no key): PERIOD is hour, day (the
@@ -2950,10 +2948,6 @@ enum OutageMsg {
     Outlines(usize, mapterm::outages::Level, std::collections::HashMap<String, serde_json::Value>),
     /// A feed's level's figures (finer areas: those with customers out).
     Counts(usize, mapterm::outages::Level, Vec<mapterm::outages::Area>),
-    /// ODIN's counties, and how many utilities were left out as not reporting lately.
-    Odin(Vec<mapterm::outages::Area>, usize),
-    /// Outlines of ODIN's counties, by area key.
-    OdinOutlines(std::collections::HashMap<String, serde_json::Value>),
     /// Why a request failed.
     Error(String),
 }
@@ -3035,14 +3029,7 @@ fn draw_outage(f: &mut ratatui::Frame, area: Rect, o: &mapterm::outages::Area) {
         l.push(Line::from(Span::styled(format!(" {d}"), dim)));
     }
     l.push(Line::default());
-    if o.source == "ODIN" {
-        l.push(Line::from(Span::styled(
-            " From ODIN (Oak Ridge National Laboratory): participating utilities only. Your utility's own outage map has the details.",
-            dim,
-        )));
-    } else {
-        l.push(Line::from(Span::styled(format!(" From {}: the utilities' reports to the state, every 15 minutes.", o.source), dim)));
-    }
+    l.push(Line::from(Span::styled(format!(" From {}: the utilities' reports to the state, every 15 minutes.", o.source), dim)));
     l.push(Line::default());
     l.push(Line::from(Span::styled(" esc close", dim)));
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
@@ -3966,10 +3953,8 @@ fn spawn_radar(rvtx: mpsc::UnboundedSender<Result<mapterm::rainviewer::Scans>>) 
     });
 }
 
-/// --outages: each state's outlines once and counts every 5 minutes, and ODIN's counties
-/// outside those states.
+/// --outages: each state's outlines once and counts every 5 minutes.
 fn spawn_outages(outx: mpsc::UnboundedSender<OutageMsg>) {
-    let odin_tx = outx.clone();
     tokio::spawn(async move {
         use mapterm::outages::{FEEDS, Level, counts, outlines};
         let mut tags: std::collections::HashMap<(usize, Level), Option<String>> = std::collections::HashMap::new();
@@ -4014,58 +3999,6 @@ fn spawn_outages(outx: mpsc::UnboundedSender<OutageMsg>) {
                 }
             }
             tokio::time::sleep(Duration::from_secs(if failed { 900 } else { 300 })).await;
-        }
-    });
-    // ODIN, for the counties outside the states above: the reporting utilities and the
-    // outages every 5 minutes (the outages with their ETag), and outlines for counties
-    // not seen before.
-    let outx = odin_tx;
-    tokio::spawn(async move {
-        let skip: Vec<&str> = mapterm::outages::FEEDS.iter().map(|f| f.fips).collect();
-        let mut outlines = mapterm::odin::cached_outlines();
-        let geoms = |o: &std::collections::HashMap<String, mapterm::odin::Outline>| {
-            o.iter().map(|(k, v)| (format!("odin:{k}"), v.geometry.clone())).collect::<std::collections::HashMap<_, _>>()
-        };
-        if !outlines.is_empty() && outx.send(OutageMsg::OdinOutlines(geoms(&outlines))).is_err() {
-            return;
-        }
-        let (mut etag, mut reports, mut status) = (None::<String>, Vec::new(), std::collections::HashMap::new());
-        loop {
-            let mut errors = Vec::new();
-            match mapterm::odin::status().await {
-                Ok(s) => status = s,
-                Err(e) => errors.push(format!("{e:#}")),
-            }
-            match mapterm::odin::reports(etag.as_deref()).await {
-                Ok(Some((r, t))) => (reports, etag) = (r, t),
-                Ok(None) => {}
-                Err(e) => errors.push(format!("{e:#}")),
-            }
-            let (areas, _) = mapterm::odin::counties(&reports, &status, &outlines, unix_now(), &skip);
-            let missing: Vec<String> =
-                areas.iter().filter_map(|a| a.key.strip_prefix("odin:")).filter(|f| !outlines.contains_key(*f)).map(str::to_string).collect();
-            if !missing.is_empty() {
-                match mapterm::odin::fetch_outlines(&missing, &outlines).await {
-                    Ok(got) => {
-                        if outx.send(OutageMsg::OdinOutlines(geoms(&got))).is_err() {
-                            return;
-                        }
-                        outlines.extend(got);
-                    }
-                    Err(e) => errors.push(format!("{e:#}")),
-                }
-            }
-            // Again, with the names of the counties whose outlines just came.
-            let (areas, stale) = mapterm::odin::counties(&reports, &status, &outlines, unix_now(), &skip);
-            if outx.send(OutageMsg::Odin(areas, stale)).is_err() {
-                return;
-            }
-            for e in errors {
-                if outx.send(OutageMsg::Error(e)).is_err() {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(300)).await;
         }
     });
 }
@@ -7313,11 +7246,6 @@ async fn main() -> Result<()> {
                             dlog(|| format!("outages: {} {:?}: {} areas, {} out", mapterm::outages::FEEDS[f].state, level, v.len(), v.iter().map(|c| c.out).sum::<u64>()));
                             outages.set_counts(f, level, v);
                         }
-                        OutageMsg::Odin(v, stale) => {
-                            dlog(|| format!("outages: ODIN: {} counties, {} out, {stale} utilities not reporting", v.len(), v.iter().map(|c| c.out).sum::<u64>()));
-                            outages.set_odin(v, stale);
-                        }
-                        OutageMsg::OdinOutlines(o) => outages.add_odin_outlines(o),
                         OutageMsg::Error(e) => {
                             status.entry("outages").or_default().fail(unix_now(), e.to_string());
                             dlog(|| format!("outages: {e}"));

@@ -87,7 +87,7 @@ pub fn live_desc(key: &str) -> Option<Desc> {
         "quakes" => ("earthquakes", "USGS earthquake feeds", TimeKind::Instants, crate::quakes::CREDIT),
         "fires" => ("wildfires", "NIFC WFIGS incidents and perimeters", TimeKind::Instants, crate::fires::CREDIT),
         "gauges" => ("river levels", "NOAA NWPS gauges", TimeKind::Timeless, crate::floods::CREDIT),
-        "outages" => ("power outages", "utilities' outage maps, DOE ODIN", TimeKind::Intervals, "Outages: utilities, DOE ODIN"),
+        "outages" => ("power outages", "utilities' outage maps, PA and MD", TimeKind::Intervals, "Outages: utilities, PA and MD"),
         "tfrs" => ("flight restrictions", "FAA tfr.faa.gov and standing areas", TimeKind::Intervals, crate::tfrs::CREDIT),
         "closures" => ("road closures", "state and county closure feeds, WZDx", TimeKind::Intervals, crate::closures::CREDIT),
         "traffic" => ("traffic speeds", "MDOT SHA CHART speed sensors", TimeKind::Timeless, crate::traffic::CREDIT),
