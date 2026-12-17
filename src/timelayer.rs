@@ -188,6 +188,11 @@ impl TimeRaster {
         }
     }
 
+    /// Whether its id is `id`.
+    pub fn owns_id(&self, id: &str) -> bool {
+        self.id == id
+    }
+
     /// Whether it's hidden.
     pub fn is_off(&self) -> bool {
         self.off

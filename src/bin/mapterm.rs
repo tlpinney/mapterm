@@ -41,6 +41,13 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
   --mapbox-token-cmd CMD
                 print the Mapbox access token with a command (else MAPBOX_ACCESS_TOKEN);
                 used for mapbox:// styles and --raster mapbox
+  --plugin NAME[:LAYER]
+                a live layer from a data plugin: the program mapterm-NAME on the PATH (or
+                a path), as in mapterm-plugins. mapterm asks it --describe for its title,
+                credit and refresh interval, then runs it each interval and draws the
+                GeoJSON it prints (LAYER, else its first) like --geojson, points named by
+                their `name` property. The plugin keeps its own cache. Repeatable; its
+                stderr goes to the log (MAPTERM_LOG)
   --geojson     a data file or URL drawn as a layer over the map: GeoJSON, CSV with
                 lat/lon (or WKT) columns, GPX, KML, FlatGeobuf, a Shapefile (.shp, with
                 its .dbf, .prj and .cpg) or GeoParquet (repeatable; each gets its own color;
@@ -109,6 +116,21 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 aisstream.io: AISSTREAM_API_KEY or --ais-key-cmd). Arrows along the
                 course colored by kind (cargo, tanker, passenger, fishing, pleasure, tug);
                 streamed for the area in view from zoom 7; click or Tab for details
+  --scenes [optical|sentinel2|landsat|sentinel1|all]
+                image history: every Sentinel-2 and Landsat image (optical, the default) or
+                Sentinel-1 radar image of the view's center over the last year, each by
+                itself, from Microsoft Planetary Computer (free, no key), from zoom 8. The
+                timeline marks when each was taken (bright: clear, dim: cloudy); , and .
+                step from one to the next, starting at the newest clear one. It looks
+                again when the view moves on
+  --scenes-cloud PERCENT
+                the cloudiest image --scenes keeps (default 60; 100 keeps them all)
+  --sky [goes-east|goes-west|himawari|viirs]
+                weather satellites' pictures over the map from NASA GIBS (public domain,
+                no key): GOES-East, GOES-West or Himawari every 10 minutes for the last
+                three hours, or VIIRS true color daily for the last two weeks; the one over
+                the view unless named. The timeline marks when each was taken; , and .
+                step between them, space plays
   --radar       weather radar over the map: rain and snow worldwide from RainViewer (no
                 key), the last two hours in 10-minute scans, with a timeline under the
                 map: click or drag it to go to a time, wheel to zoom it. space plays the
@@ -172,17 +194,21 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
   --towers      antenna structures registered with the FCC (US; no key): Ψ with their height,
                 from zoom 8; inspect (i) for the structure type, owner and registration.
                 The FCC's weekly file (~38 MB) is kept for a week
-  --cells       mobile network cells from OpenCelliD (CC BY-SA 4.0): ▴ at each cell's
-                estimated position, colored by radio (5G magenta, LTE blue, 3G green, 2G
-                grey), from zoom 11; inspect for the carrier, ids and range. Reads the files
-                --cells-download fetched
-  --cells-download [us|world|MCC,...]
-                download OpenCelliD's files (the US by default, the world's 5.5 million
-                cells, or mobile country codes) and keep them as GeoParquet
-                with your free key (--opencellid-key-cmd, else OPENCELLID_KEY), each at most
-                once in 12 hours (OpenCelliD allows two a day), then exit
-  --opencellid-key-cmd CMD
-                print your OpenCelliD key with a command (e.g. pass opencellid/token)
+  --census      US census data where the map is clicked: the tract (a few thousand
+                people), town, county and state there, the tract's outline, and a profile
+                of the people and homes there beside the county's and the state's
+                (population, density, age, income, poverty, degrees, ownership, rent,
+                home value, working from home, commute, born abroad) from the American
+                Community Survey 5-year estimates. Public domain; the place and outline
+                need no key, the profile a free Census API key
+                (api.census.gov/data/key_signup.html): --census-key-cmd 'pass census/key',
+                else CENSUS_API_KEY
+  --census-map [density|income|age|rent|home-value|poverty|degree|wfh|population]
+                counties (zoomed out) and census tracts (from zoom 8) shaded by a measure
+                from the ACS 5-year estimates (2020-2024), with a legend; C changes the
+                measure. From the Census Bureau's bulk files, no key: each table and
+                boundary file is downloaded once and kept in ~/.cache/mapterm/census.
+                Clicking an area gives its profile, as --census
   --streetview  street-level photos from Mapillary (CC BY-SA 4.0): click the map where
                 nothing else is and the panel shows the nearest photo (an image where the
                 terminal shows them), when and which way it was taken, who took it and its
@@ -243,7 +269,19 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
   --version     print mapterm's version and exit
   --light       light theme (the built-in style; t switches)
   --no-labels   start with labels and symbols hidden (n shows them); with --snapshot, a
-                frame of map lines and fills only
+                frame of map lines and fills only. --labels: shown (over a default)
+  --overlay all|names|none
+                what's drawn over imagery to start with: roads and names (all), names
+                only, or nothing (v cycles them)
+  --no-config   leave out your defaults (the settings file) for this run
+
+Settings: your default options go in ~/.config/mapterm/config (or
+$XDG_CONFIG_HOME/mapterm/config), written as you'd type them, any number a line, #
+for comments; anything given on the command line (or by a session) wins over them:
+
+    --raster esri-dark
+    --no-labels
+    --overlay none
   --snapshot   render one frame to stdout as text and exit
   --format      with --snapshot: text (default), ansi (24-bit color), html (a <pre> fragment),
                 describe (the view in words: labels, areas and roads with positions) or
@@ -323,24 +361,35 @@ struct Args {
     sats: Option<Vec<String>>,
     /// --ais: live ships from aisstream.io.
     ais: bool,
+    /// --plugin: data plugins (`mapterm-NAME`, optionally `:LAYER`) drawn as live layers.
+    plugins: Vec<String>,
     /// --radar: weather radar from RainViewer.
     radar: bool,
+    /// --sky [NAME]: weather satellites' pictures from NASA GIBS (None inside: the one over
+    /// the view).
+    sky: Option<Option<mapterm::gibs::Sky>>,
+    /// --scenes [SET]: each satellite image of the view's center over the last year.
+    scenes: Option<Vec<mapterm::scenes::Mission>>,
+    /// --scenes-cloud: the cloudiest image kept, percent.
+    scenes_cloud: f64,
     /// --sondes: live weather balloons from SondeHub.
     sondes: bool,
     /// --nasa-balloons: NASA's scientific balloons; `all`: past flights too.
     nasa: Option<bool>,
     /// --towers: the FCC's registered antenna structures.
     towers: bool,
-    /// --cells: OpenCelliD's cells, from the files downloaded.
-    cells: bool,
+    /// --census: the US Census Bureau's profile of the tract where the map is clicked.
+    census: bool,
+    /// --census-key-cmd: prints the Census Data API key.
+    census_key_cmd: Option<String>,
+    /// --census-map [MEASURE]: counties and tracts shaded by a measure (its index).
+    census_map: Option<usize>,
+    /// --overlay: what's drawn over imagery (0 roads and names, 1 names, 2 nothing).
+    overlay: Option<u8>,
     /// --streetview: Mapillary's street-level photos where the map is clicked.
     streetview: bool,
     /// --mapillary-key-cmd: prints the Mapillary token.
     mapillary_key_cmd: Option<String>,
-    /// --cells-download: the areas to download (and turn into GeoParquet), then exit.
-    cells_download: Option<Vec<mapterm::opencellid::Area>>,
-    /// --opencellid-key-cmd: prints the OpenCelliD key.
-    opencellid_key_cmd: Option<String>,
     /// --alerts: US weather alerts from the NWS.
     alerts: bool,
     /// --floods: river and creek gauges from NOAA NWPS.
@@ -425,14 +474,19 @@ fn args() -> Result<Args> {
         adsb_key_cmd: None,
         ais: false,
         radar: false,
+        plugins: Vec::new(),
+        sky: None,
+        scenes: None,
+        scenes_cloud: 60.0,
         sondes: false,
         nasa: None,
         towers: false,
-        cells: false,
         streetview: false,
+        overlay: None,
+        census: false,
+        census_key_cmd: None,
+        census_map: None,
         mapillary_key_cmd: None,
-        cells_download: None,
-        opencellid_key_cmd: None,
         alerts: false,
         outages: false,
         quakes: None,
@@ -490,6 +544,7 @@ fn args() -> Result<Args> {
     let given: Vec<String> = std::env::args().skip(1).collect();
     let mut argv: Vec<String> = Vec::new();
     let mut session: Option<mapterm::sessions::Session> = None;
+    let mut no_config = false;
     let mut gi = given.into_iter().peekable();
     while let Some(x) = gi.next() {
         match x.as_str() {
@@ -505,6 +560,7 @@ fn args() -> Result<Args> {
                 }
                 std::process::exit(0);
             }
+            "--no-config" => no_config = true,
             "--continue" | "-c" => {
                 session = Some(mapterm::sessions::latest().context("--continue: no earlier run kept yet")?);
             }
@@ -524,6 +580,11 @@ fn args() -> Result<Args> {
     }
     a.kept = mapterm::sessions::keep_args(&argv);
     a.session = session;
+    // Your defaults (the settings file) before all that, which wins over them. Sessions keep
+    // only what was given, so changing the defaults changes them too.
+    if !no_config {
+        argv = mapterm::settings::options().into_iter().chain(argv).collect();
+    }
     let mut it = argv.into_iter().peekable();
     while let Some(x) = it.next() {
         match x.as_str() {
@@ -547,9 +608,20 @@ fn args() -> Result<Args> {
             "-z" | "--zoom" => a.zoom = Some(it.next().context("-z ZOOM")?.parse()?),
             "--light" => a.light = true,
             "--no-labels" => a.no_labels = true,
+            "--labels" => a.no_labels = false,
+            "--overlay" => {
+                let v = it.next().context("--overlay all|names|none")?;
+                a.overlay = Some(match v.as_str() {
+                    "all" => 0,
+                    "names" => 1,
+                    "none" => 2,
+                    _ => bail!("--overlay all|names|none, not {v}"),
+                });
+            }
             "--raster" => a.raster = Some(it.next().context("--raster URL")?),
             "--tms" => a.tms = true,
             "--geojson" => a.geojson.push(it.next().context("--geojson FILE|URL")?),
+            "--plugin" => a.plugins.push(it.next().context("--plugin NAME[:LAYER]")?),
             "--all-columns" => mapterm::geoparquet::set_all_columns(true),
             "--cache" => {
                 let caches = mapterm::cache::caches();
@@ -606,29 +678,28 @@ fn args() -> Result<Args> {
             "--sondes" | "--balloons" => a.sondes = true,
             "--nasa-balloons" => a.nasa = Some(it.next_if(|n| n == "all").is_some()),
             "--towers" => a.towers = true,
-            "--cells" => a.cells = true,
             "--streetview" | "--mapillary" => a.streetview = true,
-            "--mapillary-key-cmd" => a.mapillary_key_cmd = Some(it.next().context("--mapillary-key-cmd CMD")?),
-            "--cells-download" => {
-                use mapterm::opencellid::Area;
-                let v = it.next_if(|n| !n.starts_with('-')).unwrap_or_else(|| "us".into());
-                let areas: Vec<Area> = match v.to_ascii_lowercase().as_str() {
-                    "us" => mapterm::opencellid::US.iter().map(|&m| Area::Mcc(m)).collect(),
-                    "world" => vec![Area::World],
-                    _ => v
-                        .split(',')
-                        .map(|m| {
-                            m.trim()
-                                .parse::<u16>()
-                                .map(Area::Mcc)
-                                .with_context(|| format!("--cells-download {v}: `us`, `world`, or mobile country codes (310,311)"))
-                        })
-                        .collect::<Result<_>>()?,
-                };
-                a.cells_download = Some(areas);
+            "--census" => a.census = true,
+            "--census-map" => {
+                // The measure is optional: take the next argument only if it names one.
+                let m = it.next_if(|n| mapterm::census::map_measure(n).is_some());
+                a.census_map = Some(m.and_then(|n| mapterm::census::map_measure(&n)).unwrap_or(0));
+                a.census = true;
             }
-            "--opencellid-key-cmd" => a.opencellid_key_cmd = Some(it.next().context("--opencellid-key-cmd CMD")?),
+            "--census-key-cmd" => a.census_key_cmd = Some(it.next().context("--census-key-cmd CMD")?),
+            "--mapillary-key-cmd" => a.mapillary_key_cmd = Some(it.next().context("--mapillary-key-cmd CMD")?),
             "--radar" => a.radar = true,
+            "--scenes" | "--image-history" => {
+                // Which satellites is optional: take the next argument only if it names a set.
+                let name = it.next_if(|n| mapterm::scenes::named(n).is_some());
+                a.scenes = Some(name.and_then(|n| mapterm::scenes::named(&n)).unwrap_or(mapterm::scenes::named("optical").expect("a set")).to_vec());
+            }
+            "--scenes-cloud" => a.scenes_cloud = it.next().context("--scenes-cloud PERCENT")?.parse().context("--scenes-cloud PERCENT")?,
+            "--sky" => {
+                // The satellite is optional: take the next argument only if it names one.
+                let name = it.next_if(|n| mapterm::gibs::Sky::named(n).is_some());
+                a.sky = Some(name.map(|n| mapterm::gibs::Sky::named(&n).expect("checked")));
+            }
             "--alerts" => a.alerts = true,
             "--outages" => a.outages = true,
             "--fires" | "--wildfires" => a.fires = true,
@@ -795,8 +866,9 @@ fn live_sources(key: &str) -> &'static [&'static str] {
         "balloons" => &[BALLOONS, STATIONS, STATION_LINKS, STATION_AREAS, STATION_LINK_TILES, LAUNCH_SITES],
         "nasa" => &[NASA, NASA_TRACKS],
         "towers" => &[TOWERS],
-        "cells" => &[CELLS],
         "mapillary" => &[MLY, MLY_TILES],
+        "census" => &[CENSUS],
+        "census-map" => &[CMAP, CMAP_TILES, CMAP_BG],
         "alerts" => &[ALERTS, ALERT_TILES],
         "quakes" => &[QUAKES],
         "fires" => &[FIRES, FIRE_AREAS, FIRE_TILES],
@@ -1004,83 +1076,6 @@ fn beside_panel(target: Camera, map: Rect, panel: Rect) -> Camera {
     let (lon0, _) = vp.cell_to_lonlat(cx, cy);
     let (lon1, _) = vp.cell_to_lonlat(cx + panel.width / 2, cy);
     Camera::new(target.lon + (lon1 - lon0), target.lat, target.zoom)
-}
-
-/// The cells (GeoJSON features, as read for the view) drawn within `within` dots of `dot`.
-fn cells_near(cells: &[serde_json::Value], vp: &Viewport, dot: (f64, f64), within: f64) -> Vec<serde_json::Value> {
-    cells
-        .iter()
-        .filter(|f| {
-            let c = &f["geometry"]["coordinates"];
-            let (Some(lon), Some(lat)) = (c[0].as_f64(), c[1].as_f64()) else { return false };
-            let (x, y) = vp.dot_ll(lon, lat);
-            ((x - dot.0).powi(2) + ((y - dot.1) / 2.0).powi(2)).sqrt() <= within
-        })
-        .cloned()
-        .collect()
-}
-
-/// The panel for cells clicked: how many, then each carrier's, newest radio first, with ids,
-/// estimated range, how many measurements and when last seen.
-fn draw_cells(f: &mut ratatui::Frame, area: Rect, cells: &[serde_json::Value], now: f64) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" mobile cells ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let prop = |c: &serde_json::Value, k: &str| c["properties"][k].clone();
-    let text = |c: &serde_json::Value, k: &str| prop(c, k).as_str().unwrap_or("").to_string();
-    let num = |c: &serde_json::Value, k: &str| prop(c, k).as_i64().unwrap_or(0);
-    // Newest radio first: 5G, LTE, 3G, 2G.
-    let rank = |r: &str| match r {
-        "NR" => 0,
-        "LTE" => 1,
-        "UMTS" | "CDMA" => 2,
-        _ => 3,
-    };
-    let mut by_net: std::collections::BTreeMap<String, Vec<&serde_json::Value>> = std::collections::BTreeMap::new();
-    for c in cells {
-        by_net.entry(text(c, "network")).or_default().push(c);
-    }
-    let mut l = vec![
-        Line::from(Span::styled(
-            format!(" ▴ {} cell{} here", cells.len(), if cells.len() == 1 { "" } else { "s" }),
-            TStyle::new().fg(Color::Rgb(0x60, 0xa5, 0xfa)).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(" positions are estimates from phones' measurements, not the mast", dim)),
-    ];
-    for (net, mut list) in by_net {
-        list.sort_by_key(|c| (rank(&text(c, "radio")), std::cmp::Reverse(num(c, "samples"))));
-        l.push(Line::default());
-        l.push(Line::from(Span::styled(format!(" {net}"), TStyle::new().add_modifier(Modifier::BOLD))));
-        for c in list.iter().take(12) {
-            let radio = text(c, "radio");
-            let color = match radio.as_str() {
-                "NR" => Color::Rgb(0xe8, 0x79, 0xf9),
-                "LTE" => Color::Rgb(0x60, 0xa5, 0xfa),
-                "UMTS" | "CDMA" => Color::Rgb(0x4a, 0xde, 0x80),
-                _ => Color::Rgb(0x9c, 0xa3, 0xaf),
-            };
-            let name = if radio == "NR" { "5G".to_string() } else { radio.clone() };
-            let range = num(c, "range_m");
-            let range = if range >= 1000 { format!("~{:.1} km", range as f64 / 1000.0) } else { format!("~{range} m") };
-            let seen = num(c, "updated");
-            let seen = if seen > 0 { format!(" · seen {}", mapterm::sessions::ago(seen as f64, now)) } else { String::new() };
-            l.push(Line::from(vec![
-                Span::styled(format!("   {name:<4}"), TStyle::new().fg(color)),
-                Span::raw(format!(" cell {} · area {}", num(c, "cell"), num(c, "area"))),
-            ]));
-            l.push(Line::from(Span::styled(format!("        range {range} · {} samples{seen}", num(c, "samples")), dim)));
-        }
-        if list.len() > 12 {
-            l.push(Line::from(Span::styled(format!("   and {} more", list.len() - 12), dim)));
-        }
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" OpenCelliD, CC BY-SA 4.0 · esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
 /// The street-level photo panel: the photo (where the terminal shows images, placed later in
@@ -1351,14 +1346,17 @@ const NASA: &str = "nasa-balloons";
 const TOWERS: &str = "fcc-towers";
 /// Towers are drawn from this zoom (142,000 of them).
 const TOWERS_MIN_ZOOM: f64 = 8.0;
+/// The census tract clicked (with --census): its outline.
+const CENSUS: &str = "census-tract";
+/// The census map (--census-map): areas shaded by a measure, and their image tiles.
+const CMAP: &str = "census-map";
+const CMAP_TILES: &str = "census-map-tiles";
+/// The census map's block groups (vector tiles), close in.
+const CMAP_BG: &str = "census-map-bg";
 /// Where Mapillary has street-level photos (with --streetview).
 const MLY: &str = "mapillary-coverage";
 /// Its sequence lines as image tiles, where the terminal shows images.
 const MLY_TILES: &str = "mapillary-coverage-tiles";
-/// OpenCelliD's cells (--cells), drawn from this zoom, at most this many.
-const CELLS: &str = "opencellid-cells";
-const CELLS_MIN_ZOOM: f64 = 11.0;
-const CELLS_MAX: usize = 4000;
 const NASA_TRACKS: &str = "nasa-tracks";
 const STATION_LINKS: &str = "balloon-links";
 /// The stations' areas (where each is, somewhere inside).
@@ -1663,6 +1661,12 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("c", "copy the coordinates"),
                 ("S", "sessions: open one, or save this view"),
                 ("B", "places: fly to one, or save this spot"),
+                ("F", "features: fly to a named feature of the data and plugin layers"),
+                ("m", "mouse on or off (off: the terminal selects text and scrolls)"),
+                ("C", "the census map's next measure"),
+                ("1 2", "tabs: the map, a plugin's view of the picked feature (telemetry)"),
+                ("{ }", "the previous or next one, in a one-at-a-time layer (flights)"),
+                ("T", "how a plugin layer is drawn: its variants, then two side by side (tracks)"),
                 ("w", "walk mode, from a street-level photo (WASD, Q/E)"),
             ],
         ),
@@ -1673,7 +1677,7 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("L", "layers: live, imagery overlays, data, legends"),
                 ("K", "legends on or off"),
                 ("D", "data sources: updated when, errors, time"),
-                ("m M", "next or previous base map"),
+                ("M", "next base map (' the one before, b all of them)"),
                 ("'", "back to the base map before"),
                 ("t", "light or dark"),
                 ("n", "labels on or off"),
@@ -1792,8 +1796,14 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect, on: HelpOn) {
 }
 
 /// Whether the timeline shows: with radar that has scans (and isn't hidden), or alerts.
-fn timeline_on(radar: &Option<mapterm::timelayer::TimeRaster>, alerts: bool) -> bool {
-    alerts || radar.as_ref().is_some_and(|r| !r.is_off() && !r.frames().is_empty())
+fn timeline_on(layers: [&Option<mapterm::timelayer::TimeRaster>; 3], alerts: bool) -> bool {
+    alerts || layers.iter().any(|t| t.as_ref().is_some_and(|r| !r.is_off() && !r.frames().is_empty()))
+}
+
+/// The time layer the playback keys step through: the first of `layers` (radar, image
+/// history, weather satellites) that's on and has frames.
+fn time_driver(layers: [&Option<mapterm::timelayer::TimeRaster>; 3]) -> Option<&mapterm::timelayer::TimeRaster> {
+    layers.into_iter().find_map(|t| t.as_ref().filter(|r| !r.is_off() && !r.frames().is_empty()))
 }
 
 /// mapterm's mark, as on mapterm.com: "mt" in braille (⠍⠞) and the name, "map" amber and
@@ -2087,7 +2097,8 @@ fn draw_switcher(
     // Lines: section headings (while nothing is typed) and rows.
     let mut lines: Vec<(Option<usize>, Line)> = Vec::new();
     // Sessions say more (what, when made, when opened): wider.
-    let width = if matches!(sw.kind, Picker::Sessions | Picker::Sources | Picker::Places) { 84u16 } else { 58 }.min(area.width.saturating_sub(4));
+    let width =
+        if matches!(sw.kind, Picker::Sessions | Picker::Sources | Picker::Places | Picker::Features) { 84u16 } else { 58 }.min(area.width.saturating_sub(4));
     let w = width.saturating_sub(4) as usize;
     let mut section = "";
     for (n, row) in sw.rows.iter().enumerate() {
@@ -2097,7 +2108,7 @@ fn draw_switcher(
             Row::Live(_) => "live layers",
             Row::Data(_) => "data",
             Row::Labels | Row::Vector | Row::Legends => "map",
-            Row::Session(_) | Row::SaveAs | Row::Place(_) => "",
+            Row::Session(_) | Row::SaveAs | Row::Place(_) | Row::Feature(_) => "",
             Row::Overlay(_) => "imagery overlays",
         };
         if sw.query.is_empty() && name != section {
@@ -2146,6 +2157,7 @@ fn draw_switcher(
             }
             Row::SaveAs => ("＋", sw.text(Row::SaveAs, list).0, if sw.kind == Picker::Places { "B" } else { "S" }.to_string()),
             Row::Place(i) => ("⚑", sw.sessions[*i].0.clone(), sw.sessions[*i].1.clone()),
+            Row::Feature(i) => ("◆", sw.sessions[*i].0.clone(), sw.sessions[*i].1.clone()),
             Row::Data(i) => (if data_on(*i) { "☑" } else { "☐" }, sw.data[*i].clone(), "data layer".to_string()),
             Row::Legends => (if legends { "☑" } else { "☐" }, "legends".to_string(), "keys to the colors".to_string()),
             Row::Live(i) => {
@@ -2203,6 +2215,7 @@ fn draw_switcher(
                     Picker::Sessions => " ↑↓ choose · enter open or save · esc close ",
                     Picker::Sources => " ↑↓ choose · enter or space on/off · esc close ",
                     Picker::Places => " ↑↓ choose · enter fly or save · ctrl-d twice forgets · esc close ",
+                    Picker::Features => " ↑↓ choose · enter fly there · esc close ",
                 },
                 dim,
             )
@@ -3470,7 +3483,7 @@ fn apply_toggles(map: &mut Map, base: &std::collections::HashMap<String, bool>, 
             || id == ROUTE
             || id == format!("{ROUTE}-line")
             || [CLOSURES, GAUGES, FIRES, QUAKES, TRAFFIC].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
-            || [STATIONS, STATION_LINKS, NASA, NASA_TRACKS, LAUNCH_SITES, TOWERS, CELLS].contains(&id.as_str())
+            || [STATIONS, STATION_LINKS, NASA, NASA_TRACKS, LAUNCH_SITES, TOWERS].contains(&id.as_str())
             || id.starts_with(MLY)
             || id.starts_with(STATION_AREAS);
         if live || id == AIRCRAFT || id == TRAILS || id == SHIPS || id == SATS || id == ALERT_TILES || id == BALLOONS || ALERT_LAYERS.contains(&id.as_str()) {
@@ -3507,8 +3520,9 @@ const STARTABLE: &[(&str, &str)] = &[
     ("balloons", "--sondes"),
     ("nasa", "--nasa-balloons"),
     ("towers", "--towers"),
-    ("cells", "--cells"),
     ("mapillary", "--streetview"),
+    ("census", "--census"),
+    ("census-map", "--census-map"),
     ("alerts", "--alerts"),
     ("quakes", "--quakes"),
     ("fires", "--fires"),
@@ -3517,10 +3531,60 @@ const STARTABLE: &[(&str, &str)] = &[
     ("closures", "--closures"),
     ("traffic", "--traffic"),
     ("radar", "--radar"),
+    ("sky", "--sky"),
+    ("scenes", "--scenes"),
     ("satellites", "--sats"),
     ("ships", "--ais"),
     ("outages", "--outages"),
 ];
+
+/// The census tract outline: source and layers [`CENSUS`], under what moves.
+fn add_census(map: &mut Map) -> Result<()> {
+    map.add_source(CENSUS, empty_source()?)?;
+    let before = under(map, MOVING);
+    map.add_layers(mapterm::geojson::overlay_layers(CENSUS, Color::Rgb(0x2d, 0xd4, 0xbf), true), before.as_deref())
+}
+
+/// The census map's source and layers ([`CMAP`]): fills in each area's `color`, with an
+/// outline; where the terminal shows images, as tiles ([`CMAP_TILES`]), the braille ones
+/// hidden. Under the census tract outline, and what moves.
+fn add_census_map(map: &mut Map, tiles: &Arc<mapterm::areas::AreaTiles>) -> Result<()> {
+    let docs = [
+        serde_json::json!({"id": format!("{CMAP}-fill"), "type": "fill", "source": CMAP, "paint": {"fill-color": ["get", "color"], "fill-opacity": 0.55}}),
+        serde_json::json!({"id": format!("{CMAP}-line"), "type": "line", "source": CMAP, "paint": {"line-color": ["get", "color"], "line-width": 1}}),
+    ];
+    let layers: Vec<StyleLayer> = docs.iter().map(|d| StyleLayer::from_json(d).map(|l| l.0)).collect::<Result<_>>()?;
+    let before = under(map, &[CENSUS]).or_else(|| under(map, MOVING));
+    let fills = [format!("{CMAP}-fill"), format!("{CMAP}-line")];
+    let hide: Vec<&str> = fills.iter().map(String::as_str).collect();
+    let tiles = mapterm::kitty::supported()
+        .then(|| mapterm::areas::tile_source(tiles.clone(), "census-map", mapterm::census::CREDIT).map(|s| (CMAP_TILES, MapSource::raster(s), &hide[..])))
+        .transpose()?;
+    add_areas(map, CMAP, mapterm::census::CREDIT, layers, tiles, before.as_deref())
+}
+
+/// What the census map's downloads bring back.
+enum CmapEvent {
+    Counties(Result<Vec<mapterm::census::Shape>>),
+    States(Result<Vec<mapterm::census::Shape>>),
+    Tracts(String, Result<Vec<mapterm::census::Shape>>),
+    Table(String, Result<mapterm::census::Table>),
+    /// The block groups' tiles, opened.
+    BlockGroups(Result<Source>),
+}
+
+/// Fetch something for the census map in the background, once (`key` in `loading`).
+fn cmap_fetch<F>(key: String, loading: &mut std::collections::HashSet<String>, tx: &mpsc::UnboundedSender<CmapEvent>, fut: F)
+where
+    F: std::future::Future<Output = CmapEvent> + Send + 'static,
+{
+    if loading.insert(key) {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+    }
+}
 
 /// Mapillary's coverage (where there are street-level photos) as source and layers [`MLY`],
 /// under what moves.
@@ -3939,6 +4003,849 @@ fn spawn_sats(
     });
 }
 
+/// A feature for the features picker: what to say about it (when and how high where it
+/// says, then its layer `layer`) and the bounds to fly to: its `bbox` property (lon/lat, west,
+/// south, east, north) when it has one, as a flight's end point carries its whole path's,
+/// else its own.
+fn feature_entry(f: &mapterm::geojson::Feature, layer: &str) -> (String, (f64, f64, f64, f64)) {
+    let prop = |k: &str| f.props.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+    let mut detail = Vec::new();
+    for k in ["launched", "date", "time", "heard", "last_heard"] {
+        if let Some(t) = prop(k).and_then(|v| v.as_str()) {
+            detail.push(t.chars().take(10).collect());
+            break;
+        }
+    }
+    if let Some(d) = prop("days").and_then(|v| v.as_f64()) {
+        detail.push(format!("{d} days"));
+    }
+    if let Some(m) = prop("max_altitude_m").and_then(|v| v.as_f64()) {
+        detail.push(format!("up to {:.1} km", m / 1000.0));
+    }
+    // The layer last: the details tell features of one layer apart.
+    detail.push(layer.to_string());
+    let own = {
+        let (w, n) = mapterm::render::to_lonlat(f.bbox[0], f.bbox[1]);
+        let (e, s) = mapterm::render::to_lonlat(f.bbox[2], f.bbox[3]);
+        (w, s, e, n)
+    };
+    let b = prop("bbox")
+        // Properties are kept as text, numbers or booleans: an array arrives as its JSON.
+        .and_then(|v| serde_json::from_str::<[f64; 4]>(v.as_str()?).ok())
+        .map(|a| (a[0], a[1], a[2], a[3]))
+        .filter(|(w, s, e, n)| w <= e && s <= n)
+        .unwrap_or(own);
+    (detail.join(" · "), b)
+}
+
+/// A row of the features picker: its name, the bounds to fit (west, south, east, north;
+/// None: stay), and for a plugin's, which plugin and what to show of it.
+type FeatureRow = (String, Option<(f64, f64, f64, f64)>, Option<(usize, Show)>);
+
+/// The status line's word on the one plugin feature shown: `◆ KC1UQM-11 Aug 2025 · 6/19 ·
+/// smoothed`.
+fn badge(name: &str, at: usize, of: usize, variant: Option<&str>) -> String {
+    match variant {
+        Some(v) => format!(" ◆ {name} · {at}/{of} · {v} "),
+        None => format!(" ◆ {name} · {at}/{of} "),
+    }
+}
+
+/// What of a plugin's layer is drawn.
+#[derive(Clone, Debug, PartialEq)]
+enum Show {
+    /// All of it.
+    All,
+    /// None of it (a one-at-a-time layer before a pick).
+    None,
+    /// The features of one group (their `group` property, else their id).
+    Group(String),
+}
+
+/// West, south, east, north.
+type Bounds = (f64, f64, f64, f64);
+
+/// A one-at-a-time layer's groups, each once (its first named feature's name and bounds), in
+/// time order where they say when (`launched`, `date`, `time`), else as listed.
+fn plugin_groups(doc: &serde_json::Value) -> Vec<(String, String, Option<Bounds>)> {
+    let mut out: Vec<(String, String, Option<Bounds>, String)> = Vec::new();
+    for f in doc["features"].as_array().into_iter().flatten() {
+        let Some(name) = f["properties"]["name"].as_str() else { continue };
+        let g = group_of(f);
+        if out.iter().any(|(x, ..)| *x == g) {
+            continue;
+        }
+        let p = &f["properties"];
+        let when = ["launched", "date", "time"].iter().find_map(|k| p[*k].as_str()).unwrap_or("").to_string();
+        let (_, b) = json_feature_entry(f, "");
+        out.push((g, name.to_string(), b, when));
+    }
+    // Stable: those without a time keep their order.
+    out.sort_by(|a, b| a.3.cmp(&b.3));
+    out.into_iter().map(|(g, n, b, _)| (g, n, b)).collect()
+}
+
+/// The plugin feature drawn nearest `dot` (within `within` dots): a line by its nearest
+/// segment, anything else by its points; with its plugin's title (from `titles`).
+fn plugin_near(
+    docs: &[Option<serde_json::Value>],
+    show: &[Show],
+    variant: &[Option<String>],
+    titles: &[String],
+    vp: &Viewport,
+    dot: (f64, f64),
+    within: f64,
+) -> Option<PluginHit> {
+    // Rows are twice as tall as columns in dots: count them half.
+    let d2 = |a: (f64, f64)| ((a.0 - dot.0).powi(2) + ((a.1 - dot.1) / 2.0).powi(2)).sqrt();
+    let seg = |a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = dx * dx + dy * dy;
+        let t = if len == 0.0 { 0.0 } else { (((dot.0 - a.0) * dx + (dot.1 - a.1) * dy) / len).clamp(0.0, 1.0) };
+        (d2((a.0 + t * dx, a.1 + t * dy)), t)
+    };
+    let mut best: Option<(f64, PluginHit)> = None;
+    for (i, doc) in docs.iter().enumerate() {
+        let Some(doc) = doc else { continue };
+        for f in doc["features"].as_array().into_iter().flatten() {
+            if !plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref)) {
+                continue;
+            }
+            // Every run of coordinates in the geometry: a line's segments, or points.
+            fn runs(v: &serde_json::Value, out: &mut Vec<Vec<(f64, f64)>>) {
+                match v.as_array() {
+                    Some(a) if a.len() >= 2 && a[0].is_number() => out.push(vec![(a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0))]),
+                    Some(a) if a.first().is_some_and(|x| x.as_array().is_some_and(|y| y.first().is_some_and(serde_json::Value::is_number))) => {
+                        out.push(a.iter().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect());
+                    }
+                    Some(a) => a.iter().for_each(|x| runs(x, out)),
+                    None => {}
+                }
+            }
+            let mut rs = Vec::new();
+            runs(&f["geometry"]["coordinates"], &mut rs);
+            let mut d = f64::MAX;
+            // Where on a line: the vertex starting the segment (counting all its lines'
+            // vertices in order) and how far along it.
+            let mut along: Option<(usize, f64)> = None;
+            let mut base = 0;
+            for r in &rs {
+                let pts: Vec<(f64, f64)> = r.iter().map(|&(lon, lat)| vp.dot_ll(lon, lat)).collect();
+                if pts.len() == 1 {
+                    d = d.min(d2(pts[0]));
+                }
+                for (k, w) in pts.windows(2).enumerate() {
+                    let (dd, t) = seg(w[0], w[1]);
+                    if dd < d {
+                        d = dd;
+                        along = Some((base + k, t));
+                    }
+                }
+                base += pts.len();
+            }
+            // Points (named ends) win a tie with the line under them.
+            let d = if f["geometry"]["type"] == "Point" { d - 0.5 } else { d };
+            if d <= within && best.as_ref().is_none_or(|b| d < b.0) {
+                best = Some((d, (titles.get(i).cloned().unwrap_or_default(), f.clone(), along)));
+            }
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+/// A plugin feature clicked: its layer's title, the feature, and on a line, where (the
+/// segment's first vertex and how far along it, 0 to 1).
+type PluginHit = (String, serde_json::Value, Option<(usize, f64)>);
+
+/// The panel for a plugin feature clicked: its name, then, clicked on a line whose
+/// `samples` property gives a value per vertex, the values there (between the two reports
+/// around the spot, interpolated), then its properties.
+fn draw_plugin_feature(f: &mut ratatui::Frame, area: Rect, layer: &str, feat: &serde_json::Value, along: Option<(usize, f64)>) {
+    use ratatui::style::Modifier;
+    use ratatui::widgets::{Borders, Wrap};
+    let dim = TStyle::new().fg(Color::DarkGray);
+    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(format!(" {layer} "));
+    let inner = block.inner(area);
+    f.render_widget(ratatui::widgets::Clear, area);
+    f.render_widget(block, area);
+    let p = &feat["properties"];
+    let name = p["name"].as_str().or(p["callsign"].as_str()).unwrap_or("feature");
+    let mut l = vec![Line::from(Span::styled(format!(" {name}"), TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc)).add_modifier(Modifier::BOLD)))];
+    let kind = feat["geometry"]["type"].as_str().unwrap_or("");
+    l.push(Line::from(Span::styled(format!(" {}", if kind.contains("Line") { "path" } else { "point" }), dim)));
+    l.push(Line::default());
+    let samples = &p["samples"];
+    if let (Some((k, t)), Some(cols)) = (along, samples.as_object()) {
+        let at = |name: &str, i: usize| samples[name].get(i).and_then(serde_json::Value::as_f64);
+        let (t0, t1) = (at("time", k), at("time", k + 1));
+        let key = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc));
+        match (t0, t1) {
+            (Some(a), Some(b)) => {
+                let when = a + (b - a) * t;
+                l.push(Line::from(Span::styled(" here (between two reports)", key.add_modifier(Modifier::BOLD))));
+                l.push(Line::from(vec![Span::styled(format!(" {:<15}", "time"), dim), Span::raw(format!("~{}", iso_utc(when)))]));
+                l.push(Line::from(Span::styled(format!("   reports {} and {}, {:.0} s apart", hms(a), hms(b), b - a), dim)));
+            }
+            _ => l.push(Line::from(Span::styled(" here", key.add_modifier(Modifier::BOLD)))),
+        }
+        for (name, _) in cols.iter().filter(|(n, _)| n.as_str() != "time") {
+            let (v, whole) = match (at(name, k), at(name, k + 1)) {
+                (Some(a), Some(b)) => (a + (b - a) * t, a.fract() == 0.0 && b.fract() == 0.0),
+                (Some(a), None) | (None, Some(a)) => (a, a.fract() == 0.0),
+                (None, None) => continue,
+            };
+            let text = if name.ends_with("_m") {
+                format!("~{v:.0} m ({:.2} km)", v / 1000.0)
+            } else if whole {
+                format!("~{v:.0}")
+            } else {
+                format!("~{v:.2}")
+            };
+            l.push(Line::from(vec![Span::styled(format!(" {:<15}", name.replace('_', " ")), dim), Span::raw(text)]));
+        }
+        l.push(Line::default());
+    }
+    for (k, v) in p.as_object().into_iter().flatten() {
+        // Plumbing, not facts.
+        if matches!(k.as_str(), "name" | "group" | "bbox" | "kind" | "samples") {
+            continue;
+        }
+        let text = match v {
+            serde_json::Value::Null => continue,
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) if k.ends_with("_m") => n.as_f64().map_or_else(|| n.to_string(), |m| format!("{m:.0} m ({:.1} km)", m / 1000.0)),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Array(a) if a.len() == 2 && a.iter().all(serde_json::Value::is_number) => {
+                format!("{:.4}, {:.4}", a[1].as_f64().unwrap_or(0.0), a[0].as_f64().unwrap_or(0.0))
+            }
+            other => other.to_string(),
+        };
+        l.push(Line::from(vec![Span::styled(format!(" {:<15}", k.replace('_', " ")), dim), Span::raw(text)]));
+    }
+    l.push(Line::default());
+    l.push(Line::from(Span::styled(" esc close", dim)));
+    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
+}
+
+/// A line geometry's vertices, its lines one after another (the order samples follow).
+fn path_vertices(coords: &serde_json::Value) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    fn walk(v: &serde_json::Value, out: &mut Vec<(f64, f64)>) {
+        match v.as_array() {
+            Some(a) if a.len() >= 2 && a[0].is_number() => out.push((a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0))),
+            Some(a) => a.iter().for_each(|x| walk(x, out)),
+            None => {}
+        }
+    }
+    walk(coords, &mut out);
+    out
+}
+
+/// Unix seconds as `2025-08-01 14:32:10 UTC`.
+fn iso_utc(t: f64) -> String {
+    let d = mapterm::gibs::day_iso(t);
+    format!("{d} {} UTC", hms(t))
+}
+
+/// Unix seconds as `14:32:10` UTC.
+fn hms(t: f64) -> String {
+    let s = t.rem_euclid(86400.0) as i64;
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Whether plugin feature `f` is drawn: as `show` has its layer, and of the variant shown
+/// (`variant`; features without a `variant` property always are).
+fn plugin_shows(f: &serde_json::Value, show: Option<&Show>, variant: Option<&String>) -> bool {
+    let group = match show {
+        Some(Show::None) => false,
+        Some(Show::Group(g)) => group_of(f) == *g,
+        _ => true,
+    };
+    // A variant shown can be two side by side ("cleaned+smoothed").
+    group && (variant.is_none() || f["properties"]["variant"].as_str().is_none_or(|v| variant.is_some_and(|w| w.split('+').any(|x| x == v))))
+}
+
+/// The colors a layer's variants are drawn in, by their place in its list: the first in the
+/// layer's own color, then red, then cyan, and so on.
+const VARIANT_RGB: [(u8, u8, u8); 4] = [(0, 0, 0), (0xf8, 0x71, 0x71), (0x22, 0xd3, 0xee), (0xfa, 0xcc, 0x15)];
+
+/// The color variant `v` is drawn in (its place in `variants`), in words for the note.
+fn variant_color_name(variants: &[String], v: &str) -> &'static str {
+    match variants.iter().position(|x| x == v) {
+        Some(0) | None => "(layer color)",
+        Some(1) => "(red)",
+        Some(2) => "(cyan)",
+        _ => "(yellow)",
+    }
+}
+
+/// A feature's group: its `group` property, else its id, else its name.
+fn group_of(f: &serde_json::Value) -> String {
+    let p = &f["properties"];
+    [&p["group"], &f["id"], &p["name"]].into_iter().find(|v| !v.is_null()).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default()
+}
+
+/// Draw plugin `i`'s layer as `show` has it: the GeoJSON for its text and points, and where
+/// the terminal shows images, its lines and outlines as image tiles.
+#[allow(clippy::too_many_arguments)]
+fn show_plugin(
+    map: &mut Map,
+    i: usize,
+    docs: &[Option<serde_json::Value>],
+    show: &[Show],
+    variant: &[Option<String>],
+    variants: &[Vec<String>],
+    tiles: &[Option<Arc<mapterm::areas::AreaTiles>>],
+    colors: &[Color],
+) -> Result<()> {
+    let Some(Some(doc)) = docs.get(i) else { return Ok(()) };
+    let keep = |f: &serde_json::Value| plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref));
+    let features: Vec<serde_json::Value> = doc["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
+    if let Some(Some(t)) = tiles.get(i) {
+        let rgb = match colors.get(i) {
+            Some(Color::Rgb(r, g, b)) => (*r, *g, *b),
+            _ => (0xf0, 0xab, 0xfc),
+        };
+        // Each variant in its own color (see VARIANT_RGB), alone or side by side.
+        let all = variants.get(i).map_or(&[][..], Vec::as_slice);
+        let rgb_of = |f: &serde_json::Value| {
+            let place = f["properties"]["variant"].as_str().and_then(|v| all.iter().position(|x| x == v));
+            match place {
+                Some(k) if k > 0 => VARIANT_RGB[k.min(VARIANT_RGB.len() - 1)],
+                _ => rgb,
+            }
+        };
+        let mut shapes = vec![mapterm::areas::Shape::new(rgb, false)];
+        let mut by_color: Vec<((u8, u8, u8), mapterm::areas::Shape)> = Vec::new();
+        for f in &features {
+            shapes[0].add(&f["geometry"]);
+            let c = rgb_of(f);
+            match by_color.iter_mut().find(|(k, _)| *k == c) {
+                Some((_, sh)) => sh.add(&f["geometry"]),
+                None => {
+                    let mut sh = mapterm::areas::Shape::lines(c, 2.5, false);
+                    sh.add(&f["geometry"]);
+                    by_color.push((c, sh));
+                }
+            }
+        }
+        shapes.extend(by_color.into_iter().map(|(_, sh)| sh));
+        t.set(shapes);
+        map.put_raster_tile(&format!("plugin-{i}-tiles"), None, true);
+    }
+    map.set_data(&format!("plugin-{i}"), &serde_json::json!({"type": "FeatureCollection", "features": features}))
+}
+
+/// [`feature_entry`] for a feature as GeoJSON: what to say about it and the bounds to fit
+/// (its `bbox` property, else its geometry's).
+fn json_feature_entry(f: &serde_json::Value, layer: &str) -> (String, Option<(f64, f64, f64, f64)>) {
+    let p = &f["properties"];
+    let mut detail = Vec::new();
+    for k in ["launched", "date", "time", "heard", "last_heard"] {
+        if let Some(t) = p[k].as_str() {
+            detail.push(t.chars().take(10).collect::<String>());
+            break;
+        }
+    }
+    if let Some(d) = p["days"].as_f64() {
+        detail.push(format!("{d} days"));
+    }
+    if let Some(m) = p["max_altitude_m"].as_f64() {
+        detail.push(format!("up to {:.1} km", m / 1000.0));
+    }
+    detail.push(layer.to_string());
+    let bbox = serde_json::from_value::<[f64; 4]>(p["bbox"].clone()).ok().map(|a| (a[0], a[1], a[2], a[3])).or_else(|| {
+        // Every coordinate pair in the geometry, however nested.
+        fn walk(v: &serde_json::Value, b: &mut (f64, f64, f64, f64)) {
+            match v.as_array() {
+                Some(a) if a.len() >= 2 && a[0].is_number() => {
+                    let (x, y) = (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0));
+                    *b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                }
+                Some(a) => a.iter().for_each(|x| walk(x, b)),
+                None => {}
+            }
+        }
+        let mut b = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        walk(&f["geometry"]["coordinates"], &mut b);
+        (b.0 <= b.2).then_some(b)
+    });
+    (detail.join(" · "), bbox)
+}
+
+/// A plugin view asked for: the plugin, the view, the feature group, the variants shown, the
+/// time span (whole seconds; None: all of it), and the image's size in pixels.
+type ViewKey = (usize, String, String, Option<String>, Option<(i64, i64)>, u32, u32);
+
+/// A plugin view drawn: its PNG and what the plugin says about it (where the plot and each
+/// strip are, in pixels, and the data drawn).
+type ViewDone = (ViewKey, Result<(Vec<u8>, serde_json::Value)>);
+
+/// The kitty image of a plugin's view (the telemetry tab).
+const VIEW_IMAGE: u32 = 4_000_000_008;
+
+/// Ask plugin program `prog` to draw view `key` (in the background) and send what it gives.
+fn spawn_view(prog: String, key: ViewKey, tx: mpsc::UnboundedSender<ViewDone>) {
+    tokio::spawn(async move {
+        let out = std::env::temp_dir().join(format!("mapterm-view-{}.png", std::process::id()));
+        let (_, name, group, variant, span, w, h) = &key;
+        let size = format!("{w}x{h}");
+        let out_s = out.to_string_lossy().to_string();
+        let (from, to) = span.map_or((String::new(), String::new()), |(a, b)| (a.to_string(), b.to_string()));
+        let mut args = vec!["view", name.as_str(), "--group", group.as_str(), "--size", size.as_str(), "--out", out_s.as_str()];
+        if let Some(v) = variant {
+            args.extend(["--variant", v.as_str()]);
+        }
+        if span.is_some() {
+            args.extend(["--from", from.as_str(), "--to", to.as_str()]);
+        }
+        let r = async {
+            let o = tokio::process::Command::new(&prog)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .with_context(|| format!("running {prog}"))?;
+            if !o.status.success() {
+                bail!("{}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("the view failed"));
+            }
+            let layout: serde_json::Value = serde_json::from_slice(&o.stdout).context("the view's layout isn't JSON")?;
+            let png = std::fs::read(&out).context("reading the view's image")?;
+            let _ = std::fs::remove_file(&out);
+            Ok((png, layout))
+        }
+        .await;
+        let _ = tx.send((key, r));
+    });
+}
+
+/// The tab bar: `1 map`, `2` the view, the one shown lit, then `info`.
+fn draw_tabs(f: &mut ratatui::Frame, bar: Rect, active: usize, view: &str, info: Vec<Span<'static>>) {
+    use ratatui::style::Modifier;
+    let on = TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc)).add_modifier(Modifier::BOLD);
+    let off = TStyle::new().fg(Color::Rgb(0xc8, 0xcc, 0xd2)).bg(Color::Rgb(0x2a, 0x2f, 0x37));
+    let mut spans = vec![
+        Span::styled(" 1 map ", if active == 0 { on } else { off }),
+        Span::styled(" ", TStyle::new()),
+        Span::styled(format!(" 2 {view} "), if active == 1 { on } else { off }),
+        Span::styled("  ", TStyle::new()),
+    ];
+    spans.extend(info);
+    f.render_widget(ratatui::widgets::Clear, bar);
+    f.render_widget(Paragraph::new(Line::from(spans)).style(TStyle::new().bg(Color::Rgb(0x16, 0x1a, 0x20))), bar);
+}
+
+/// The plugin whose view the view tab shows: one with views whose one-at-a-time layer has a
+/// feature picked, else the first one-at-a-time one with views.
+fn view_plugin(views: &[Vec<(String, String)>], single: &[bool], show: &[Show]) -> Option<usize> {
+    let ok = |p: &usize| views.get(*p).is_some_and(|v| !v.is_empty()) && single.get(*p).copied().unwrap_or(false);
+    (0..views.len()).filter(ok).find(|p| matches!(show.get(*p), Some(Show::Group(_)))).or_else(|| (0..views.len()).find(ok))
+}
+
+/// Where on a path (its `samples` times, a value per vertex) time `t` falls: the vertex
+/// before it and how far on to the next.
+fn along_at(feat: &serde_json::Value, t: f64) -> Option<(usize, f64)> {
+    let times: Vec<f64> = feat["properties"]["samples"]["time"].as_array()?.iter().filter_map(serde_json::Value::as_f64).collect();
+    if times.len() < 2 {
+        return None;
+    }
+    let i = times.partition_point(|x| *x <= t).saturating_sub(1).min(times.len() - 2);
+    let (a, b) = (times[i], times[i + 1]);
+    Some((i, if b > a { ((t - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 }))
+}
+
+/// A plugin's view in `area` (the image is placed under it later): each strip's name and
+/// range, the time axis, and at `cursor` (a time) a line down the strip under `hover` (the
+/// pointer's cell) with the time and its value beside the pointer, or without a pointer a
+/// line down every strip. `cell_px`: a cell's size in pixels.
+#[allow(clippy::too_many_arguments)]
+fn draw_view(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    layout: Option<&serde_json::Value>,
+    cursor: Option<f64>,
+    hover: Option<(u16, u16)>,
+    selection: Option<(f64, f64)>,
+    cell_px: (f64, f64),
+    waiting: &str,
+) -> Vec<ViewDot> {
+    use ratatui::style::Modifier;
+    let dim = TStyle::new().fg(Color::Rgb(0x8a, 0x91, 0x9c));
+    f.render_widget(ratatui::widgets::Clear, area);
+    let Some(l) = layout else {
+        f.render_widget(Paragraph::new(Span::styled(format!(" {waiting}"), dim)), Rect { y: area.y + 1, height: 1, ..area });
+        return Vec::new();
+    };
+    let img = area;
+    let col_of = |px: f64| img.x + (px / cell_px.0).floor().clamp(0.0, (img.width.saturating_sub(1)) as f64) as u16;
+    let row_of = |py: f64| img.y + (py / cell_px.1).floor().clamp(0.0, (img.height.saturating_sub(1)) as f64) as u16;
+    let num = |v: f64| {
+        if v.abs() >= 100.0 {
+            format!("{v:.0}")
+        } else if v.abs() >= 10.0 {
+            format!("{v:.1}")
+        } else {
+            format!("{v:.2}")
+        }
+    };
+    let (x0, x1) = (l["x0"].as_f64().unwrap_or(0.0), l["x1"].as_f64().unwrap_or(1.0));
+    let (t0, t1) = (l["t0"].as_f64().unwrap_or(0.0), l["t1"].as_f64().unwrap_or(1.0));
+    let strips = l["strips"].as_array().cloned().unwrap_or_default();
+    let buf = f.buffer_mut();
+    for s in &strips {
+        let (top, bottom) = (s["top"].as_f64().unwrap_or(0.0), s["bottom"].as_f64().unwrap_or(0.0));
+        let name = format!("{} {}", s["name"].as_str().unwrap_or(""), s["unit"].as_str().unwrap_or(""));
+        let r = row_of(top).saturating_sub(1);
+        buf.set_string(col_of(x0), r, name.trim_end(), TStyle::new().add_modifier(Modifier::BOLD));
+        // The lines' colors and labels after the name, where there's more than one.
+        let lines = s["lines"].as_array().cloned().unwrap_or_default();
+        if lines.len() > 1 {
+            let mut c = col_of(x0) + name.trim_end().chars().count() as u16 + 2;
+            for ln in &lines {
+                let rgb = ln["rgb"]
+                    .as_array()
+                    .map(|a| (a[0].as_u64().unwrap_or(255) as u8, a[1].as_u64().unwrap_or(255) as u8, a[2].as_u64().unwrap_or(255) as u8))
+                    .unwrap_or((255, 255, 255));
+                let label = format!("━ {} ", ln["label"].as_str().unwrap_or(""));
+                buf.set_string(c, r, &label, TStyle::new().fg(Color::Rgb(rgb.0, rgb.1, rgb.2)));
+                c += label.chars().count() as u16;
+            }
+        }
+        if let (Some(mx), Some(mn)) = (s["max"].as_f64(), s["min"].as_f64()) {
+            let w = (x0 / cell_px.0).floor() as usize;
+            buf.set_string(img.x, row_of(top), format!("{:>w$}", num(mx), w = w.saturating_sub(1)), dim);
+            buf.set_string(img.x, row_of(bottom).saturating_sub(1), format!("{:>w$}", num(mn), w = w.saturating_sub(1)), dim);
+        }
+    }
+    // The time axis: a few labels along the bottom.
+    let ticks = ((img.width as f64 / 18.0).floor() as usize).clamp(2, 10);
+    let axis_row = img.y + img.height.saturating_sub(1);
+    for k in 0..=ticks {
+        let t = t0 + (t1 - t0) * k as f64 / ticks as f64;
+        let label = if t1 - t0 > 2.0 * 86400.0 {
+            format!("{} {}", mapterm::gibs::day(t), hms(t).get(..5).unwrap_or(""))
+        } else {
+            hms(t).get(..5).unwrap_or("").to_string()
+        };
+        let px = x0 + (x1 - x0) * k as f64 / ticks as f64;
+        let c = col_of(px).saturating_sub(label.chars().count() as u16 / 2);
+        buf.set_string(c.min(img.right().saturating_sub(label.chars().count() as u16)), axis_row, &label, dim);
+    }
+    buf.set_string(img.right().saturating_sub(4), axis_row.saturating_sub(1), "UTC", dim);
+    // A segment being dragged across: its edges down the strips and a bar along the axis.
+    if let Some((a, b)) = selection.filter(|(a, b)| b > a) {
+        let accent = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc));
+        let (ca, cb) = (col_of(x0 + (a - t0) / (t1 - t0).max(1e-9) * (x1 - x0)), col_of(x0 + (b - t0) / (t1 - t0).max(1e-9) * (x1 - x0)));
+        for c in ca..=cb {
+            buf[(c, axis_row.saturating_sub(1))].set_symbol("━").set_style(accent);
+        }
+        for s in &strips {
+            for r in row_of(s["top"].as_f64().unwrap_or(0.0))..=row_of(s["bottom"].as_f64().unwrap_or(0.0)) {
+                buf[(ca, r)].set_symbol("┊").set_style(accent);
+                buf[(cb, r)].set_symbol("┊").set_style(accent);
+            }
+        }
+        buf.set_string(ca, axis_row.saturating_sub(2), format!(" {} – {} ", hms(a), hms(b)), accent);
+    }
+    // The cursor: on every strip, a dot on each line at the report nearest its time; beside
+    // the pointer, over a strip, that report's time and value.
+    let Some(t) = cursor.filter(|t| (t0..=t1).contains(t)) else { return Vec::new() };
+    let rows_of = |s: &serde_json::Value| (row_of(s["top"].as_f64().unwrap_or(0.0)), row_of(s["bottom"].as_f64().unwrap_or(0.0)));
+    let mut dots = Vec::new();
+    let under = hover.and_then(|(_, hr)| strips.iter().position(|s| (rows_of(s).0..=rows_of(s).1).contains(&hr)));
+    let mut popup: Option<(String, Vec<String>)> = None;
+    for (si, s) in strips.iter().enumerate() {
+        let (top, bottom) = (s["top"].as_f64().unwrap_or(0.0), s["bottom"].as_f64().unwrap_or(0.0));
+        let (lo, hi) = (s["min"].as_f64().unwrap_or(0.0), s["max"].as_f64().unwrap_or(1.0));
+        let lines = s["lines"].as_array().cloned().unwrap_or_default();
+        let unit = s["unit"].as_str().unwrap_or("");
+        let mut vals = Vec::new();
+        let mut when = None;
+        for ln in &lines {
+            let Some((rt, v)) = nearest_report(ln, t) else { continue };
+            let rgb = ln["rgb"]
+                .as_array()
+                .map(|a| (a[0].as_u64().unwrap_or(255) as u8, a[1].as_u64().unwrap_or(255) as u8, a[2].as_u64().unwrap_or(255) as u8))
+                .unwrap_or((255, 255, 255));
+            let px = x0 + (rt - t0) / (t1 - t0).max(1e-9) * (x1 - x0);
+            let py = bottom - (v - lo) / (hi - lo).max(1e-12) * (bottom - top);
+            // A dot on the line, drawn as an image at that pixel (placed later).
+            dots.push((rgb, px, py));
+            vals.push(if lines.len() > 1 { format!("{} {unit} {}", num(v), ln["label"].as_str().unwrap_or("")) } else { format!("{} {unit}", num(v)) });
+            when.get_or_insert(rt);
+        }
+        if Some(si) == under
+            && let Some(rt) = when
+        {
+            popup = Some((format!(" {} UTC", hms(rt)), vals));
+        }
+    }
+    if let (Some((hc, hr)), Some((time, vals))) = (hover, popup) {
+        let accent = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc));
+        let text =
+            vec![Line::from(Span::styled(time, dim)), Line::from(Span::styled(format!(" {} ", vals.join(" · ")), TStyle::new().add_modifier(Modifier::BOLD)))];
+        let w = text.iter().map(|r| r.width() as u16).max().unwrap_or(10) + 3;
+        let h = 4;
+        // Beside the pointer, on the side with room, kept inside the tab.
+        let x = if hc + 2 + w <= img.right() { hc + 2 } else { hc.saturating_sub(w + 1).max(img.x) };
+        let y = hr.saturating_sub(1).max(img.y).min(img.bottom().saturating_sub(h));
+        let pop = Rect { x, y, width: w.min(img.width), height: h.min(img.height) };
+        f.render_widget(ratatui::widgets::Clear, pop);
+        f.render_widget(Paragraph::new(text).block(Block::bordered().border_style(accent)).style(TStyle::new().bg(Color::Rgb(0x16, 0x1a, 0x20))), pop);
+    }
+    dots
+}
+
+/// A view dot as placed: its image, color, size, and cell and offset in it (pixels).
+type DotPlaced = (u32, (u8, u8, u8), u32, u16, u16, u32, u32);
+
+/// A dot to draw on a view's line: its color, and where (pixels from the view's top left).
+type ViewDot = ((u8, u8, u8), f64, f64);
+
+/// The view's chart image and its dots sit below cells with a background of their own (kitty
+/// draws images at or past this under them), so the hover box covers them.
+const VIEW_Z: i32 = -2_000_000_000;
+/// The dots, over the chart.
+const VIEW_DOT_Z: i32 = -1_900_000_000;
+/// The first kitty image of a view's dots (one each).
+const VIEW_DOT_IMAGE: u32 = 4_000_000_100;
+
+/// A dot `d` pixels across in `rgb`, with a dark ring round it, as RGBA.
+fn dot_rgba(d: u32, rgb: (u8, u8, u8)) -> Vec<u8> {
+    let mut out = vec![0u8; (d * d * 4) as usize];
+    let r = d as f64 / 2.0;
+    for y in 0..d {
+        for x in 0..d {
+            let dist = ((x as f64 + 0.5 - r).powi(2) + (y as f64 + 0.5 - r).powi(2)).sqrt();
+            // Antialiased edge; the outer 2 px a dark ring.
+            let alpha = (r - dist + 0.5).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let ring = dist > r - 2.0;
+            let c = if ring { (0x10, 0x12, 0x16) } else { rgb };
+            let i = ((y * d + x) * 4) as usize;
+            out[i..i + 4].copy_from_slice(&[c.0, c.1, c.2, (alpha * 255.0) as u8]);
+        }
+    }
+    out
+}
+
+/// The report of a line (its times and values as a view prints them) nearest time `t` that
+/// has a value: its time and value.
+fn nearest_report(line: &serde_json::Value, t: f64) -> Option<(f64, f64)> {
+    let times = line["times"].as_array()?;
+    let values = line["values"].as_array()?;
+    let at = |k: usize| Some((times.get(k)?.as_f64()?, values.get(k)?.as_f64()?));
+    let i = times.partition_point(|x| x.as_f64().is_some_and(|x| x <= t));
+    // The nearest with a value before `t`, and after.
+    let before = (0..i).rev().find_map(at);
+    let after = (i..times.len()).find_map(at);
+    match (before, after) {
+        (Some(a), Some(b)) => Some(if t - a.0 <= b.0 - t { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The census tract clicked, and its profiles once in (or why they aren't).
+type CensusPick = (mapterm::census::Place, Option<Result<[mapterm::census::Profile; 3], String>>);
+
+/// What the census lookups bring back.
+enum CensusEvent {
+    /// Where the click was, in census geography.
+    Place(Result<mapterm::census::Place>),
+    /// A tract's outline (its GEOID, GeoJSON geometry).
+    Outline(String, Result<serde_json::Value>),
+    /// The tract's, county's and state's profiles (the tract's GEOID).
+    Profiles(String, Result<[mapterm::census::Profile; 3]>),
+}
+
+/// The census panel: where the click was (tract, town, county, state, land area), then a
+/// table of the tract against its county and state, or why there isn't one.
+fn draw_census(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    place: &mapterm::census::Place,
+    profiles: Option<&Result<[mapterm::census::Profile; 3], String>>,
+    keyed: bool,
+) {
+    use mapterm::census::{MEASURES, show};
+    use ratatui::style::Modifier;
+    use ratatui::widgets::{Borders, Wrap};
+    let dim = TStyle::new().fg(Color::DarkGray);
+    let teal = TStyle::new().fg(Color::Rgb(0x2d, 0xd4, 0xbf));
+    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" census ");
+    let inner = block.inner(area);
+    f.render_widget(ratatui::widgets::Clear, area);
+    f.render_widget(block, area);
+    let km2 = |m2: f64| if m2 >= 1e7 { format!("{:.0} km²", m2 / 1e6) } else { format!("{:.2} km²", m2 / 1e6) };
+    let mut l = vec![Line::from(Span::styled(format!(" {}", place.tract.name), teal.add_modifier(Modifier::BOLD)))];
+    let mut where_ = Vec::new();
+    if let Some(t) = &place.town {
+        where_.push(t.name.clone());
+    }
+    where_.push(place.county.name.clone());
+    where_.push(place.state.name.clone());
+    l.push(Line::from(Span::raw(format!(" {}", where_.join(", ")))));
+    l.push(Line::from(Span::styled(format!(" {} of land · tract {}", km2(place.tract.land_m2), place.tract.geoid), dim)));
+    l.push(Line::default());
+    match profiles {
+        None if !keyed => {
+            l.push(Line::from(Span::styled(" The numbers come from the Census Bureau's API, which", dim)));
+            l.push(Line::from(Span::styled(" wants a free key:", dim)));
+            l.push(Line::from(Span::styled(format!(" {}", mapterm::census::KEY_SIGNUP), TStyle::new().fg(Color::Rgb(127, 178, 255)))));
+            l.push(Line::from(Span::styled(" then CENSUS_API_KEY or --census-key-cmd", dim)));
+        }
+        None => l.push(Line::from(Span::styled(" looking it up…", dim))),
+        Some(Err(e)) => l.push(Line::from(Span::styled(format!(" {e}"), dim))),
+        Some(Ok([tract, county, state])) => {
+            let col = 12usize;
+            l.push(Line::from(vec![
+                Span::styled(format!(" {:<19}", ""), dim),
+                Span::styled(format!("{:>col$}", "tract"), teal),
+                Span::styled(format!("{:>col$}", "county"), dim),
+                Span::styled(format!("{:>col$}", "state"), dim),
+            ]));
+            for (i, (label, kind, ..)) in MEASURES.iter().enumerate() {
+                let v = |p: &mapterm::census::Profile| show(*kind, p.values.get(i).copied().flatten());
+                l.push(Line::from(vec![
+                    Span::styled(format!(" {label:<19}"), dim),
+                    Span::styled(format!("{:>col$}", v(tract)), TStyle::new().add_modifier(Modifier::BOLD)),
+                    Span::raw(format!("{:>col$}", v(county))),
+                    Span::raw(format!("{:>col$}", v(state))),
+                ]));
+            }
+            l.push(Line::default());
+            l.push(Line::from(Span::styled(format!(" ACS 5-year estimates, {}–{}", tract.year - 4, tract.year), dim)));
+        }
+    }
+    l.push(Line::default());
+    l.push(Line::from(Span::styled(format!(" {} · esc close", mapterm::census::CREDIT), dim)));
+    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
+}
+
+/// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
+struct PluginInfo {
+    title: String,
+    /// The shown layer's title (`Past flights`).
+    layer_title: String,
+    /// Ways the layer can be drawn (its features' `variant`), the default first.
+    variants: Vec<String>,
+    /// Views it draws of a feature (name, title): a tab each.
+    views: Vec<(String, String)>,
+    /// The layer shown is one at a time: none until one is picked (F), then only it.
+    one_at_a_time: bool,
+    attribution: String,
+    refresh_secs: u64,
+}
+
+impl PluginInfo {
+    /// From what `--describe` prints.
+    /// From what `--describe` prints; `layer`: the one shown (None: its first).
+    fn parse(body: &[u8], layer: Option<&str>) -> Result<PluginInfo> {
+        let v: serde_json::Value = serde_json::from_slice(body).context("its --describe isn't JSON")?;
+        let layers = v["layers"].as_array().cloned().unwrap_or_default();
+        let shown = match layer {
+            Some(l) => layers.iter().find(|x| x["name"] == l),
+            None => layers.first(),
+        };
+        Ok(PluginInfo {
+            one_at_a_time: shown.is_some_and(|l| l["one_at_a_time"] == true),
+            layer_title: shown.and_then(|l| l["title"].as_str()).unwrap_or("").to_string(),
+            views: v["views"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| Some((x["name"].as_str()?.to_string(), x["title"].as_str().unwrap_or("view").to_string())))
+                .collect(),
+            variants: shown.and_then(|l| l["variants"].as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            title: v["title"].as_str().or(v["name"].as_str()).context("its --describe has no title")?.to_string(),
+            attribution: v["attribution"].as_str().unwrap_or("").to_string(),
+            refresh_secs: v["refresh_secs"].as_u64().unwrap_or(300),
+        })
+    }
+}
+
+/// The program for plugin `name`: `mapterm-NAME` on the PATH, or `name` itself when it's a
+/// path. Names are plain (letters, digits, dashes) so nothing else gets run.
+fn plugin_program(name: &str) -> Result<String> {
+    if name.contains('/') {
+        return Ok(name.to_string());
+    }
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        bail!("--plugin {name:?}: a plugin's name is letters, digits and dashes (mapterm-NAME on the PATH), or a path");
+    }
+    Ok(format!("mapterm-{name}"))
+}
+
+/// Run plugin program `prog` with `args` and return what it prints (its stderr to the log).
+async fn run_plugin(prog: &str, args: &[&str], i: usize) -> Result<Vec<u8>> {
+    let out = tokio::process::Command::new(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .with_context(|| format!("running {prog}"))?;
+    for l in String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.trim().is_empty()) {
+        dlog(|| format!("plugin {}: {l}", i + 1));
+    }
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("").to_string();
+        bail!("{prog} {}: {} {why}", args.join(" "), out.status);
+    }
+    Ok(out.stdout)
+}
+
+/// --plugin: ask plugin `name` what it is, then print its layer (`layer`, else its first)
+/// every refresh interval it gives (at least 15 s) and send each as plugin `i`'s data. The
+/// plugin keeps its own cache and decides when to ask its source again.
+fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::UnboundedSender<PluginEvent>) {
+    tokio::spawn(async move {
+        let prog = match plugin_program(&name) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(PluginEvent::Failed(i, e));
+                return;
+            }
+        };
+        let info = match run_plugin(&prog, &["--describe"], i).await.and_then(|b| PluginInfo::parse(&b, layer.as_deref())) {
+            Ok(info) => info,
+            Err(e) => {
+                let _ = tx.send(PluginEvent::Failed(i, e));
+                return;
+            }
+        };
+        let every = Duration::from_secs(info.refresh_secs.max(15));
+        if tx.send(PluginEvent::Info(i, info)).is_err() {
+            return;
+        }
+        let args: Vec<&str> = match &layer {
+            Some(l) => vec!["--layer", l.as_str()],
+            None => Vec::new(),
+        };
+        loop {
+            let r = run_plugin(&prog, &args, i).await.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).context("it didn't print GeoJSON"));
+            let ev = match r {
+                Ok(doc) => PluginEvent::Data(i, doc),
+                Err(e) => PluginEvent::Failed(i, e),
+            };
+            if tx.send(ev).is_err() {
+                return;
+            }
+            tokio::time::sleep(every).await;
+        }
+    });
+}
+
+/// What a plugin's task reports.
+enum PluginEvent {
+    Info(usize, PluginInfo),
+    Data(usize, serde_json::Value),
+    Failed(usize, anyhow::Error),
+}
+
 /// --radar: RainViewer's scan list every 5 minutes (10 after a failure).
 fn spawn_radar(rvtx: mpsc::UnboundedSender<Result<mapterm::rainviewer::Scans>>) {
     tokio::spawn(async move {
@@ -4006,19 +4913,6 @@ fn spawn_outages(outx: mpsc::UnboundedSender<OutageMsg>) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut a = args()?;
-    // --cells-download: fetch OpenCelliD's files with your key, then exit.
-    if let Some(areas) = a.cells_download.take() {
-        let key = mapterm::raster::find_key(a.opencellid_key_cmd.as_deref(), &["OPENCELLID_KEY"])?
-            .context("--cells-download needs your OpenCelliD key: sign up free at opencellid.org, then set OPENCELLID_KEY or pass --opencellid-key-cmd")?;
-        for (name, r) in mapterm::opencellid::download(&areas, &key).await {
-            match r {
-                Ok(what) => println!("{name}: {what}"),
-                Err(e) => println!("{name}: {e:#}"),
-            }
-        }
-        println!("kept in {} · show them with mapterm --cells", mapterm::opencellid::dir().display());
-        return Ok(());
-    }
     // Live or hazard data on the map: the disclaimer shows with the credits.
     let live_data = a.adsb.is_some()
         || a.ais
@@ -4386,10 +5280,6 @@ async fn main() -> Result<()> {
         let above = under(&map, MOVING);
         add_points(&mut map, TOWERS, mapterm::towers::CREDIT, mapterm::towers::layer(TOWERS, TOWERS), above.as_deref())?;
     }
-    if a.cells {
-        let above = under(&map, MOVING);
-        add_points(&mut map, CELLS, mapterm::opencellid::CREDIT, mapterm::opencellid::layer(CELLS, CELLS), above.as_deref())?;
-    }
     // The lines from a selected balloon to the stations hearing it, as image tiles.
     let link_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
     if a.sondes {
@@ -4457,7 +5347,7 @@ async fn main() -> Result<()> {
     let mut base = base_visibility(&map);
     let mut labels = !a.no_labels;
     // Vector overlay: 0 = everything (no fills over a raster), 1 = labels only, 2 = off.
-    let mut vector: u8 = if closures_raster { 1 } else { 0 };
+    let mut vector: u8 = a.overlay.unwrap_or(if closures_raster { 1 } else { 0 });
     apply_toggles(&mut map, &base, labels, vector, raster.is_some());
 
     let sem = Arc::new(Semaphore::new(VECTOR_SLOTS));
@@ -4588,8 +5478,8 @@ async fn main() -> Result<()> {
 
     // Raster drawing: real images with kitty graphics, else cell background colors.
     let has_raster = map.sources().any(|(_, s)| matches!(s, MapSource::Raster(_)));
-    // Imagery picked later (b, m) turns it on then.
-    let mut kitty = (has_raster || a.radar) && mapterm::kitty::supported();
+    // Imagery picked later (b) turns it on then.
+    let mut kitty = (has_raster || a.radar || a.sky.is_some() || a.scenes.is_some()) && mapterm::kitty::supported();
     // Experimental pixel mode: fills and lines as an image, labels as text (MAPTERM_PIXELS=1).
     let pixels_on = std::env::var("MAPTERM_PIXELS").is_ok_and(|v| !v.is_empty() && v != "0") && mapterm::kitty::supported();
     // Tile images placed last frame, to take down the ones that left the view.
@@ -4640,6 +5530,9 @@ async fn main() -> Result<()> {
     // Fading sends each new tile a few more times: cheap through shared memory, not inline.
     map.pixel_fade = pixels_on && pixels_shm;
     crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)?;
+    // m: the mouse to mapterm (clicks, drags, the wheel) or, off, to the terminal (selecting
+    // and copying text, its scrollback).
+    let mut mouse_on = true;
     let (ktx, mut krx) = mpsc::unbounded_channel::<Event>();
     std::thread::spawn(move || {
         while let Ok(ev) = event::read() {
@@ -4858,6 +5751,21 @@ async fn main() -> Result<()> {
     let mut radar = a.radar.then(|| mapterm::timelayer::TimeRaster::new("radar", 0.8));
     let mut radar_bucket = Bucket::new(60);
     let mut radar_generated = 0i64;
+    // --sky: the satellite pictures as frames on the clock, which satellite, and when the
+    // frames were last worked out (again each time a newer picture is due).
+    let mut sky = a.sky.map(|_| mapterm::timelayer::TimeRaster::new("sky", 0.8));
+    let mut sky_kind: Option<mapterm::gibs::Sky> = a.sky.flatten();
+    let mut sky_newest = 0.0f64;
+    let mut sky_bucket = Bucket::new(120);
+    // --scenes: the images of the view's center as frames on the clock, the images, where
+    // they were searched for, whether a search is out, and its answers.
+    let mut scenes = a.scenes.as_ref().map(|_| mapterm::timelayer::TimeRaster::new("scenes", 1.0));
+    let mut scene_list: Vec<mapterm::scenes::Scene> = Vec::new();
+    let mut scenes_at: Option<(f64, f64)> = None;
+    let mut scenes_asking = false;
+    // Where the view's center was last frame, and since when it's been there.
+    let mut scenes_still: ((f64, f64), Instant) = ((f64::NAN, f64::NAN), Instant::now());
+    let (scenetx, mut scenerx) = mpsc::unbounded_channel::<(f64, f64, Result<Vec<mapterm::scenes::Scene>>)>();
     let (rvtx, mut rvrx) = mpsc::unbounded_channel::<Result<mapterm::rainviewer::Scans>>();
     if a.radar {
         spawn_radar(rvtx.clone());
@@ -4948,10 +5856,6 @@ async fn main() -> Result<()> {
     // Where balloons are launched (NOAA's list, kept 30 days), and the one clicked.
     let mut launch_sites: Vec<mapterm::upperair::Site> = Vec::new();
     let mut selected_site: Option<String> = None;
-    // --cells: the cells last read for the view (to click), and those clicked: all within a
-    // few dots of the click, as a mast often has several.
-    let mut cells_data: Vec<serde_json::Value> = Vec::new();
-    let mut selected_cells: Vec<serde_json::Value> = Vec::new();
     // --streetview: the token, the photos near the spot clicked and the one shown, its image
     // (photo id, width, height, RGBA), where in the panel it goes and what was last placed.
     let mut mapillary_token = if a.streetview {
@@ -4964,6 +5868,114 @@ async fn main() -> Result<()> {
     // Where there are photos: Mapillary's coverage tiles, under what moves.
     if let Some(token) = &mapillary_token {
         add_mapillary(&mut map, token)?;
+    }
+    // --plugin: each plugin's layer, what it says it is, and its reports.
+    let (plugtx, mut plugrx) = mpsc::unbounded_channel::<PluginEvent>();
+    let mut plugin_titles: Vec<String> = Vec::new();
+    // Each plugin's whole layer as it last came, and what of it is shown.
+    let mut plugin_docs: Vec<Option<serde_json::Value>> = Vec::new();
+    let mut plugin_show: Vec<Show> = Vec::new();
+    // Which plugins' layers are one at a time (their --describe says).
+    let mut plugin_single: Vec<bool> = Vec::new();
+    // Each plugin's variants (its --describe), and the one shown.
+    let mut plugin_variants: Vec<Vec<String>> = Vec::new();
+    let mut plugin_variant: Vec<Option<String>> = Vec::new();
+    // What the one-at-a-time layer shows, for the status line: the flight, which of how
+    // many, and the variant.
+    let mut plugin_badge: Option<String> = None;
+    // Each plugin's program and views; the tab shown (0: the map, 1: a plugin's view), the view
+    // drawn (and the one asked for), where it went on screen, and its cursor (a time, shared
+    // with the ◉ on the map).
+    let mut plugin_progs: Vec<String> = Vec::new();
+    let mut plugin_views: Vec<Vec<(String, String)>> = Vec::new();
+    let mut plugin_layer_titles: Vec<String> = Vec::new();
+    let mut tab = 0usize;
+    let mut view_have: Option<(ViewKey, Vec<u8>, serde_json::Value)> = None;
+    let mut view_asking: Option<ViewKey> = None;
+    let mut view_placed: Option<(ViewKey, Rect)> = None;
+    let mut view_rect = Rect::default();
+    // Where the tab bar is (empty: none).
+    let mut tab_bar = Rect::default();
+    let mut view_cursor: Option<f64> = None;
+    // The pointer's cell over the view tab (None: elsewhere, or keys moved the cursor).
+    let mut view_hover: Option<(u16, u16)> = None;
+    // The view's zoom: the feature it's for and the span shown (None: all of it); the whole
+    // span of the feature last drawn whole; a drag across it (its start cell and time).
+    let mut view_span: Option<(String, f64, f64)> = None;
+    let mut view_full: Option<(String, f64, f64)> = None;
+    let mut view_drag: Option<(u16, f64)> = None;
+    // The dots on the view's lines this frame, and those placed (image, color, size, where).
+    let mut view_dots: Vec<ViewDot> = Vec::new();
+    let mut dots_placed: Vec<DotPlaced> = Vec::new();
+    let (viewtx, mut viewrx) = mpsc::unbounded_channel::<ViewDone>();
+    // A plugin feature clicked: its layer's title and the feature.
+    let mut selected_plugin: Option<PluginHit> = None;
+    // Where the terminal shows images, each plugin's lines and outlines as image tiles.
+    let mut plugin_tiles: Vec<Option<Arc<mapterm::areas::AreaTiles>>> = Vec::new();
+    let mut plugin_colors: Vec<Color> = Vec::new();
+    // F: the features listed: name, the bounds to fit (west, south, east, north; None: stay),
+    // and for a plugin's, which one and what to show of it.
+    let mut feature_list: Vec<FeatureRow> = Vec::new();
+    for (i, spec) in a.plugins.iter().enumerate() {
+        let (name, layer) = match spec.split_once(':') {
+            Some((n, l)) => (n.to_string(), Some(l.to_string())),
+            None => (spec.clone(), None),
+        };
+        let id = format!("plugin-{i}");
+        map.add_source(&id, empty_source()?)?;
+        let color = mapterm::geojson::PALETTE[(a.geojson.len() + i) % mapterm::geojson::PALETTE.len()];
+        let before = under(&map, MOVING);
+        // Where the terminal shows images, its lines and outlines are smooth image lines
+        // (the braille ones hidden); points and names stay text.
+        let tiles = if mapterm::kitty::supported() {
+            let t = Arc::new(mapterm::areas::AreaTiles::default());
+            let src = mapterm::areas::tile_source_to(t.clone(), &format!("{id}-lines"), "", 18)?;
+            map.add_source(format!("{id}-tiles"), MapSource::raster(src))?;
+            map.add_layers(vec![StyleLayer::raster(format!("{id}-tiles"), format!("{id}-tiles"))], before.as_deref())?;
+            Some(t)
+        } else {
+            None
+        };
+        map.add_layers(mapterm::geojson::overlay_layers(&id, color, true), before.as_deref())?;
+        if tiles.is_some() {
+            map.set_visibility(&format!("{id}-line"), false)?;
+            map.set_visibility(&format!("{id}-fill"), false)?;
+        }
+        plugin_tiles.push(tiles);
+        plugin_colors.push(color);
+        plugin_docs.push(None);
+        plugin_show.push(Show::All);
+        plugin_single.push(false);
+        plugin_variants.push(Vec::new());
+        plugin_variant.push(None);
+        plugin_titles.push(name.clone());
+        plugin_progs.push(plugin_program(&name).unwrap_or_default());
+        plugin_views.push(Vec::new());
+        plugin_layer_titles.push(String::new());
+        spawn_plugin(i, name, layer, plugtx.clone());
+    }
+    // --census: the key (optional: without it, the place and outline only), the place
+    // clicked and its profiles (or why not), and the lookups' answers.
+    let mut census_key = mapterm::raster::find_key(a.census_key_cmd.as_deref(), &["CENSUS_API_KEY"]).ok().flatten();
+    let mut census_pick: Option<CensusPick> = None;
+    let mut census_asking = false;
+    let (censustx, mut censusrx) = mpsc::unbounded_channel::<CensusEvent>();
+    // --census-map: what's downloaded (each once: counties, states, each state's tracts, the
+    // tables), what's under way, what was last drawn, and its legend.
+    let cmap_tiles = Arc::new(mapterm::areas::AreaTiles::default());
+    let mut cmap_counties: Option<Arc<Vec<mapterm::census::Shape>>> = None;
+    let mut cmap_states: Option<Arc<Vec<mapterm::census::Shape>>> = None;
+    let mut cmap_tracts: std::collections::HashMap<String, Arc<Vec<mapterm::census::Shape>>> = std::collections::HashMap::new();
+    let mut cmap_tables: std::collections::HashMap<String, mapterm::census::Table> = std::collections::HashMap::new();
+    let mut cmap_loading: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cmap_drawn: Option<(mapterm::census::Level, usize, Vec<String>, usize)> = None;
+    let mut cmap_legend: Option<mapterm::legend::Legend> = None;
+    let (cmaptx, mut cmaprx) = mpsc::unbounded_channel::<CmapEvent>();
+    if a.census_map.is_some() {
+        add_census_map(&mut map, &cmap_tiles)?;
+    }
+    if a.census {
+        add_census(&mut map)?;
     }
     let mut photos: Vec<mapterm::mapillary::Photo> = Vec::new();
     let mut photo_at = 0usize;
@@ -5023,16 +6035,6 @@ async fn main() -> Result<()> {
     };
     if a.towers {
         load_towers(towertx.clone());
-    }
-    // --cells: OpenCelliD's GeoParquet files (only the chunks in view are read, as it moves),
-    // the view last asked for, whether a read is under way, and how many cells came.
-    let mut cell_files: Vec<std::path::PathBuf> = if a.cells { mapterm::opencellid::files() } else { Vec::new() };
-    let mut cells_drawn: Option<(i32, i64, i64)> = None;
-    let mut cells_reading = false;
-    let mut cells_shown: Option<usize> = None;
-    let (celltx, mut cellrx) = mpsc::unbounded_channel::<Result<serde_json::Value>>();
-    if a.cells && cell_files.is_empty() {
-        note = Some((Instant::now(), "no cells downloaded yet: mapterm --cells-download us (or world)".into()));
     }
     if let Some(all) = a.nasa {
         spawn_nasa(nasatx.clone(), all);
@@ -5116,9 +6118,12 @@ async fn main() -> Result<()> {
             "balloons" => a.sondes,
             "nasa" => a.nasa.is_some(),
             "towers" => a.towers,
-            "cells" => a.cells,
             "mapillary" => a.streetview,
+            "census" => a.census,
+            "census-map" => a.census_map.is_some(),
             "radar" => radar.is_some(),
+            "sky" => sky.is_some(),
+            "scenes" => scenes.is_some(),
             "alerts" => a.alerts,
             "quakes" => a.quakes.is_some(),
             "fires" => a.fires,
@@ -5197,6 +6202,148 @@ async fn main() -> Result<()> {
             if let Some(r) = radar.as_mut() {
                 // Playing: every scan ahead, as the request budget allows; paused, the next
                 // one (for stepping); live, none.
+                let ahead = if clock.is_playing() {
+                    r.frames().len()
+                } else if clock.is_live() {
+                    0
+                } else {
+                    1
+                };
+                r.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
+            }
+            // The census map: what the view needs (counties, or the tracts of the states in it,
+            // and the measure's tables), fetched once each; drawn again when that changes.
+            if let Some(mi) = a.census_map.filter(|_| !live_off.contains_key("census-map")) {
+                let m = &mapterm::census::MAP_MEASURES[mi];
+                let level = mapterm::census::Level::at(draw_cam.zoom, m.key);
+                if level == mapterm::census::Level::BlockGroup {
+                    cmap_fetch("blockgroups".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::BlockGroups(Source::open(mapterm::census::BLOCKGROUP_TILES).await) });
+                }
+                cmap_fetch("counties".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::Counties(mapterm::census::counties().await) });
+                cmap_fetch("states".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::States(mapterm::census::states().await) });
+                for t in mapterm::census::tables_for(m) {
+                    let key = format!("table-{t}");
+                    cmap_fetch(key, &mut cmap_loading, &cmaptx, async move { CmapEvent::Table(t.clone(), mapterm::census::bulk_table(&t).await) });
+                }
+                // The states in view (for their tracts).
+                let vp = Viewport::new(&draw_cam, map_area);
+                let (w, n) = vp.cell_to_lonlat(0, 0);
+                let (e, so) = vp.cell_to_lonlat(map_area.width, map_area.height);
+                let in_view = |b: &(f64, f64, f64, f64)| b.0 <= e && b.2 >= w && b.1 <= n && b.3 >= so;
+                let mut states_here: Vec<String> = Vec::new();
+                if level != mapterm::census::Level::County
+                    && let Some(st) = &cmap_states
+                {
+                    states_here = st.iter().filter(|s| in_view(&s.bbox)).map(|s| s.geoid.clone()).collect();
+                    states_here.sort();
+                    for fips in &states_here {
+                        let f = fips.clone();
+                        cmap_fetch(format!("tracts-{fips}"), &mut cmap_loading, &cmaptx, async move { CmapEvent::Tracts(f.clone(), mapterm::census::tracts(&f).await) });
+                    }
+                }
+                let tables_in = mapterm::census::tables_for(m).iter().filter(|t| cmap_tables.contains_key(*t)).count();
+                let loaded: Vec<String> = states_here.iter().filter(|f| cmap_tracts.contains_key(*f)).cloned().collect();
+                let want = (level, mi, if level != mapterm::census::Level::County { loaded.clone() } else { vec![format!("{}", cmap_counties.as_ref().map_or(0, |c| c.len()))] }, tables_in);
+                if cmap_drawn.as_ref() != Some(&want) && tables_in == mapterm::census::tables_for(m).len() {
+                    let shapes: Vec<&mapterm::census::Shape> = match level {
+                        mapterm::census::Level::County => cmap_counties.iter().flat_map(|c| c.iter()).collect(),
+                        _ => loaded.iter().filter_map(|f| cmap_tracts.get(f)).flat_map(|t| t.iter()).collect(),
+                    };
+                    let owned: Vec<mapterm::census::Shape> = shapes.iter().map(|s| (*s).clone()).collect();
+                    let vals = mapterm::census::values(m, &owned, &cmap_tables);
+                    let br = mapterm::census::breaks(vals.values().copied());
+                    // Block groups: the tiles colored by the tracts' classes; the tracts not drawn.
+                    let bg = level == mapterm::census::Level::BlockGroup;
+                    // (Clear otherwise: another measure, or not close enough in.)
+                    let color = mapterm::census::blockgroup_color(m.key, &br).filter(|_| bg).unwrap_or_else(|| serde_json::json!("rgba(0,0,0,0)"));
+                    if map.source(CMAP_BG).is_some() {
+                        for id in [format!("{CMAP_BG}-fill"), format!("{CMAP_BG}-line")] {
+                            let prop = if id.ends_with("fill") { "fill-color" } else { "line-color" };
+                            let _ = map.set_paint(&id, prop, &color);
+                        }
+                    }
+                    let mut counts = [0usize; mapterm::census::RAMP.len()];
+                    let mut feats = Vec::with_capacity(owned.len());
+                    let mut tiles_shapes = Vec::with_capacity(owned.len());
+                    for sh in owned.iter().filter(|_| !bg) {
+                        let Some(v) = vals.get(&sh.geoid) else { continue };
+                        let c = mapterm::census::class(*v, &br);
+                        counts[c] += 1;
+                        let (r, g, b) = mapterm::census::RAMP[c];
+                        feats.push(serde_json::json!({"type": "Feature", "geometry": sh.geometry, "properties": {
+                            "geoid": sh.geoid, "name": sh.name, m.label: mapterm::census::show(m.kind, Some(*v)), "color": format!("#{r:02x}{g:02x}{b:02x}")}}));
+                        let mut shp = mapterm::areas::Shape::new((r, g, b), false);
+                        (shp.fill, shp.line) = (150, 90);
+                        shp.add(&sh.geometry);
+                        tiles_shapes.push(shp);
+                    }
+                    map.set_data(CMAP, &serde_json::json!({"type": "FeatureCollection", "features": feats}))?;
+                    cmap_tiles.set(tiles_shapes);
+                    map.put_raster_tile(CMAP_TILES, None, true);
+                    // The legend: each class's range, high to low, and how many there are.
+                    let mut lg = mapterm::legend::Legend::new(format!("{} · {} · C", m.label, level.name()));
+                    // Block groups: the tracts' classes (their counts are the tracts').
+                    for k in (0..mapterm::census::RAMP.len()).rev() {
+                        let lo = if k == 0 { None } else { br.get(k - 1).copied() };
+                        let hi = br.get(k).copied();
+                        let label = match (lo, hi) {
+                            (None, Some(h)) => format!("under {}", mapterm::census::show(m.kind, Some(h))),
+                            (Some(l), None) => format!("{} and up", mapterm::census::show(m.kind, Some(l))),
+                            (Some(l), Some(h)) => format!("{} – {}", mapterm::census::show(m.kind, Some(l)), mapterm::census::show(m.kind, Some(h))),
+                            (None, None) => "–".into(),
+                        };
+                        let (r, g, b) = mapterm::census::RAMP[k];
+                        lg = lg.entry("■", Color::Rgb(r, g, b), label, Some(counts[k]));
+                    }
+                    cmap_legend = Some(lg);
+                    cmap_drawn = Some(want);
+                }
+            }
+            // Image history: search when the view's center is somewhere new (15 km on) and has
+            // stayed put a moment, close enough in to show them; then the image for the clock.
+            if let Some(r) = scenes.as_mut() {
+                let here = (draw_cam.lon, draw_cam.lat);
+                if scenes_still.0.0.is_nan() || mapterm::mapillary::distance(scenes_still.0, here) >= 200.0 {
+                    scenes_still = (here, Instant::now());
+                }
+                let far = scenes_at.is_none_or(|at| mapterm::mapillary::distance(at, here) > 15_000.0);
+                if far && !scenes_asking && draw_cam.zoom >= mapterm::scenes::MIN_ZOOM as f64 - 1.0 && scenes_still.1.elapsed() > Duration::from_millis(800) {
+                    scenes_asking = true;
+                    scenes_at = Some(here);
+                    let (tx, missions, http) = (scenetx.clone(), a.scenes.clone().unwrap_or_default(), mapterm::source::http_client());
+                    let now = unix_now();
+                    note = Some((Instant::now(), "looking for satellite images of this spot…".into()));
+                    tokio::spawn(async move {
+                        let r = mapterm::scenes::search(&http, &missions, here.0, here.1, now - 365.0 * 86400.0, now).await;
+                        let _ = tx.send((here.0, here.1, r));
+                    });
+                }
+                let ahead = if clock.is_playing() {
+                    2
+                } else if clock.is_live() {
+                    0
+                } else {
+                    1
+                };
+                r.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
+            }
+            // The satellite pictures: worked out again when a newer one is due; then the one
+            // for the clock, like the radar.
+            if let Some(r) = sky.as_mut() {
+                let kind = *sky_kind.get_or_insert_with(|| mapterm::gibs::Sky::for_view(draw_cam.lon));
+                let newest = kind.times(unix_now()).last().copied().unwrap_or(0.0);
+                if newest != sky_newest {
+                    sky_newest = newest;
+                    let before = map.source(ALERT_TILES).is_some().then_some(ALERT_TILES);
+                    match kind.frames(unix_now()) {
+                        Ok(frames) => {
+                            status.entry("sky").or_default().ok(unix_now(), Some(frames.len()));
+                            // The newest stays up until now and the next is due (it's a lag behind).
+                            r.set_frames(&mut map, frames, kind.lag() + kind.step(), before)?;
+                        }
+                        Err(e) => note = Some((Instant::now(), format!("weather satellites: {e:#}"))),
+                    }
+                }
                 let ahead = if clock.is_playing() {
                     r.frames().len()
                 } else if clock.is_live() {
@@ -5314,6 +6461,27 @@ async fn main() -> Result<()> {
                 let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0x05, 0xcb, 0x63)).add_modifier(ratatui::style::Modifier::BOLD);
                 overlays.push(Overlay::Marker { lon, lat, glyph: glyph.into(), style: st, label: Some((" photo ".into(), st)), priority: 102 });
             }
+            // The spot clicked on a plugin's path: ◉ there (between two reports), ○ the report
+            // nearest it.
+            if let Some((_, feat, Some((k, t)))) = selected_plugin.as_ref() {
+                let verts = path_vertices(&feat["geometry"]["coordinates"]);
+                if let (Some(a), Some(b)) = (verts.get(*k), verts.get(*k + 1)) {
+                    let (lon, lat) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                    let near = if *t < 0.5 { a } else { b };
+                    let ring = TStyle::new().fg(Color::Rgb(0xf0, 0xab, 0xfc)).add_modifier(ratatui::style::Modifier::BOLD);
+                    overlays.push(Overlay::Marker { lon: near.0, lat: near.1, glyph: "○".into(), style: ring, label: None, priority: 103 });
+                    let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc)).add_modifier(ratatui::style::Modifier::BOLD);
+                    let when = feat["properties"]["samples"]["time"].as_array().and_then(|ts| {
+                        let (x, y) = (ts.get(*k)?.as_f64()?, ts.get(*k + 1)?.as_f64()?);
+                        Some(hms(x + (y - x) * t))
+                    });
+                    // Its time beside it where there's room; the spot itself always.
+                    overlays.push(Overlay::Marker { lon, lat, glyph: "◉".into(), style: st, label: None, priority: 105 });
+                    if let Some(w) = when {
+                        overlays.push(Overlay::Marker { lon, lat, glyph: "◉".into(), style: st, label: Some((format!(" {w} "), st)), priority: 104 });
+                    }
+                }
+            }
             // The selected ship, the same way.
             if let Some((s, at)) = selected_ship.and_then(|m| fleet.get(m, unix_now() - AIS_DELAY)) {
                 let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(127, 178, 255)).add_modifier(ratatui::style::Modifier::BOLD);
@@ -5373,8 +6541,25 @@ async fn main() -> Result<()> {
             if let Some(m) = map.custom_layer_mut::<Markers>(OVERLAYS) {
                 m.0 = overlays;
             }
+            // The view tab: ask its plugin for the picked feature's chart at the tab's size.
+            let view_want: Option<ViewKey> = (tab == 1 && view_rect.width > 0)
+                .then(|| {
+                    let p = view_plugin(&plugin_views, &plugin_single, &plugin_show)?;
+                    let Show::Group(g) = plugin_show.get(p)? else { return None };
+                    let (w, h) = ((view_rect.width as f64 * cpx.0) as u32, (view_rect.height as f64 * cpx.1) as u32);
+                    let span = view_span.as_ref().filter(|(sg, ..)| sg == g).map(|(_, a, b)| (*a as i64, *b as i64));
+                    Some((p, plugin_views[p][0].0.clone(), g.clone(), plugin_variant[p].clone(), span, w, h))
+                })
+                .flatten();
+            if let Some(want) = view_want.clone()
+                && view_have.as_ref().is_none_or(|(k, ..)| *k != want)
+                && view_asking.as_ref() != Some(&want)
+            {
+                view_asking = Some(want.clone());
+                spawn_view(plugin_progs[want.0].clone(), want, viewtx.clone());
+            }
             term.draw(|f| {
-                let tl_rows = if timeline_on(&radar, a.alerts) && f.area().height >= 12 { 2 } else { 0 };
+                let tl_rows = if timeline_on([&radar, &scenes, &sky], a.alerts) && f.area().height >= 12 { 2 } else { 0 };
                 let [main, tl, s] = Layout::vertical([Constraint::Min(1), Constraint::Length(tl_rows), Constraint::Length(status_rows)]).areas(f.area());
                 timeline_area = tl;
                 if tl_rows > 0 {
@@ -5382,12 +6567,28 @@ async fn main() -> Result<()> {
                     // now (alerts alone, an hour back to half a day ahead).
                     let now = unix_now();
                     if !timeline_moved {
-                        match radar.as_ref().and_then(|r| r.span()) {
-                            Some((start, _)) => timeline.set_span(start, now + 900.0),
-                            None => timeline.set_span(now - 3600.0, now + 12.0 * 3600.0),
+                        let images = scenes.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span());
+                        match (radar.as_ref().and_then(|r| r.span()), images.or(sky.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span()))) {
+                            (Some((start, _)), _) => timeline.set_span(start, now + 900.0),
+                            // The pictures' span, with room past the newest.
+                            (None, Some((start, stop))) => timeline.set_span(start, (stop + (stop - start) * 0.08).max(now + (stop - start) * 0.05)),
+                            (None, None) => timeline.set_span(now - 3600.0, now + 12.0 * 3600.0),
                         }
                     }
                     timeline.clear_highlights();
+                    // When each image was taken, brighter the clearer.
+                    if scenes.as_ref().is_some_and(|r| !r.is_off()) {
+                        for s in &scene_list {
+                            let (r, g, b) = mapterm::scenes::mark_rgb(s);
+                            timeline.mark(s.time, Color::Rgb(r, g, b));
+                        }
+                    }
+                    // When each satellite picture was taken.
+                    if let Some(r) = sky.as_ref().filter(|r| !r.is_off()) {
+                        for f in r.frames().all() {
+                            timeline.mark(f.start, Color::Rgb(0xe8, 0x79, 0xf9));
+                        }
+                    }
                     if let Some((start, stop)) = radar.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span()) {
                         timeline.highlight(start, stop, Color::Rgb(0x22, 0x36, 0x4d));
                     }
@@ -5413,7 +6614,7 @@ async fn main() -> Result<()> {
                 let gauge = selected_gauge.as_deref().and_then(|id| gauges.iter().find(|g| g.lid == id));
                 let site = selected_site.as_deref().and_then(|id| launch_sites.iter().find(|s| s.id == id));
                 let panel_w =
-                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || quake.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !selected_cells.is_empty() || !photos.is_empty() {
+                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || quake.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
                         // Walking, the photo takes more of the screen.
                         if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
@@ -5436,6 +6637,9 @@ async fn main() -> Result<()> {
                     }
                     if ais_key.is_some() && !fleet.is_empty() && !live_off.contains_key("ships") {
                         legends.push(mapterm::ais::legend(&fleet));
+                    }
+                    if let Some(lg) = cmap_legend.as_ref().filter(|_| a.census_map.is_some() && !live_off.contains_key("census-map")) {
+                        legends.push(lg.clone());
                     }
                     if a.outages && !live_off.contains_key("outages") {
                         legends.extend(outages.legends(mapterm::outages::Level::at(cam.zoom)));
@@ -5502,8 +6706,12 @@ async fn main() -> Result<()> {
                         photo_rect = draw_photo(f, panel, &photos, photo_at, dims, loading, kitty, cpx, unix_now());
                         Vec::new()
                     }
-                    _ if !selected_cells.is_empty() => {
-                        draw_cells(f, panel, &selected_cells, unix_now());
+                    _ if let Some((place, profiles)) = census_pick.as_ref() => {
+                        draw_census(f, panel, place, profiles.as_ref(), census_key.is_some());
+                        Vec::new()
+                    }
+                    _ if let Some((layer, feat, along)) = selected_plugin.as_ref() => {
+                        draw_plugin_feature(f, panel, layer, feat, *along);
                         Vec::new()
                     }
                     _ if let Some(s) = site => {
@@ -5657,16 +6865,6 @@ async fn main() -> Result<()> {
                     let of = sat_filter.describe();
                     spans.push(Span::styled(format!("◇ {} sats{of} ", sats.len()), st));
                 }
-                if a.cells && !live_off.contains_key("cells") {
-                    let text = match (cell_files.is_empty(), cells_shown) {
-                        (true, _) => "▴ no cells downloaded ".to_string(),
-                        _ if cam.zoom < CELLS_MIN_ZOOM => "▴ zoom in for cells ".to_string(),
-                        (_, None) => "▴ … ".to_string(),
-                        (_, Some(n)) if n >= CELLS_MAX => format!("▴ {}+ cells (the most measured) ", thousands(n)),
-                        (_, Some(n)) => format!("▴ {} cells ", thousands(n)),
-                    };
-                    spans.push(Span::styled(text, TStyle::new().fg(Color::Rgb(0x60, 0xa5, 0xfa))));
-                }
                 if a.towers && !live_off.contains_key("towers") {
                     let text = if towers.is_empty() {
                         "Ψ … ".to_string()
@@ -5793,6 +6991,25 @@ async fn main() -> Result<()> {
                     let when = if clock.is_live() { String::new() } else { format!(" · {} ago", mapterm::sources::span((unix_now() - clock.time()).max(0.0))) };
                     spans.insert(0, Span::styled(format!(" {badge}{when}"), TStyle::new().fg(color).add_modifier(ratatui::style::Modifier::BOLD)));
                 }
+                if let Some(r) = scenes.as_ref().filter(|r| !r.is_off()) {
+                    let shown = r.shown_time().and_then(|t| scene_list.iter().find(|s| s.time == t));
+                    let text = match shown {
+                        Some(s) => {
+                            let cloud = s.cloud.map_or(String::new(), |c| format!(" · {c:.0}% cloud"));
+                            format!("▣ {} {}{cloud} ", s.label(), mapterm::gibs::day(s.time))
+                        }
+                        None if scenes_asking => "▣ searching… ".into(),
+                        None if draw_cam.zoom < mapterm::scenes::MIN_ZOOM as f64 => format!("▣ zoom to {} ", mapterm::scenes::MIN_ZOOM),
+                        None => format!("▣ {} images ", scene_list.len()),
+                    };
+                    spans.push(Span::styled(text, dim));
+                }
+                if let (Some(r), Some(kind)) = (sky.as_ref().filter(|r| !r.is_off()), sky_kind) {
+                    let when = r.shown_time().map_or("…".to_string(), |t| {
+                        if kind == mapterm::gibs::Sky::Viirs { mapterm::gibs::day(t) } else { format!("{} ({} old)", hhmm(t), mapterm::sources::span((unix_now() - t).max(0.0))) }
+                    });
+                    spans.push(Span::styled(format!("◐ {} {when} ", kind.label()), dim));
+                }
                 if let Some(r) = radar.as_ref().filter(|r| !r.is_off()) {
                     match r.shown_time() {
                         Some(t) => {
@@ -5803,6 +7020,34 @@ async fn main() -> Result<()> {
                     }
                 }
                 spans.push(Span::styled(format!("{frame_ms:.0} ms "), dim));
+                // The view tab over the map: a plugin's chart of the picked feature.
+                // The tab bar on top, on both tabs, where a plugin has a view.
+                let vp_i = view_plugin(&plugin_views, &plugin_single, &plugin_show);
+                tab_bar = Rect::default();
+                if let Some(p) = vp_i {
+                    tab_bar = Rect { height: 1, ..main };
+                    let view_title = plugin_views[p].first().map_or("view".to_string(), |v| v.1.clone());
+                    let layout = view_have.as_ref().filter(|(k, ..)| view_want.as_ref().is_some_and(|w| w.2 == k.2)).map(|(_, _, l)| l);
+                    let dim = TStyle::new().fg(Color::Rgb(0x8a, 0x91, 0x9c));
+                    let info = match (tab, layout) {
+                        (1, Some(l)) => vec![
+                            Span::styled(l["title"].as_str().unwrap_or("").to_string(), TStyle::new().add_modifier(ratatui::style::Modifier::BOLD)),
+                            Span::styled("   hover: values · click: mark on map · drag: zoom to it · wheel ± · esc/0 all · ← → step", dim),
+                        ],
+                        _ => vec![Span::styled(plugin_badge.clone().unwrap_or_default().trim().to_string(), dim)],
+                    };
+                    draw_tabs(f, tab_bar, tab, &view_title, info);
+                }
+                if tab == 1 && vp_i.is_some() {
+                    view_rect = Rect { y: main.y + 1, height: main.height.saturating_sub(1), ..main };
+                    let layout = view_have.as_ref().filter(|(k, ..)| view_want.as_ref().is_some_and(|w| w.2 == k.2)).map(|(_, _, l)| l);
+                    let waiting = if view_want.is_some() { "drawing…" } else { "pick a flight first: 1 for the map, then F (or { })" };
+                    let selection = view_drag.zip(view_cursor).map(|((_, a), b)| (a.min(b), a.max(b)));
+                    view_dots = draw_view(f, view_rect, layout, view_cursor, view_hover, selection, cpx, waiting);
+                } else {
+                    view_rect = Rect::default();
+                    view_dots.clear();
+                }
                 // The base map switcher over everything on the map.
                 (switcher_rect, switcher_rows) = match &switcher {
                     Some(sw) => {
@@ -5898,6 +7143,26 @@ async fn main() -> Result<()> {
                         Span::styled("█", TStyle::new().fg(Color::Rgb(127, 178, 255))),
                         Span::styled("  ↑↓ choose · enter go · esc close ", dim),
                     ];
+                }
+                // The mouse left to the terminal says so.
+                if !mouse_on {
+                    spans.insert(0, Span::styled(" mouse off · m ", TStyle::new().fg(Color::Black).bg(Color::Rgb(0xfb, 0xbf, 0x24))));
+                }
+                // The one plugin feature shown (a balloon flight), and how it's drawn.
+                // Flights mode: a one-at-a-time layer is up, though nothing's picked yet.
+                if plugin_badge.is_none()
+                    && let Some(p) = plugin_single.iter().position(|x| *x)
+                {
+                    let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc));
+                    let name = plugin_layer_titles.get(p).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| "one at a time".into());
+                    spans.insert(0, Span::styled(format!(" ◆ {name} · none picked "), st));
+                    spans.insert(1, Span::styled(" F pick · { } step ", dim));
+                }
+                if let Some(b) = &plugin_badge {
+                    let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0xf0, 0xab, 0xfc));
+                    spans.insert(0, Span::styled(b.clone(), st));
+                    let views = if plugin_views.iter().any(|v| !v.is_empty()) { "· 2 telemetry " } else { "" };
+                    spans.insert(1, Span::styled(format!("{}{views}", if plugin_variants.iter().any(|v| v.len() > 1) { " { } flight · T track " } else { " { } step " }), dim));
                 }
                 // Walk mode says so, with its keys.
                 if walking {
@@ -5995,6 +7260,56 @@ async fn main() -> Result<()> {
                     }
                     photo_placed = want;
                 }
+                // The view tab's chart, sent once and placed over the tab, a pixel a pixel.
+                // (The last one drawn of the same feature stays up while a new one is drawn.)
+                let want_view = view_have.as_ref().filter(|(k, ..)| tab == 1 && kitty && view_rect.width > 0 && view_want.as_ref().is_some_and(|w| w.2 == k.2)).map(|(k, ..)| (k.clone(), view_rect));
+                if want_view != view_placed {
+                    if view_placed.is_some() {
+                        out.write_all(mapterm::kitty::free(VIEW_IMAGE).as_bytes())?;
+                    }
+                    if let (Some((_, png, _)), Some(((.., w, h), r))) = (view_have.as_ref(), want_view.as_ref()) {
+                        let sent = if shm { mapterm::kitty::transmit_shm(VIEW_IMAGE, png) } else { None }.unwrap_or_else(|| mapterm::kitty::transmit(VIEW_IMAGE, png));
+                        out.write_all(sent.as_bytes())?;
+                        out.write_all(mapterm::kitty::place(VIEW_IMAGE, 1, r.x, r.y, (0, 0, *w, *h), r.width, r.height, VIEW_Z).as_bytes())?;
+                    }
+                    view_placed = want_view;
+                }
+                // The dots on the view's lines: each its own small image, at its pixel.
+                {
+                    let d = ((cpx.1 * 0.45).round() as u32).clamp(8, 24);
+                    let want: Vec<DotPlaced> = if tab == 1 && kitty && view_placed.is_some() {
+                        view_dots
+                            .iter()
+                            .enumerate()
+                            .take(32)
+                            .map(|(n, (rgb, px, py))| {
+                                let (ax, ay) = (view_rect.x as f64 * cpx.0 + px - d as f64 / 2.0, view_rect.y as f64 * cpx.1 + py - d as f64 / 2.0);
+                                let (col, row) = ((ax / cpx.0).floor().max(0.0), (ay / cpx.1).floor().max(0.0));
+                                (VIEW_DOT_IMAGE + n as u32, *rgb, d, col as u16, row as u16, (ax - col * cpx.0).max(0.0) as u32, (ay - row * cpx.1).max(0.0) as u32)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if want != dots_placed {
+                        for old in &dots_placed {
+                            if !want.iter().any(|w| w.0 == old.0) {
+                                out.write_all(mapterm::kitty::free(old.0).as_bytes())?;
+                            }
+                        }
+                        for w in &want {
+                            let prev = dots_placed.iter().find(|p| p.0 == w.0);
+                            // A new color or size: the image again.
+                            if prev.is_none_or(|p| p.1 != w.1 || p.2 != w.2) {
+                                out.write_all(mapterm::kitty::transmit_rgba(w.0, w.2, w.2, &dot_rgba(w.2, w.1), shm).as_bytes())?;
+                            }
+                            if prev != Some(w) {
+                                out.write_all(mapterm::kitty::place_px(w.0, w.3, w.4, w.5, w.6, (0, 0, w.2, w.2), VIEW_DOT_Z).as_bytes())?;
+                            }
+                        }
+                        dots_placed = want;
+                    }
+                }
                 // Images of live layers just turned off.
                 for id in free_images.drain(..) {
                     out.write_all(mapterm::kitty::free(id).as_bytes())?;
@@ -6006,6 +7321,9 @@ async fn main() -> Result<()> {
                     .copied()
                     .chain((panel_area.width > 0).then_some(panel_area))
                     .chain((switcher_rect.width > 0).then_some(switcher_rect))
+                    // The view tab covers the map; the tab bar sits over it.
+                    .chain((tab == 1).then_some(map_area))
+                    .chain((tab_bar.width > 0).then_some(tab_bar))
                     .collect();
                 kstate.holes = holes.clone();
                 // A panel opened or closed: the satellite and trail images take the new holes now.
@@ -6277,6 +7595,10 @@ async fn main() -> Result<()> {
                     held_back = true;
                     continue;
                 }
+                if (sky.as_ref().is_some_and(|r| r.owns(&req.source)) || scenes.as_ref().is_some_and(|r| r.owns(&req.source))) && !sky_bucket.take() {
+                    held_back = true;
+                    continue;
+                }
                 if req.source == raster_id
                     && let Some(b) = limiter.as_mut()
                     && !b.take()
@@ -6423,30 +7745,6 @@ async fn main() -> Result<()> {
                     let (dx, dy) = ((east - west).abs() / 2.0, (north - south).abs() / 2.0);
                     let pts = if key.0 < 0 { serde_json::json!({"type": "FeatureCollection", "features": []}) } else { mapterm::towers::points(&towers, (west - dx, south - dy, east + dx, north + dy)) };
                     map.set_data(TOWERS, &pts)?;
-                }
-            }
-            // Cells around the view, the same way (more of them: from zoom 11, capped).
-            if a.cells && !cell_files.is_empty() && map_area.width > 0 && !cells_reading {
-                let vp = Viewport::new(&cam, map_area);
-                let (west, north) = vp.cell_to_lonlat(0, 0);
-                let (east, south) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                let step = ((east - west).abs() / 4.0).max(1e-9);
-                let key = if cam.zoom >= CELLS_MIN_ZOOM { (cam.zoom.floor() as i32, (cam.lon / step).round() as i64, (cam.lat / step).round() as i64) } else { (-1, 0, 0) };
-                if cells_drawn != Some(key) {
-                    cells_drawn = Some(key);
-                    if key.0 < 0 {
-                        cells_shown = None;
-                        map.set_data(CELLS, &serde_json::json!({"type": "FeatureCollection", "features": []}))?;
-                    } else {
-                        // Read in the background: only the chunks this view covers.
-                        let (dx, dy) = ((east - west).abs() / 2.0, (north - south).abs() / 2.0);
-                        let bounds = (west - dx, south - dy, east + dx, north + dy);
-                        let (files, tx) = (cell_files.clone(), celltx.clone());
-                        cells_reading = true;
-                        tokio::task::spawn_blocking(move || {
-                            let _ = tx.send(mapterm::opencellid::read_view(&files, bounds, CELLS_MAX));
-                        });
-                    }
                 }
             }
             if let (Some(all), true) = (a.nasa, nasa_new) {
@@ -6701,6 +7999,33 @@ async fn main() -> Result<()> {
                     }
                     Row::Base(i) => want_base = Some(i),
                     Row::SaveAs => {}
+                    Row::Feature(i) => {
+                        if let Some((name, b, plugin)) = feature_list.get(i).cloned() {
+                            note = Some((Instant::now(), format!("◆ {name}")));
+                            // A plugin's: show just it (or all, or none) where the layer's one at a time.
+                            if let Some((p, show)) = plugin
+                                && plugin_single.get(p).copied().unwrap_or(false)
+                            {
+                                plugin_show[p] = show.clone();
+                                selected_plugin = None;
+                                plugin_badge = match &show {
+                                    Show::Group(g) => {
+                                        let list = plugin_docs[p].as_ref().map(plugin_groups).unwrap_or_default();
+                                        list.iter().position(|(x, ..)| x == g).map(|k| badge(&list[k].1, k + 1, list.len(), plugin_variant[p].as_deref()))
+                                    }
+                                    _ => None,
+                                };
+                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                    note = Some((Instant::now(), format!("{e:#}")));
+                                }
+                            }
+                            if let Some(b) = b {
+                                follow = false;
+                                let (lon, lat, z) = mapterm::geojson::fit(b, map_area.width.max(20), map_area.height.max(10), 14.0);
+                                ctl.fly_to(Camera::new(lon, lat, z));
+                            }
+                        }
+                    }
                     Row::Place(i) => {
                         if let Some(p) = place_list.get(i) {
                             follow = false;
@@ -6745,14 +8070,18 @@ async fn main() -> Result<()> {
                                     }
                                     adsb_feed = Some(feed);
                                 }
-                                "cells" => {
-                                    a.cells = true;
-                                    let before = under(&map, MOVING);
-                                    add_points(&mut map, CELLS, mapterm::opencellid::CREDIT, mapterm::opencellid::layer(CELLS, CELLS), before.as_deref())?;
-                                    cell_files = mapterm::opencellid::files();
-                                    if cell_files.is_empty() {
-                                        bail!("no cells downloaded yet: mapterm --cells-download us (or world)");
+                                "census-map" => {
+                                    a.census_map = Some(0);
+                                    add_census_map(&mut map, &cmap_tiles)?;
+                                    if !a.census {
+                                        a.census = true;
+                                        add_census(&mut map)?;
                                     }
+                                }
+                                "census" => {
+                                    a.census = true;
+                                    add_census(&mut map)?;
+                                    census_key = mapterm::raster::find_key(a.census_key_cmd.as_deref(), &["CENSUS_API_KEY"]).ok().flatten();
                                 }
                                 "mapillary" => {
                                     let token = mapterm::raster::find_key(a.mapillary_key_cmd.as_deref(), &["MAPILLARY_TOKEN"])?.context(
@@ -6834,6 +8163,16 @@ async fn main() -> Result<()> {
                                     add_traffic(&mut map)?;
                                     spawn_traffic(traffictx.clone());
                                 }
+                                "scenes" => {
+                                    a.scenes = Some(mapterm::scenes::named("optical").expect("a set").to_vec());
+                                    scenes = Some(mapterm::timelayer::TimeRaster::new("scenes", 1.0));
+                                    scenes_at = None;
+                                }
+                                "sky" => {
+                                    a.sky = Some(None);
+                                    sky = Some(mapterm::timelayer::TimeRaster::new("sky", 0.8));
+                                    sky_newest = 0.0;
+                                }
                                 "radar" => {
                                     a.radar = true;
                                     radar = Some(mapterm::timelayer::TimeRaster::new("radar", 0.8));
@@ -6886,6 +8225,24 @@ async fn main() -> Result<()> {
                                 note = Some((Instant::now(), format!("started {}", mapterm::basemaps::LIVE[i].label)));
                             }
                             Err(e) => note = Some((Instant::now(), format!("{}: {e:#}", mapterm::basemaps::LIVE[i].label))),
+                        }
+                    }
+                    Row::Live(i) if mapterm::basemaps::LIVE[i].key == "scenes" => {
+                        if let Some(r) = scenes.as_mut() {
+                            let off = !r.is_off();
+                            r.set_off(&mut map, off);
+                            if off && radar.as_ref().is_none_or(|r| r.is_off()) {
+                                clock.go_live(unix_now());
+                            }
+                        }
+                    }
+                    Row::Live(i) if mapterm::basemaps::LIVE[i].key == "sky" => {
+                        if let Some(r) = sky.as_mut() {
+                            let off = !r.is_off();
+                            r.set_off(&mut map, off);
+                            if off && radar.as_ref().is_none_or(|r| r.is_off()) {
+                                clock.go_live(unix_now());
+                            }
                         }
                     }
                     Row::Live(i) if mapterm::basemaps::LIVE[i].key == "radar" => {
@@ -7341,6 +8698,162 @@ async fn main() -> Result<()> {
                         Err(e) => note = Some((Instant::now(), format!("launch sites: {e:#}"))),
                     }
                 }
+                Some(ev) = cmaprx.recv() => {
+                    let fail = |what: &str, e: anyhow::Error| Some((Instant::now(), format!("census map {what}: {e:#}")));
+                    match ev {
+                        CmapEvent::Counties(Ok(v)) => cmap_counties = Some(Arc::new(v)),
+                        CmapEvent::States(Ok(v)) => cmap_states = Some(Arc::new(v)),
+                        CmapEvent::Tracts(f, Ok(v)) => {
+                            cmap_tracts.insert(f, Arc::new(v));
+                        }
+                        CmapEvent::Table(t, Ok(v)) => {
+                            cmap_tables.insert(t, v);
+                        }
+                        CmapEvent::Counties(Err(e)) => note = fail("counties", e),
+                        CmapEvent::States(Err(e)) => note = fail("states", e),
+                        CmapEvent::Tracts(f, Err(e)) => note = fail(&format!("tracts of {f}"), e),
+                        CmapEvent::Table(t, Err(e)) => note = fail(&format!("table {t}"), e),
+                        CmapEvent::BlockGroups(Ok(src)) => {
+                            // Fills and outlines from zoom 12, under the tract outline; colored
+                            // when the classes are known.
+                            map.add_source(CMAP_BG, MapSource::vector(src))?;
+                            map.set_attribution(CMAP_BG, mapterm::census::BLOCKGROUP_CREDIT)?;
+                            let z = mapterm::census::BLOCKGROUP_ZOOM;
+                            let docs = [
+                                serde_json::json!({"id": format!("{CMAP_BG}-fill"), "type": "fill", "source": CMAP_BG, "source-layer": "blockgroup", "minzoom": z, "paint": {"fill-color": "rgba(0,0,0,0)", "fill-opacity": 0.55}}),
+                                serde_json::json!({"id": format!("{CMAP_BG}-line"), "type": "line", "source": CMAP_BG, "source-layer": "blockgroup", "minzoom": z, "paint": {"line-color": "rgba(0,0,0,0)", "line-width": 1}}),
+                            ];
+                            let layers: Vec<StyleLayer> = docs.iter().map(|d| StyleLayer::from_json(d).map(|l| l.0)).collect::<Result<_>>()?;
+                            let before = under(&map, &[CENSUS]).or_else(|| under(&map, MOVING));
+                            map.add_layers(layers, before.as_deref())?;
+                            cmap_drawn = None;
+                        }
+                        CmapEvent::BlockGroups(Err(e)) => note = fail("block groups", e),
+                    }
+                }
+                Some(ev) = censusrx.recv() => {
+                    match ev {
+                        CensusEvent::Place(Ok(place)) => {
+                            census_asking = false;
+                            let geoid = place.tract.geoid.clone();
+                            let tx = censustx.clone();
+                            let g = geoid.clone();
+                            tokio::spawn(async move {
+                                let _ = tx.send(CensusEvent::Outline(g.clone(), mapterm::census::outline(8, &g).await));
+                            });
+                            if let Some(key) = census_key.clone() {
+                                let (tx, p, g) = (censustx.clone(), place.clone(), geoid.clone());
+                                tokio::spawn(async move {
+                                    let _ = tx.send(CensusEvent::Profiles(g, mapterm::census::profiles(&p, &key).await));
+                                });
+                            }
+                            note = Some((Instant::now(), format!("{} · {}", place.tract.name, place.county.name)));
+                            census_pick = Some((place, None));
+                        }
+                        CensusEvent::Place(Err(e)) => {
+                            census_asking = false;
+                            note = Some((Instant::now(), format!("census: {e:#}")));
+                        }
+                        CensusEvent::Outline(g, r) => {
+                            if census_pick.as_ref().is_some_and(|(p, _)| p.tract.geoid == g) {
+                                match r {
+                                    Ok(geom) => {
+                                        map.set_data(CENSUS, &serde_json::json!({"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": geom, "properties": {}}]}))?;
+                                    }
+                                    Err(e) => note = Some((Instant::now(), format!("census outline: {e:#}"))),
+                                }
+                            }
+                        }
+                        CensusEvent::Profiles(g, r) => {
+                            if let Some((p, slot)) = census_pick.as_mut()
+                                && p.tract.geoid == g
+                            {
+                                *slot = Some(r.map_err(|e| format!("{e:#}")));
+                            }
+                        }
+                    }
+                }
+                Some((key, r)) = viewrx.recv() => {
+                    if view_asking.as_ref() == Some(&key) {
+                        view_asking = None;
+                    }
+                    match r {
+                        Ok((png, layout)) => {
+                            if key.4.is_none()
+                                && let (Some(a), Some(b)) = (layout["t0"].as_f64(), layout["t1"].as_f64())
+                            {
+                                view_full = Some((key.2.clone(), a, b));
+                            }
+                            view_have = Some((key, png, layout));
+                        }
+                        Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
+                    }
+                }
+                Some(ev) = plugrx.recv() => {
+                    match ev {
+                        PluginEvent::Info(i, info) => {
+                            let id = format!("plugin-{i}");
+                            let _ = map.set_attribution(&id, &info.attribution);
+                            note = Some((Instant::now(), format!("{}: every {} s", info.title, info.refresh_secs.max(15))));
+                            plugin_views[i] = info.views.clone();
+                            plugin_layer_titles[i] = info.layer_title.clone();
+                            if let Some(first) = info.variants.first() {
+                                plugin_variant[i] = Some(first.clone());
+                                plugin_variants[i] = info.variants.clone();
+                            }
+                            if info.one_at_a_time && let Some(s) = plugin_show.get_mut(i) {
+                                *s = Show::None;
+                                plugin_single[i] = true;
+                                note = Some((Instant::now(), format!("{}: one at a time · F picks one, {{ }} step{}", info.title, if info.variants.len() > 1 { ", T changes the track" } else { "" })));
+                            }
+                            if let Some(t) = plugin_titles.get_mut(i) {
+                                *t = info.title;
+                            }
+                        }
+                        PluginEvent::Data(i, doc) => {
+                            if let Some(d) = plugin_docs.get_mut(i) {
+                                *d = Some(doc);
+                            }
+                            if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str))));
+                            }
+                        }
+                        PluginEvent::Failed(i, e) => note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str)))),
+                    }
+                }
+                Some((lon, lat, r)) = scenerx.recv() => {
+                    scenes_asking = false;
+                    match r {
+                        Ok(mut list) => {
+                            let found = list.len();
+                            list.retain(|s| s.cloud.is_none_or(|c| c <= a.scenes_cloud));
+                            dlog(|| format!("scenes: {found} images of {lat:.3},{lon:.3}, {} clear enough", list.len()));
+                            status.entry("scenes").or_default().ok(unix_now(), Some(list.len()));
+                            let frames: Vec<(f64, Arc<mapterm::raster::RasterSource>)> = list.iter().filter_map(|s| Some((s.time, s.source().ok()?))).collect();
+                            if let Some(r) = scenes.as_mut() {
+                                // The newest stays up until now.
+                                let last_for = list.last().map_or(86400.0, |s| (unix_now() - s.time).max(0.0) + 86400.0);
+                                let before = under(&map, MOVING);
+                                r.set_frames(&mut map, frames, last_for, before.as_deref())?;
+                            }
+                            // Start at the newest clear one (live, the newest is often cloud).
+                            if clock.is_live()
+                                && let Some(s) = list.iter().rev().find(|s| s.cloud.is_some_and(|c| c < 10.0))
+                            {
+                                clock.seek(s.time);
+                            }
+                            let left = found - list.len();
+                            let cloudy = if left > 0 { format!(" ({left} cloudier left out)") } else { String::new() };
+                            note = Some((Instant::now(), format!("{} satellite images of this spot in the last year{cloudy} · , and . step through them", list.len())));
+                            scene_list = list;
+                        }
+                        Err(e) => {
+                            status.entry("scenes").or_default().fail(unix_now(), format!("{e:#}"));
+                            note = Some((Instant::now(), format!("{e:#}")));
+                            scenes_at = None;
+                        }
+                    }
+                }
                 Some((w, r)) = walkrx.recv() => {
                     walk = Some(w);
                     match r {
@@ -7376,22 +8889,6 @@ async fn main() -> Result<()> {
                         match r {
                             Ok((w, h, rgba)) => photo_img = Some((id, w, h, rgba)),
                             Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
-                        }
-                    }
-                }
-                Some(r) = cellrx.recv() => {
-                    cells_reading = false;
-                    match r {
-                        Ok(v) => {
-                            let n = v["features"].as_array().map_or(0, Vec::len);
-                            status.entry("cells").or_default().heard(unix_now(), Some(n));
-                            cells_shown = Some(n);
-                            map.set_data(CELLS, &v)?;
-                            cells_data = v["features"].as_array().cloned().unwrap_or_default();
-                        }
-                        Err(e) => {
-                            status.entry("cells").or_default().fail(unix_now(), format!("{e:#}"));
-                            note = Some((Instant::now(), format!("cells: {e:#}")));
                         }
                     }
                 }
@@ -7700,6 +9197,59 @@ async fn main() -> Result<()> {
                                 }
                                 // Walk mode: WASD and the arrows step and turn, Q/E older and newer
                                 // photos of the spot, esc leaves it. Other keys work as usual.
+                                // The view tab: ← → step the cursor report by report; 1 or esc
+                                // back to the map. Other keys work as on the map.
+                                if tab == 1 {
+                                    match k.code {
+                                        KeyCode::Char('1') => {
+                                            tab = 0;
+                                            continue;
+                                        }
+                                        // esc: a drag let go of, else the zoom undone, else the
+                                        // cursor taken away. (1 is the map.)
+                                        KeyCode::Esc => {
+                                            if view_drag.is_some() {
+                                                view_drag = None;
+                                            } else if view_span.is_some() {
+                                                view_span = None;
+                                                note = Some((Instant::now(), "all of it".into()));
+                                            } else {
+                                                (view_cursor, view_hover) = (None, None);
+                                            }
+                                            continue;
+                                        }
+                                        // + -: zoom about the cursor (else the middle); 0: all of it.
+                                        KeyCode::Char(c @ ('+' | '=' | '-' | '0')) => {
+                                            if let Some(((_, _, g, ..), _, l)) = view_have.as_ref() {
+                                                let (t0, t1) = (l["t0"].as_f64().unwrap_or(0.0), l["t1"].as_f64().unwrap_or(1.0));
+                                                let full = view_full.as_ref().filter(|(fg, ..)| fg == g).map(|(_, a, b)| (*a, *b)).unwrap_or((t0, t1));
+                                                if c == '0' {
+                                                    view_span = None;
+                                                } else {
+                                                    let at = view_cursor.filter(|t| (t0..=t1).contains(t)).unwrap_or((t0 + t1) / 2.0);
+                                                    let f = if c == '-' { 1.0 / 0.7 } else { 0.7 };
+                                                    let (a, b) = ((at - (at - t0) * f).max(full.0), (at + (t1 - at) * f).min(full.1));
+                                                    view_span = (b - a >= 60.0 && (a > full.0 + 1.0 || b < full.1 - 1.0)).then(|| (g.clone(), a, b));
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        KeyCode::Left | KeyCode::Right => {
+                                            if let Some((_, _, l)) = view_have.as_ref() {
+                                                // The first strip's first line: its reports' times.
+                                                let times: Vec<f64> = l["strips"][0]["lines"][0]["times"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_f64).collect();
+                                                let at = view_cursor.unwrap_or_else(|| l["t0"].as_f64().unwrap_or(0.0));
+                                                let next = if k.code == KeyCode::Right { times.iter().find(|t| **t > at + 1e-6) } else { times.iter().rev().find(|t| **t < at - 1e-6) };
+                                                if let Some(t) = next {
+                                                    view_cursor = Some(*t);
+                                                    view_hover = None;
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 if walking {
                                     use mapterm::mapillary::Step;
                                     let step = match k.code {
@@ -7801,7 +9351,7 @@ async fn main() -> Result<()> {
                                         }
                                         KeyCode::Enter => {
                                             let row = sw.row();
-                                            if matches!(row, Some(Row::Base(_) | Row::Session(_) | Row::Place(_))) {
+                                            if matches!(row, Some(Row::Base(_) | Row::Session(_) | Row::Place(_) | Row::Feature(_))) {
                                                 close = true;
                                             }
                                             switcher_picks.extend(row);
@@ -8022,19 +9572,22 @@ async fn main() -> Result<()> {
                                         let by = ["orbit", "country", "mission"][sat_color as usize];
                                         note = Some((Instant::now(), format!("satellites colored by {by}")));
                                     }
-                                    KeyCode::Char(' ') if radar.as_ref().is_some_and(|r| !r.frames().is_empty()) => {
-                                        let span = radar.as_ref().and_then(|r| r.span());
+                                    KeyCode::Char(' ') if time_driver([&radar, &scenes, &sky]).is_some() => {
+                                        let r = time_driver([&radar, &scenes, &sky]).expect("checked");
+                                        let what = if r.owns_id("radar") { "radar" } else { "images" };
+                                        let span = r.span();
                                         if clock.is_playing() {
                                             clock.pause();
-                                            note = Some((Instant::now(), "radar paused · space plays · . to now".into()));
+                                            note = Some((Instant::now(), format!("{what} paused · space plays · . to now")));
                                         } else if let Some((start, stop)) = span {
-                                            // Two hours in about six seconds.
-                                            clock.play(start, stop, mapterm::clock::Range::Loop, SPEEDS[speed_i]);
-                                            note = Some((Instant::now(), "radar playing the last two hours · space pauses".into()));
+                                            // The span in about six seconds (pictures: as fast for their span).
+                                            let speed = SPEEDS[speed_i] * ((stop - start) / 7200.0).max(1.0);
+                                            clock.play(start, stop, mapterm::clock::Range::Loop, speed);
+                                            note = Some((Instant::now(), format!("{what} playing · space pauses")));
                                         }
                                     }
-                                    KeyCode::Char(c @ (',' | '.')) if radar.as_ref().is_some_and(|r| !r.frames().is_empty()) => {
-                                        let r = radar.as_ref().expect("checked");
+                                    KeyCode::Char(c @ (',' | '.')) if time_driver([&radar, &scenes, &sky]).is_some() => {
+                                        let r = time_driver([&radar, &scenes, &sky]).expect("checked");
                                         // From the clock's frame, not the one on screen, which waits
                                         // for its tiles: quick presses each count.
                                         let last = r.frames().all().last().map(|f| f.start);
@@ -8042,24 +9595,24 @@ async fn main() -> Result<()> {
                                         let at = r.frames().at_or_before(at).map_or(at, |i| r.frames().all()[i].start);
                                         if c == '.' && (clock.is_live() || Some(at) == last) {
                                             clock.go_live(unix_now());
-                                            note = Some((Instant::now(), "radar: now".into()));
+                                            note = Some((Instant::now(), "now".into()));
                                         } else if let Some(t) = r.frames().step(at, if c == '.' { 1 } else { -1 }) {
                                             clock.seek(t);
                                         }
                                     }
-                                    KeyCode::Char(c @ ('<' | '>')) if radar.as_ref().is_some_and(|r| !r.frames().is_empty()) => {
+                                    KeyCode::Char(c @ ('<' | '>')) if time_driver([&radar, &scenes, &sky]).is_some() => {
                                         // Play backward or forward (Cesium's reverse button).
                                         let back = c == '<';
-                                        if let Some((start, stop)) = radar.as_ref().and_then(|r| r.span()) {
-                                            let speed = SPEEDS[speed_i] * if back { -1.0 } else { 1.0 };
+                                        if let Some((start, stop)) = time_driver([&radar, &scenes, &sky]).and_then(|r| r.span()) {
+                                            let speed = SPEEDS[speed_i] * ((stop - start) / 7200.0).max(1.0) * if back { -1.0 } else { 1.0 };
                                             if clock.is_live() {
                                                 clock.seek(stop);
                                             }
                                             clock.play(start, stop, mapterm::clock::Range::Loop, speed);
-                                            note = Some((Instant::now(), format!("radar playing {} · space pauses", if back { "backward" } else { "forward" })));
+                                            note = Some((Instant::now(), format!("playing {} · space pauses", if back { "backward" } else { "forward" })));
                                         }
                                     }
-                                    KeyCode::Char(c @ ('[' | ']')) if radar.is_some() => {
+                                    KeyCode::Char(c @ ('[' | ']')) if radar.is_some() || sky.is_some() || scenes.is_some() => {
                                         // Slower or faster (Cesium's shuttle ring).
                                         speed_i = if c == '[' { speed_i.saturating_sub(1) } else { (speed_i + 1).min(SPEEDS.len() - 1) };
                                         clock.set_speed(SPEEDS[speed_i]);
@@ -8131,7 +9684,11 @@ async fn main() -> Result<()> {
                                         route_new = true;
                                     }
                                     KeyCode::Esc if selected_site.is_some() && !inspect => selected_site = None,
-                                    KeyCode::Esc if !selected_cells.is_empty() && !inspect => selected_cells.clear(),
+                                    KeyCode::Esc if selected_plugin.is_some() && !inspect => selected_plugin = None,
+                                    KeyCode::Esc if census_pick.is_some() && !inspect => {
+                                        census_pick = None;
+                                        let _ = map.set_data(CENSUS, &serde_json::json!({"type": "FeatureCollection", "features": []}));
+                                    }
                                     KeyCode::Esc if !photos.is_empty() && !inspect => {
                                         (photos, photo_img) = (Vec::new(), None);
                                         walking = false;
@@ -8289,10 +9846,10 @@ async fn main() -> Result<()> {
                                             out.flush()?;
                                         }
                                     }
-                                    // m / M: the next or previous base map; ': the one before; b: the
-                                    // switcher.
-                                    KeyCode::Char(c @ ('m' | 'M')) => {
-                                        let i = mapterm::basemaps::step(bases.len(), want_base.unwrap_or(base_at), c == 'm');
+                                    // M: the next base map; ': the one before; b: the switcher. (m is
+                                    // the mouse.)
+                                    KeyCode::Char('M') => {
+                                        let i = mapterm::basemaps::step(bases.len(), want_base.unwrap_or(base_at), true);
                                         want_base = Some(i);
                                         note = Some((Instant::now(), format!("base map: {}", bases[i].label)));
                                     }
@@ -8303,6 +9860,133 @@ async fn main() -> Result<()> {
                                     // S: save what's shown as a named session (the one opened, by default).
                                     // B: saved places, to fly to one or save this spot (the pointer's,
                                     // else the center).
+                                    // { and }: the previous or next one of a one-at-a-time plugin layer
+                                    // (balloon flights, in launch order).
+                                    KeyCode::Char(c @ ('{' | '}')) if plugin_single.iter().any(|x| *x) => {
+                                        if let Some(p) = plugin_single.iter().position(|x| *x)
+                                            && let Some(Some(doc)) = plugin_docs.get(p)
+                                        {
+                                            let list = plugin_groups(doc);
+                                            if !list.is_empty() {
+                                                let n = list.len();
+                                                let at = match &plugin_show[p] {
+                                                    Show::Group(g) => list.iter().position(|(x, ..)| x == g),
+                                                    _ => None,
+                                                };
+                                                let next = match (at, c == '}') {
+                                                    (Some(i), true) => (i + 1) % n,
+                                                    (Some(i), false) => (i + n - 1) % n,
+                                                    (None, true) => 0,
+                                                    (None, false) => n - 1,
+                                                };
+                                                let (group, name, b) = list[next].clone();
+                                                plugin_show[p] = Show::Group(group);
+                                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                                    note = Some((Instant::now(), format!("{e:#}")));
+                                                } else {
+                                                    note = None;
+                                                    plugin_badge = Some(badge(&name, next + 1, n, plugin_variant[p].as_deref()));
+                                                    selected_plugin = None;
+                                                }
+                                                if let Some(b) = b {
+                                                    follow = false;
+                                                    let (lon, lat, z) = mapterm::geojson::fit(b, map_area.width.max(20), map_area.height.max(10), 14.0);
+                                                    ctl.fly_to(Camera::new(lon, lat, z));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // C: the census map's next measure.
+                                    KeyCode::Char('C') if a.census_map.is_some() => {
+                                        let next = (a.census_map.unwrap_or(0) + 1) % mapterm::census::MAP_MEASURES.len();
+                                        a.census_map = Some(next);
+                                        let m = &mapterm::census::MAP_MEASURES[next];
+                                        note = Some((Instant::now(), format!("census map: {} (downloading its table the first time)", m.label)));
+                                    }
+                                    // 2: the view tab (a plugin's chart of the picked feature).
+                                    KeyCode::Char('2') if plugin_views.iter().any(|v| !v.is_empty()) => {
+                                        tab = 1;
+                                        finder = None;
+                                        switcher = None;
+                                    }
+                                    // T: the next way to draw a plugin layer with variants (balloon
+                                    // tracks: cleaned, raw, smoothed), then the default beside each
+                                    // other one, to compare (each its own color).
+                                    KeyCode::Char('T') if plugin_variants.iter().any(|v| v.len() > 1) => {
+                                        if let Some(p) = plugin_variants.iter().position(|v| v.len() > 1) {
+                                            let mut vs = plugin_variants[p].clone();
+                                            vs.extend(plugin_variants[p][1..].iter().rev().map(|v| format!("{}+{v}", plugin_variants[p][0])));
+                                            let at = plugin_variant[p].as_ref().and_then(|c| vs.iter().position(|v| v == c)).unwrap_or(0);
+                                            let next = vs[(at + 1) % vs.len()].clone();
+                                            plugin_variant[p] = Some(next.clone());
+                                            selected_plugin = None;
+                                            if let Show::Group(g) = &plugin_show[p] {
+                                                let list = plugin_docs[p].as_ref().map(plugin_groups).unwrap_or_default();
+                                                plugin_badge = list.iter().position(|(x, ..)| x == g).map(|k| badge(&list[k].1, k + 1, list.len(), Some(&next)));
+                                            }
+                                            match show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                                Ok(()) => {
+                                                    let colors: Vec<String> = next.split('+').map(|v| format!("{v} {}", variant_color_name(&plugin_variants[p], v))).collect();
+                                                    note = Some((Instant::now(), format!("track: {}", colors.join(" · "))));
+                                                }
+                                                Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
+                                            }
+                                        }
+                                    }
+                                    // m: the mouse on or off.
+                                    KeyCode::Char('m') => {
+                                        mouse_on = !mouse_on;
+                                        let r = if mouse_on {
+                                            crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture)
+                                        } else {
+                                            crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture)
+                                        };
+                                        note = Some((
+                                            Instant::now(),
+                                            match (r, mouse_on) {
+                                                (Err(e), _) => format!("mouse: {e}"),
+                                                (_, true) => "mouse on".into(),
+                                                (_, false) => "mouse off: the terminal selects and scrolls · m turns it back on".into(),
+                                            },
+                                        ));
+                                    }
+                                    // F: the named features of the data and plugin layers, to fly to.
+                                    KeyCode::Char('F') => {
+                                        finder = None;
+                                        feature_list.clear();
+                                        let mut rows = Vec::new();
+                                        // The plugins' from their whole layers (one at a time, most
+                                        // aren't drawn): "all" and "none" first for those.
+                                        for (i, doc) in plugin_docs.iter().enumerate() {
+                                            let Some(doc) = doc else { continue };
+                                            let title = plugin_titles.get(i).cloned().unwrap_or_default();
+                                            if plugin_single.get(i).copied().unwrap_or(false) {
+                                                rows.push((format!("all: {title}"), "show every one".to_string()));
+                                                feature_list.push((format!("all: {title}"), None, Some((i, Show::All))));
+                                                rows.push((format!("none: {title}"), "show none".to_string()));
+                                                feature_list.push((format!("none: {title}"), None, Some((i, Show::None))));
+                                            }
+                                            for f in doc["features"].as_array().into_iter().flatten() {
+                                                let Some(name) = f["properties"]["name"].as_str() else { continue };
+                                                let (detail, b) = json_feature_entry(f, &title);
+                                                rows.push((name.to_string(), detail));
+                                                feature_list.push((name.to_string(), b, Some((i, Show::Group(group_of(f))))));
+                                            }
+                                        }
+                                        for (id, _) in &legend {
+                                            for f in map.data_features(id) {
+                                                let Some(name) = f.label.clone() else { continue };
+                                                let (detail, b) = feature_entry(f, id);
+                                                rows.push((name.clone(), detail));
+                                                feature_list.push((name, Some(b), None));
+                                            }
+                                        }
+                                        if rows.is_empty() {
+                                            note = Some((Instant::now(), "no named features in the data layers".into()));
+                                        } else {
+                                            switcher = Some(mapterm::basemaps::Switcher::features(rows));
+                                        }
+                                    }
                                     KeyCode::Char('B') => {
                                         finder = None;
                                         let (lon, lat) = match pointer {
@@ -8381,6 +10065,88 @@ async fn main() -> Result<()> {
                                     None => (m.column, m.row),
                                 };
                                 let pos = ratatui::layout::Position::new(cell.0, cell.1);
+                                // The view tab takes the mouse: moving shows the values under the
+                                // pointer (to the pixel where the terminal reports pixels), a
+                                // click marks that moment on the map's path too.
+                                if tab == 1 {
+                                    if let Some(((p, _, g, variant, ..), _, l)) = view_have.as_ref()
+                                        && view_rect.contains(pos)
+                                    {
+                                        let x = match ctl.pixel_mouse {
+                                            Some((cw, _)) => (m.column as f64 / cw - view_rect.x as f64) * cpx.0,
+                                            None => (cell.0 as f64 - view_rect.x as f64 + 0.5) * cpx.0,
+                                        };
+                                        let (x0, x1) = (l["x0"].as_f64().unwrap_or(0.0), l["x1"].as_f64().unwrap_or(1.0));
+                                        let (t0, t1) = (l["t0"].as_f64().unwrap_or(0.0), l["t1"].as_f64().unwrap_or(1.0));
+                                        let t = t0 + ((x - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0) * (t1 - t0);
+                                        let group = g.clone();
+                                        // Zoom by `f` about time `at` (f < 1 in), kept inside the
+                                        // feature's whole span; all of it is no zoom.
+                                        let full = view_full.as_ref().filter(|(fg, ..)| *fg == group).map(|(_, a, b)| (*a, *b)).unwrap_or((t0, t1));
+                                        let zoom_to = |a: f64, b: f64| -> Option<(String, f64, f64)> {
+                                            let (a, b) = (a.max(full.0), b.min(full.1));
+                                            (b - a >= 60.0 && (a > full.0 + 1.0 || b < full.1 - 1.0)).then(|| (group.clone(), a, b))
+                                        };
+                                        match m.kind {
+                                            event::MouseEventKind::Moved => {
+                                                view_cursor = Some(t);
+                                                view_hover = Some(cell);
+                                            }
+                                            // Dragging marks a segment, zoomed to when let go.
+                                            event::MouseEventKind::Drag(event::MouseButton::Left) => {
+                                                view_cursor = Some(t);
+                                                view_hover = None;
+                                            }
+                                            event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown => {
+                                                let span = t1 - t0;
+                                                let shift = m.modifiers.contains(event::KeyModifiers::SHIFT);
+                                                let (a, b) = if shift {
+                                                    // Pan by a tenth of the span.
+                                                    let d = span * 0.1 * if m.kind == event::MouseEventKind::ScrollUp { -1.0 } else { 1.0 };
+                                                    let d = d.clamp(full.0 - t0, full.1 - t1);
+                                                    (t0 + d, t1 + d)
+                                                } else {
+                                                    let f = if m.kind == event::MouseEventKind::ScrollUp { 0.7 } else { 1.0 / 0.7 };
+                                                    (t - (t - t0) * f, t + (t1 - t) * f)
+                                                };
+                                                view_span = zoom_to(a, b);
+                                            }
+                                            event::MouseEventKind::Down(event::MouseButton::Left) => {
+                                                view_drag = Some((cell.0, t));
+                                                view_cursor = Some(t);
+                                            }
+                                            event::MouseEventKind::Up(event::MouseButton::Left) if view_drag.is_some_and(|(c, _)| c.abs_diff(cell.0) >= 2) => {
+                                                // A segment: zoom to it.
+                                                let (_, a) = view_drag.take().expect("checked");
+                                                view_span = zoom_to(a.min(t), a.max(t));
+                                                note = Some((Instant::now(), format!("{} – {} · wheel zooms · 0 all of it", hms(a.min(t)), hms(a.max(t)))));
+                                            }
+                                            event::MouseEventKind::Up(event::MouseButton::Left) => {
+                                                view_drag = None;
+                                                view_cursor = Some(t);
+                                                // On the map: the path of the first variant shown.
+                                                let first = variant.as_deref().and_then(|v| v.split('+').next()).map(str::to_string);
+                                                let path = plugin_docs.get(*p).and_then(Option::as_ref).and_then(|d| {
+                                                    d["features"].as_array()?.iter().find(|f| {
+                                                        group_of(f) == *g && f["geometry"]["type"].as_str().is_some_and(|t| t.contains("Line")) && f["properties"]["variant"].as_str().is_none_or(|v| Some(v) == first.as_deref())
+                                                    })
+                                                });
+                                                if let Some(f) = path {
+                                                    selected_plugin = Some((plugin_titles.get(*p).cloned().unwrap_or_default(), f.clone(), along_at(f, t)));
+                                                    note = Some((Instant::now(), format!("marked {} on the map · 1 to see it", hms(t))));
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    if !view_rect.contains(pos) {
+                                        view_hover = None;
+                                        if matches!(m.kind, event::MouseEventKind::Up(_)) {
+                                            view_drag = None;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 // Where the pointer is on the map (exact with pixel reports), for c.
                                 pointer = map_area.contains(pos).then(|| {
                                     let (ax, ay) = (map_area.x as f64, map_area.y as f64);
@@ -8505,13 +10271,12 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.quakes.is_some() || a.fires || a.floods || a.tfrs || a.closures || a.cells || a.streetview {
+                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.quakes.is_some() || a.fires || a.floods || a.tfrs || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
                                         // A click on (or next to) an aircraft, else a balloon, else a
                                         // ship, selects it.
                                         let vp = Viewport::new(&last_cam, map_area);
                                         let dot = vp.dot_ll(k.lon, k.lat);
                                         selected_site = None;
-                                        selected_cells.clear();
                                         // Layers turned off in L don't catch clicks.
                                         let off = |k: &str| live_off.contains_key(k);
                                         if let Some(hex) = aircraft.nearest(unix_now() - adsb_delay, &vp, dot, 6.0).filter(|_| !off("aircraft")) {
@@ -8577,15 +10342,6 @@ async fn main() -> Result<()> {
                                         {
                                             // A weather balloon launch site.
                                             selected_site = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake, selected_fire) =
-                                                (None, None, None, None, None, None, None, None);
-                                            follow = false;
-                                        } else if let Some(near) = (a.cells && !off("cells") && cam.zoom >= CELLS_MIN_ZOOM)
-                                            .then(|| cells_near(&cells_data, &vp, dot, 4.0))
-                                            .filter(|v| !v.is_empty())
-                                        {
-                                            // The cells there (a mast often carries several).
-                                            selected_cells = near;
                                             (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake, selected_fire) =
                                                 (None, None, None, None, None, None, None, None);
                                             follow = false;
@@ -8661,8 +10417,31 @@ async fn main() -> Result<()> {
                                             || selected_gauge.is_some()
                                             || selected_tfr.is_some()
                                             || selected_closure.is_some()
-                                            || selected_site.is_some()
-                                            || !selected_cells.is_empty();
+                                            || selected_site.is_some();
+                                        // A plugin's feature drawn there (a balloon flight's path or end).
+                                        selected_plugin = if picked { None } else { plugin_near(&plugin_docs, &plugin_show, &plugin_variant, &plugin_titles, &vp, dot, 6.0) };
+                                        // The spot clicked on a path is the view tab's cursor too.
+                                        if let Some((_, f, Some((k, fr)))) = selected_plugin.as_ref()
+                                            && let Some(ts) = f["properties"]["samples"]["time"].as_array()
+                                            && let (Some(a), Some(b)) = (ts.get(*k).and_then(serde_json::Value::as_f64), ts.get(*k + 1).and_then(serde_json::Value::as_f64))
+                                        {
+                                            view_cursor = Some(a + (b - a) * fr);
+                                        }
+                                        let picked = picked || selected_plugin.is_some();
+                                        // Census: the tract there (before street view, which wants the same click).
+                                        let census_click = a.census && !picked && !off("census") && !census_asking;
+                                        if census_click {
+                                            census_asking = true;
+                                            let tx = censustx.clone();
+                                            let (lon, lat) = (k.lon, k.lat);
+                                            note = Some((Instant::now(), "looking up the census tract here…".into()));
+                                            tokio::spawn(async move {
+                                                let _ = tx.send(CensusEvent::Place(mapterm::census::locate(lon, lat).await));
+                                            });
+                                        } else if picked {
+                                            census_pick = None;
+                                        }
+                                        let picked = picked || census_click;
                                         if let Some(token) = mapillary_token.clone().filter(|_| !picked && !photos_asking && !off("mapillary")) {
                                             photos_asking = true;
                                             (photos, photo_at, photo_img) = (Vec::new(), 0, None);
@@ -8820,6 +10599,16 @@ impl Bucket {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nearest_reports() {
+        let l = serde_json::json!({"times": [0.0, 10.0, 20.0, 30.0], "values": [1.0, null, 3.0, 4.0]});
+        // 10 has no value: 0 is 9 away, 20 is 11.
+        assert_eq!(super::nearest_report(&l, 9.0), Some((0.0, 1.0)));
+        assert_eq!(super::nearest_report(&l, 16.0), Some((20.0, 3.0)));
+        assert_eq!(super::nearest_report(&l, 99.0), Some((30.0, 4.0)));
+        assert_eq!(super::nearest_report(&l, -5.0), Some((0.0, 1.0)));
+    }
+
     #[test]
     fn credits_break_between_credits() {
         let items: Vec<String> =

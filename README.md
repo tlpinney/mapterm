@@ -121,7 +121,9 @@ with the keys for whatever layers are on (radar, alerts, live aircraft and satel
   or the URL of your own Photon or Nominatim server switches. Your data layers are
   searched first: addresses (`1600 penn`), streets (`vermont ave`) and names among
   the features loaded, such as `overture-addresses`.
-- **`m`** switches the map style: the built-in one, then OpenFreeMap's liberty,
+- **`m`** turns the mouse off (or back on): off, the terminal has it, to select and copy
+  text and scroll back; the status line says so.
+- **`M`** switches the map style: the built-in one, then OpenFreeMap's liberty,
   positron, bright, dark and fiord (a `--style` you started with comes first).
   Imagery stays underneath and your GeoJSON layers on top.
 - **`g`** goes to where you are and marks it with a blue dot (see
@@ -129,6 +131,21 @@ with the keys for whatever layers are on (radar, alerts, live aircraft and satel
 - **`c`** copies the coordinates under the pointer (or the map center) as
   `lat, lon` to the clipboard (OSC 52).
 - Terminal extras: sideways swipes pan; `i` inspect, `v` vector overlay, `n` labels, `t` light/dark theme (built-in style), `q` quit
+
+
+### Your defaults
+
+Options you always want go in `~/.config/mapterm/config` (or
+`$XDG_CONFIG_HOME/mapterm/config`), written as you'd type them, any number a line, `#` for
+comments. The command line (and a session) wins over them, and `--no-config` leaves them
+out for a run:
+
+```text
+# a dark canvas, no labels
+--raster esri-dark
+--no-labels
+--overlay none
+```
 
 ## More
 

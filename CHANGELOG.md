@@ -6,7 +6,80 @@ All notable changes to mapterm are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `m` turns the mouse off and on (off, the terminal selects text and scrolls; the status
+  line says so); the next base map moved to `M` (`'` goes back, `b` lists them).
+
 ### Added
+
+- Settings: your default options in `~/.config/mapterm/config` (or
+  `$XDG_CONFIG_HOME/mapterm/config`), written as you'd type them with `#` comments, before a
+  session's and the command line's, which win (`--no-config` skips it). `--overlay
+  all|names|none` sets what's drawn over imagery to start with, and `--labels` undoes a
+  default `--no-labels`. `mapterm::settings`.
+
+- A census map (`--census-map [MEASURE]`, or "census map" in `L`): counties, then census
+  tracts from zoom 8 (each state's as it comes into view), shaded in seven quantile
+  classes by population density, household income, median age, rent, home value,
+  poverty, degrees, working from home or population, with a legend; `C` changes the
+  measure. From the Census Bureau's bulk files (ACS 2020-2024 tables and the 2024
+  cartographic boundaries), no key: each downloaded once and kept (a table's county and
+  tract rows, about 2 MB). Clicking an area gives its profile, as `--census`.
+  From zoom 12, density, income, poverty and population go down to block groups, from
+  Source Cooperative's ACS 2020-2024 block groups (cboettig/census, PMTiles, streamed and
+  kept in the tile cache), colored in the tracts' classes.
+- US census data where the map is clicked (`--census`, or "census" in `L`): the tract, town,
+  county and state there (the Census Geocoder) and the tract's outline (TIGERweb), and with
+  a free Census API key (`--census-key-cmd`, else `CENSUS_API_KEY`) a profile of the people
+  and homes there beside the county's and state's from the ACS 5-year estimates:
+  population, density, age, income, poverty, degrees, ownership, rent, home value, working
+  from home, commute and born abroad. Public domain; outlines kept 90 days, profiles 30.
+  `mapterm::census`.
+
+- Plugin layers that say they're one at a time (`one_at_a_time` in `--describe`) start
+  empty: `F` picks one to show (the features sharing its `group`), or all, or none. Where
+  the terminal shows images, plugin lines and outlines are smooth image lines.
+- Tabs: `1` the map, `2` a plugin's view of the feature picked (the balloon plugin's
+  telemetry). The plugin draws the chart (`view` in the plugin protocol: a PNG and where
+  everything went, with the data); mapterm places it a pixel a pixel, labels it, and
+  answers the pointer: a line down the strips and each value there, interpolated (to the
+  pixel where the terminal reports pixels). A click marks that moment on the map's path,
+  and a click on the path sets the chart's cursor; `←` `→` step report by report.
+- Plugin layer variants (`variants` in `--describe`; features carry a `variant`): `T`
+  cycles them, then the default beside each other one to compare, each in its own color; a
+  status badge names the one-at-a-time feature shown, which of how many, and the variant.
+  A click on a path marks the spot (◉, with its time) and the nearest report (○).
+- Plugin features can be clicked: the panel lists the feature's properties, and on a line
+  whose `samples` property gives values per vertex (a balloon flight's reports), what was
+  measured where it was clicked: the two reports around the spot, and each value
+  interpolated between them. `{` and `}` step to the previous or next one in a
+  one-at-a-time layer.
+- A features picker (`F`): every named feature of the data and plugin layers, fzf-style,
+  with when and how high where they say; enter flies there, fitting its `bbox` property
+  (west, south, east, north) when it has one, as a balloon flight's end carries its whole
+  path's.
+
+- Data plugins as live layers (`--plugin NAME[:LAYER]`): mapterm runs `mapterm-NAME` (on
+  the PATH, or a path) as the mapterm-plugins protocol has it: `--describe` for its title,
+  credit and refresh interval, then the layer it prints, again each interval, drawn like
+  `--geojson`. The plugin keeps its own cache; its stderr goes to the log.
+
+- Image history (`--scenes [optical|sentinel2|landsat|sentinel1|all]`, or "image history"
+  in `L`): every Sentinel-2 and Landsat image (or Sentinel-1 radar image) of the view's
+  center over the last year, each by itself with its date, found in Microsoft Planetary
+  Computer's catalogue (free, no key) and shown from zoom 8. The timeline marks when each
+  was taken (bright when clear, dim when cloudy), `,` and `.` step from one to the next,
+  and it opens on the newest clear one; images cloudier than `--scenes-cloud` (60%) are
+  left out. It searches again when the view moves on. The timeline's marks are new:
+  the weather satellites' pictures get them too. `mapterm::scenes`.
+
+- Weather satellites' pictures (`--sky [goes-east|goes-west|himawari|viirs]`, or "weather
+  satellites" in `L`) from NASA GIBS (public domain, no key): GOES-East, GOES-West or
+  Himawari every 10 minutes for the last three hours, VIIRS true color daily for the last
+  two weeks; the one over the view unless named. They follow the clock like the radar: the
+  timeline marks when each picture was taken, `,` and `.` step between them, space and
+  `<` `>` play. `mapterm::gibs`.
 
 - Street-level photos (`--streetview`) from Mapillary (CC BY-SA 4.0): click the map where
   nothing else is and the panel shows the nearest photo within 50 m (as an image where the
@@ -22,17 +95,6 @@ All notable changes to mapterm are listed here. The format follows
   look for photos. Where the terminal shows images, the sequence lines are smooth
   image lines (drawn from the same cached vector tiles), the braille ones hidden.
   `mapterm::mapillary`.
-
-- Mobile network cells (`--cells`, or from `L`) from OpenCelliD (CC BY-SA 4.0): each cell's
-  estimated position as ▴ colored by radio (5G NR magenta, LTE blue, 3G green, 2G grey),
-  from zoom 11; inspect for the carrier, ids, range and samples. `--cells-download
-  [us|world|MCC]` fetches OpenCelliD's files with your own free key (`--opencellid-key-cmd`,
-  else `OPENCELLID_KEY`), each at most once in 12 hours, and keeps them as GeoParquet sorted
-  along a Z-order curve with bbox columns, so a view reads only the chunks it covers (the
-  world's 5.5 million cells: 168 MB, a city view in tens of milliseconds). Click a cell
-  for every cell there (a mast often has several), by carrier: radio, cell and area ids,
-  estimated range, samples, when last seen. `mapterm::opencellid`;
-  `geoparquet::read_file_all`.
 
 - Antenna structures (`--towers`, or from `L`): the towers and other structures registered
   with the FCC (US, public domain), 142,000 constructed ones, as Ψ with their height from
@@ -162,6 +224,10 @@ All notable changes to mapterm are listed here. The format follows
   as a plugin.
 
 ### Fixed
+
+- GeoParquet in any lon/lat coordinate system reads (NAD83, as the Census Bureau's files on
+  Planetary Computer are), not only WGS84; projected ones are still refused. A layer from a
+  URL with a query string (an access token) is named after its file, not the token's end.
 
 - Layers turned off in `L` no longer catch clicks (an outage area, a restriction, a quake...
   under the pointer was still picked).

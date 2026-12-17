@@ -273,7 +273,9 @@ fn property(a: &dyn Array, fmt: &arrow_cast::display::ArrayFormatter, row: usize
 }
 
 /// Refuse coordinates that aren't lon/lat. A missing `crs` is GeoParquet's default, OGC:CRS84;
-/// an explicit null means "unknown".
+/// an explicit null means "unknown". Any geographic system is read as lon/lat (NAD83, which
+/// the Census Bureau uses, is within a meter or two of WGS84 in the US); projected ones
+/// (meters east and north) aren't.
 fn check_crs(crs: &Json, given: bool) -> Result<()> {
     if !given {
         return Ok(());
@@ -290,9 +292,13 @@ fn check_crs(crs: &Json, given: bool) -> Result<()> {
     };
     match crs {
         Json::Null => bail!("GeoParquet geometry with an unknown coordinate system (crs: null); only lon/lat is read"),
-        Json::String(s) if matches!(s.to_ascii_uppercase().as_str(), "OGC:CRS84" | "EPSG:4326") => Ok(()),
+        Json::String(s) if matches!(s.to_ascii_uppercase().as_str(), "OGC:CRS84" | "EPSG:4326" | "EPSG:4269") => Ok(()),
+        // WKT: GEOGCRS["NAD83", ...] (older files give that in place of PROJJSON).
+        Json::String(s) if ["GEOGCRS[", "GEOGCS[", "GEOGRAPHICCRS["].iter().any(|k| s.trim_start().to_ascii_uppercase().starts_with(k)) => Ok(()),
         // Before GeoParquet 1.0 the PROJJSON came as a string.
         Json::String(s) if s.trim_start().starts_with('{') => check_crs(&serde_json::from_str(s).context("crs isn't PROJJSON")?, true),
+        // PROJJSON of a geographic system.
+        c if c["type"] == "GeographicCRS" => Ok(()),
         c => match id(c) {
             Some((a, code)) if (a == "EPSG" && code == "4326") || (a == "OGC" && code == "CRS84") => Ok(()),
             _ => {
@@ -712,7 +718,7 @@ impl Dataset {
             return Ok(Dataset { name: "microsoft-buildings".into(), files, client, min_zoom: 14.0, loaded: Default::default() });
         }
         if path.ends_with(".parquet") || path.ends_with(".geoparquet") {
-            let file = spec.rsplit('/').next().unwrap_or(spec).split(['?', '#']).next().unwrap_or(spec);
+            let file = spec.split(['?', '#']).next().unwrap_or(spec).rsplit('/').next().unwrap_or(spec);
             let name = file.split('.').next().unwrap_or(file).to_string();
             let f = DFile { item: None, unread: false, url: Some(spec.to_string()), bbox: world, meta: None, tile: None, len: 0, etag: None, failed: false };
             return Ok(Dataset { name, files: vec![f], client, min_zoom: 14.0, loaded: Default::default() });
@@ -1190,6 +1196,11 @@ mod tests {
         // a projected crs is refused by name.
         assert!(check_crs(&json!(r#"{"name": "WGS 84", "id": {"authority": "EPSG", "code": 4326}}"#), true).is_ok());
         assert!(check_crs(&json!(r#"{"name": "NAD83 / UTM 18N", "id": {"authority": "EPSG", "code": 26918}}"#), true).is_err());
+        // Geographic systems other than WGS84 are lon/lat too (the Census Bureau's NAD83).
+        assert!(check_crs(&json!("GEOGCRS[\"NAD83\",DATUM[\"North American Datum 1983\"]]"), true).is_ok());
+        assert!(check_crs(&json!({"type": "GeographicCRS", "name": "NAD83", "id": {"authority": "EPSG", "code": 4269}}), true).is_ok());
+        assert!(check_crs(&json!({"type": "ProjectedCRS", "name": "NAD83 / UTM 18N"}), true).is_err());
+        assert!(check_crs(&json!("PROJCRS[\"NAD83 / UTM zone 18N\"]"), true).is_err());
         let epsg = r#"{"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {"encoding": "WKB", "geometry_types": [], "crs": {"id": {"authority": "EPSG", "code": 4326}}}}}"#;
         assert!(to_geojson(&sample(epsg)).is_ok());
         let utm = r#"{"version": "1.1.0", "primary_column": "geometry", "columns": {"geometry": {"encoding": "WKB", "geometry_types": [], "crs": {"name": "WGS 84 / UTM zone 18N", "id": {"authority": "EPSG", "code": 32618}}}}}"#;

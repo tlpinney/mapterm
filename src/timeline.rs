@@ -42,6 +42,8 @@ pub struct Timeline {
     /// The time zone its labels are in (ticks fall on round times there).
     pub zone: crate::clock::Zone,
     highlights: Vec<Highlight>,
+    /// Moments marked on the bar: when each image shown was taken.
+    marks: Vec<(f64, Color)>,
 }
 
 /// Tick steps, seconds: the first that leaves room for its labels is used.
@@ -54,7 +56,7 @@ const MIN_SPAN: f64 = 300.0;
 impl Timeline {
     /// A timeline showing `start..stop`.
     pub fn new(start: f64, stop: f64) -> Timeline {
-        let mut t = Timeline { start, stop, zone: crate::clock::Zone::Utc, highlights: Vec::new() };
+        let mut t = Timeline { start, stop, zone: crate::clock::Zone::Utc, highlights: Vec::new(), marks: Vec::new() };
         t.set_span(start, stop);
         t
     }
@@ -72,7 +74,14 @@ impl Timeline {
     }
 
     /// Remove the highlights.
+    /// Mark moment `t` on the bar (an image taken then), in `color`.
+    pub fn mark(&mut self, t: f64, color: Color) {
+        self.marks.push((t, color));
+    }
+
+    /// Take the highlights and marks off.
     pub fn clear_highlights(&mut self) {
+        self.marks.clear();
         self.highlights.clear();
     }
 
@@ -168,6 +177,12 @@ impl Timeline {
                 }
             }
             t += step;
+        }
+        // Marks: when each image was taken, over the ticks.
+        for &(t, color) in &self.marks {
+            if let Some(x) = self.col_of(bar, t) {
+                buf[(x, bar.y)].set_symbol("┃").set_fg(color);
+            }
         }
         let zw = zone.chars().count() as u16;
         buf.set_string(labels.right().saturating_sub(zw), labels.y, &zone, dim);

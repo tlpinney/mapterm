@@ -50,7 +50,7 @@ mapterm goes easy on these free services:
 
 - The map switches to `mapterm-aviation`, a dark, quiet style for this: dim land
   and water, only motorways and larger places, and airports standing out (codes
-  from zoom 7, runways from zoom 10, taxiways and aprons closer in). `m` cycles to
+  from zoom 7, runways from zoom 10, taxiways and aprons closer in). `M` cycles to
   the others; `--raster esri-dark` or `--raster esri` with `v` twice (roads and
   labels off) puts the planes over imagery alone.
 - Each aircraft is an arrow along its track, colored by altitude (gray on the
@@ -144,23 +144,79 @@ are so many); `i` shows the structure type, owner, place and registration number
 the physical structures only: which carriers or radios are on them isn't in the database.
 mapterm keeps the FCC's weekly file (~38 MB) for a week.
 
-## Mobile cells
+## Image history
 
-`--cells` draws mobile network cells from [OpenCelliD](https://opencellid.org)
-([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)), the open database of
-cells measured by volunteers' phones: each cell (a radio on a mast; a mast often carries
-several) at its *estimated* position, ▴ colored by radio: 5G NR magenta, LTE blue, 3G
-green, 2G grey. They show from zoom 11 (the US alone has about 720,000); `i` shows the
-carrier (for the big US networks; others by their network code), the cell and area ids,
-the estimated range and how many measurements it rests on.
+`--scenes` finds every satellite image of the view's center taken in the last year and
+shows them one at a time, each with its date: Sentinel-2 (10 m, about every 5 days) and
+Landsat 8/9 (30 m, every 8 days together) by default (`optical`), or `sentinel1` for
+Sentinel-1 radar, which sees through clouds and at night, or `all`. They come from
+[Microsoft Planetary Computer](https://planetarycomputer.microsoft.com)'s catalogue (free,
+no key), which renders each image as map tiles, from zoom 8.
 
-OpenCelliD needs a free account and key, and its live API is too tight for a map, so
-mapterm uses its files: `mapterm --cells-download` (the US; `world` for all 5.5 million
-cells; or mobile country codes, `--cells-download 234,235`) fetches them with your key, from
-`--opencellid-key-cmd 'pass opencellid/token'` or `OPENCELLID_KEY`, at most once in 12 hours
-each (OpenCelliD allows two downloads a day), and keeps them in
-`~/.cache/mapterm/opencellid` as GeoParquet sorted so nearby cells sit together: a view
-reads only the chunks it covers. Run it again now and then for newer data. The key is yours: keep it to yourself.
+The timeline marks when each image was taken, bright when clear and dim when cloudy;
+`,` and `.` step from one image to the next, space plays them, and it opens on the newest
+clear image. Images more than 60% cloudy are left out (`--scenes-cloud 100` keeps them
+all). The status line says which satellite took the one shown, when, and how cloudy it
+was. Move the view more than 15 km and it searches again. It's "image history" in `L`.
+
+Unlike `--raster sentinel2`, a mosaic that blends the newest clear images together, each
+image here is one pass of one satellite on one day.
+
+## Weather satellites
+
+`--sky` shows the weather satellites' pictures of the Earth from NASA's
+[GIBS](https://nasa-gibs.github.io/gibs-api-docs/) (public domain, no key):
+
+| name | satellite | every | covers |
+|---|---|---|---|
+| `goes-east` | GOES-East GeoColor | 10 minutes, the last 3 hours | the Americas, the Atlantic |
+| `goes-west` | GOES-West GeoColor | 10 minutes, the last 3 hours | the Pacific, western North America |
+| `himawari` | Himawari visible | 10 minutes, the last 3 hours | Asia, Australia, the western Pacific |
+| `viirs` | VIIRS (NOAA-20) true color | daily, the last 2 weeks | the world |
+
+Without a name it takes the geostationary satellite over the view, else VIIRS. GeoColor is
+true color by day and infrared clouds with city lights by night. GIBS publishes the
+geostationary pictures 45 to 60 minutes after they're taken, so the newest is about an
+hour old.
+
+They follow the clock like the radar: the timeline marks when each picture was taken (a
+magenta ┃), `,` and `.` step from one to the next, space plays them, `<` and `>` play
+backward and forward, and `.` at the newest goes back to live. It's "weather satellites"
+in `L`, to start while running and turn off and on.
+
+## Census
+
+`--census` (or "census" in `L`) answers a click on the map with the US Census Bureau's
+picture of the place: the census tract there (a neighborhood of a few thousand people),
+the town, county and state it's in, its land area, and its outline on the map. All
+public domain, from the [Census Geocoder](https://geocoding.geo.census.gov) and
+[TIGERweb](https://tigerweb.geo.census.gov), with no key.
+
+With a Census Data API key (free: [sign up](https://api.census.gov/data/key_signup.html),
+then `--census-key-cmd 'pass census/key'` or `CENSUS_API_KEY`), the panel adds a profile
+from the American Community Survey 5-year estimates, the tract beside its county and
+state: population and density, median age, household income and income per person, the
+share in poverty, with a bachelor's degree or more, owner-occupied homes, median rent and
+home value, working from home, the average commute, and born abroad. Small tracts' ACS
+figures have wide margins of error; the county and state columns are there to compare.
+Outlines are kept 90 days and profiles 30 in `~/.cache/mapterm/census`.
+
+`--census-map [MEASURE]` shades the map instead: every county when zoomed out, and from
+zoom 8 every census tract of the states in view, in seven classes (quantiles: about as
+many areas in each) by `density` (the default), `income`, `age`, `rent`, `home-value`,
+`poverty`, `degree`, `wfh` or `population`, with a legend; `C` steps through them. It
+needs no key: it reads the Census Bureau's bulk files, the ACS 5-year tables (2020-2024),
+each the whole country in one 18-27 MB download, and the 2024 cartographic boundary files
+(counties 12 MB, a state's tracts 1-4 MB). Each is downloaded once and kept; of a table,
+only its county and tract rows (about 2 MB). Clicking an area gives its profile, as with
+`--census`.
+
+From zoom 12, `density`, `income`, `poverty` and `population` go a level finer, to block
+groups (a few hundred to a few thousand people each), from the ACS 2020-2024 block groups
+joined to their 2024 shapes that [Source Cooperative](https://source.coop/cboettig/census/acs-2020-2024/blockgroup)
+publishes as PMTiles (public domain): streamed a tile at a time and kept in mapterm's tile
+cache, colored in the tracts' classes so the colors mean the same as you zoom in. The
+other measures aren't in those tiles and stay at tracts.
 
 ## Street-level photos
 
@@ -252,7 +308,7 @@ mapterm --radar --at here -z 6
 
 Rain and snow worldwide from [RainViewer](https://www.rainviewer.com) (no key), drawn over
 the map. With `--radar` or `--alerts` the map switches to `mapterm-weather` (unless you give
-`--style`, a source or `--light`; `m` cycles styles): greys only, so the radar and alert
+`--style`, a source or `--light`; `M` cycles styles): greys only, so the radar and alert
 colors are the only color on it, with water a slightly different grey rather than blue
 (light rain is blue), coastlines and state and country borders as lines that stay readable
 over the radar, motorways faintly, and city names light enough to read over rain. The radar
