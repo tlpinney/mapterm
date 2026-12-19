@@ -13,6 +13,12 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
     RT.block_on(f)
 }
 
+/// Whether the request never got through (no connection, or timed out), as opposed to an
+/// answer mapterm couldn't use.
+fn unreachable(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<reqwest::Error>()).any(|r| r.is_connect() || r.is_timeout())
+}
+
 /// Seconds since 1970.
 fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
@@ -126,8 +132,23 @@ fn rainviewer_radar() {
 fn state_power_outages() {
     block_on(async {
         for feed in &FEEDS {
-            let (areas, _) =
-                mapterm::outages::counts(feed, Level::County, None).await.unwrap_or_else(|e| panic!("{} counts: {e:#}", feed.state)).expect("an answer");
+            // PennDOT's server sometimes won't take connections from CI's cloud addresses
+            // (it answers fine elsewhere): try twice, then skip that state with a warning.
+            // Anything else, such as a changed format, still fails.
+            let mut tries = 0;
+            let answer = loop {
+                tries += 1;
+                match mapterm::outages::counts(feed, Level::County, None).await {
+                    Ok(answer) => break Some(answer.expect("an answer")),
+                    Err(e) if unreachable(&e) && tries < 2 => tokio::time::sleep(std::time::Duration::from_secs(30)).await,
+                    Err(e) if unreachable(&e) => {
+                        eprintln!("warning: skipping {}: server unreachable from here: {e:#}", feed.state);
+                        break None;
+                    }
+                    Err(e) => panic!("{} counts: {e:#}", feed.state),
+                }
+            };
+            let Some((areas, _)) = answer else { continue };
             assert!(areas.len() >= 20, "{}: only {} counties", feed.state, areas.len());
             assert!(areas.iter().any(|a| a.served.is_some_and(|s| s > 1000)), "{}: no customers served", feed.state);
             let outlines = mapterm::outages::outlines(feed, Level::County).await.unwrap_or_else(|e| panic!("{} outlines: {e:#}", feed.state));
