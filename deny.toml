@@ -20,6 +20,11 @@ ignore = [
     # chrono (via arrow and geoparquet) is flagged unmaintained with no replacement release;
     # it goes when arrow/parquet drop it.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; transitive via arrow/geoparquet, no upgrade available" },
+    # serde_json 1.0.154 is in the v0.6.0 release's lockfile (CI's "Latest release" job);
+    # main has 1.0.157, which fixes these. Remove them at the next release.
+    { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.154 only in the v0.6.0 release lockfile; fixed on main" },
+    { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.154 only in the v0.6.0 release lockfile; fixed on main" },
+    { id = "RUSTSEC-2026-0659", reason = "serde_json 1.0.154 only in the v0.6.0 release lockfile; fixed on main" },
 ]
 
 [licenses]
