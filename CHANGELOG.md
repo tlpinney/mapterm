@@ -28,6 +28,14 @@ All notable changes to mapterm are listed here. The format follows
   `--plugin quakes`. Those without `serve` work as
   before. `mapterm::plugin`.
 
+- Plugins start from `L`: those installed (programs called `mapterm-NAME` on the PATH) are
+  listed even when not running, and enter starts one, as `--plugin` would. Listing them runs
+  nothing. Sessions saved afterwards start it too.
+
+- A plugin layer can say its polygons are shaded `areas`: smooth images where the terminal
+  shows them, under every layer's points, each feature with its own color and opacity; a
+  click inside one picks the smallest there.
+
 - Settings: your default options in `~/.config/mapterm/config` (or
   `$XDG_CONFIG_HOME/mapterm/config`), written as you'd type them with `#` comments, before a
   session's and the command line's, which win (`--no-config` skips it). `--overlay

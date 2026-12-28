@@ -68,6 +68,8 @@ pub struct TextLine {
     pub text: String,
     /// A time (Unix seconds), to write in the viewer's time zone.
     pub time: Option<f64>,
+    /// With `time`: until when.
+    pub until: Option<f64>,
     /// Its color.
     pub color: Option<Color>,
     /// Bold.
@@ -94,6 +96,7 @@ impl TextLine {
             key: v["key"].as_str().map(|_| text(&v["key"], 40)),
             text: text(&v["text"], 2000),
             time: v["time"].as_f64(),
+            until: v["until"].as_f64(),
             color: color(&v["color"]),
             bold: v["bold"] == true,
             dim: v["dim"] == true,
@@ -126,6 +129,58 @@ impl FromPlugin {
             _ => return Ok(None),
         }))
     }
+}
+
+/// Whether `name` can name a plugin: letters, digits, dashes and underscores.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The plugins installed: the names of the programs called `mapterm-NAME` in the folders of
+/// `path` (a PATH), sorted. Only looks; nothing is run.
+pub fn installed(path: &std::ffi::OsStr) -> Vec<String> {
+    let runs = |p: &std::path::Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        p.is_file()
+    };
+    let mut names: Vec<String> = std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|d| d.flatten())
+        .filter_map(|e| {
+            let file = e.file_name().into_string().ok()?;
+            let name = file.strip_suffix(std::env::consts::EXE_SUFFIX)?.strip_prefix("mapterm-")?;
+            (valid_name(name) && runs(&e.path())).then(|| name.to_string())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// How a plugin's shaded areas (`areas` in its `--describe`) are drawn as images: each
+/// feature in its own `color`, `fill-opacity` and `stroke-opacity`, in the order they come.
+pub fn area_shapes(features: &[Json]) -> Vec<crate::areas::Shape> {
+    let alpha = |v: &Json, default: f64| (v.as_f64().unwrap_or(default).clamp(0.0, 1.0) * 255.0).round() as u8;
+    features
+        .iter()
+        .map(|f| {
+            let p = &f["properties"];
+            let rgb = match color(&p["color"]) {
+                Some(Color::Rgb(r, g, b)) => (r, g, b),
+                _ => (0x9a, 0xa5, 0xb1),
+            };
+            let mut s = crate::areas::Shape::new(rgb, p["selected"] == true);
+            (s.fill, s.line) = (alpha(&p["fill-opacity"], 0.2), alpha(&p["stroke-opacity"], 0.9));
+            s.add(&f["geometry"]);
+            s
+        })
+        .collect()
 }
 
 /// The map layers a plugin's `style` asks for (MapLibre style layers), drawing source
@@ -179,6 +234,36 @@ mod tests {
         };
         assert_eq!((p.lines[0].text.as_str(), p.lines[0].bold), ("[2Jhi", true), "no escape sequences reach the terminal");
         assert_eq!((p.lines[1].key.as_deref(), p.lines[1].time), (Some("when"), Some(5.0)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn finds_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mapterm-installed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, mode) in [("mapterm-tfrs", 0o755), ("mapterm-fires", 0o755), ("mapterm-notes", 0o644), ("mapterm-a.d", 0o755), ("mapterm", 0o755)] {
+            std::fs::write(dir.join(file), "").unwrap();
+            std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([dir.as_path(), dir.as_path(), std::path::Path::new("/nowhere")]).unwrap();
+        let found = installed(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, ["fires", "tfrs"], "programs only, each once, in order");
+    }
+
+    #[test]
+    fn areas() {
+        let square = json!({"type": "Polygon", "coordinates": [[[-78, 38], [-76, 38], [-76, 40], [-78, 40], [-78, 38]]]});
+        let s = area_shapes(&[
+            json!({"geometry": square, "properties": {"color": "#ff453a", "fill-opacity": 0.0, "stroke-opacity": 1.0, "selected": true}}),
+            json!({"geometry": square, "properties": {}}),
+        ]);
+        assert_eq!((s[0].rgb, s[0].fill, s[0].line, s[0].selected), ((0xff, 0x45, 0x3a), 0, 255, true));
+        assert_eq!((s[1].fill, s[1].line, s[1].selected), (51, 230, false));
+        let tiles = crate::areas::AreaTiles::default();
+        tiles.set(s);
+        assert!(tiles.draw(0, 0, 0, 256).is_some());
     }
 
     #[test]

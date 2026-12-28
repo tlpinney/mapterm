@@ -219,6 +219,8 @@ pub enum Row {
     Live(usize),
     /// A data layer or plugin on or off (`--geojson`, `--plugin` and the like; its index in [`Switcher::data`]).
     Data(usize),
+    /// A plugin installed but not running, to start (its index in [`Switcher::plugins`]).
+    Plugin(usize),
     /// A saved or recent session to open (its index in [`Switcher::sessions`]).
     Session(usize),
     /// Save what's shown as a session, or the spot as a place (named by what's typed).
@@ -259,6 +261,8 @@ pub struct Switcher {
     pub live: Vec<usize>,
     /// The data layers' names.
     pub data: Vec<String>,
+    /// The plugins installed, and whether each is running (then it's in `data`).
+    pub plugins: Vec<(String, bool)>,
     /// Sessions to open: name (or when, for a recent one) and a description.
     pub sessions: Vec<(String, String)>,
 }
@@ -275,6 +279,7 @@ impl Switcher {
             opened_on: 0,
             live: Vec::new(),
             data: Vec::new(),
+            plugins: Vec::new(),
             sessions: Vec::new(),
         }
     }
@@ -289,12 +294,27 @@ impl Switcher {
     }
 
     /// The layers picker: the `live` layers running (indices in [`LIVE`]), the imagery
-    /// overlays, the `data` layers, and the map's names, overlay and legends.
-    pub fn layers(live: &[usize], data: Vec<String>) -> Self {
-        let mut s = Switcher { live: live.to_vec(), data, ..Switcher::new(Picker::Layers) };
+    /// overlays, the `data` layers, the `plugins` installed that can be started, and the map's
+    /// names, overlay and legends.
+    pub fn layers(live: &[usize], data: Vec<String>, plugins: Vec<(String, bool)>) -> Self {
+        let mut s = Switcher { live: live.to_vec(), data, plugins, ..Switcher::new(Picker::Layers) };
         s.refilter(&[]);
         s.total = s.rows.len();
         s
+    }
+
+    /// The data layers and plugins changed while it's open: a plugin picked to start stays
+    /// chosen as the layer it became.
+    pub fn update(&mut self, data: Vec<String>, plugins: Vec<(String, bool)>) {
+        if self.data == data && self.plugins == plugins {
+            return;
+        }
+        let started = matches!(self.row(), Some(Row::Plugin(i)) if plugins.get(i).is_some_and(|p| p.1));
+        (self.data, self.plugins) = (data, plugins);
+        self.refilter(&[]);
+        if started && let Some(at) = self.rows.iter().rposition(|r| matches!(r, Row::Data(_))) {
+            self.sel = at;
+        }
     }
 
     /// The data sources picker: the `live` layers running (indices in [`LIVE`]) and the
@@ -351,6 +371,7 @@ impl Switcher {
             Row::Overlay(i) => (OVERLAYS[i].label.into(), format!("{} imagery overlay", OVERLAYS[i].detail)),
             Row::Live(i) => (LIVE[i].label.into(), format!("{} {} live", LIVE[i].detail, LIVE[i].key)),
             Row::Data(i) => (self.data[i].clone(), "data layer".into()),
+            Row::Plugin(i) => (self.plugins[i].0.clone(), "plugin".into()),
             Row::SaveAs => match (self.query.trim(), self.kind) {
                 ("", Picker::Places) => ("save this spot…".into(), String::new()),
                 ("", _) => ("save this view…".into(), String::new()),
@@ -373,6 +394,7 @@ impl Switcher {
                 .map(|&i| Row::Live(i))
                 .chain((0..OVERLAYS.len()).map(Row::Overlay))
                 .chain((0..self.data.len()).map(Row::Data))
+                .chain((0..self.plugins.len()).filter(|&i| !self.plugins[i].1).map(Row::Plugin))
                 .chain([Row::Labels, Row::Vector, Row::Legends])
                 .collect(),
             Picker::Sessions => (0..self.sessions.len()).map(Row::Session).collect(),
@@ -494,7 +516,7 @@ mod tests {
     fn layers_picker() {
         let radar = live_index("radar").unwrap();
         let fires = live_index("fires").unwrap();
-        let mut s = Switcher::layers(&[radar, fires], vec!["parcels".into()]);
+        let mut s = Switcher::layers(&[radar, fires], vec!["parcels".into()], Vec::new());
         assert_eq!(s.rows[0], Row::Live(radar), "live layers first");
         assert!(s.rows.contains(&Row::Data(0)) && s.rows.contains(&Row::Legends) && s.rows.contains(&Row::Overlay(0)));
         assert!(!s.rows.iter().any(|r| matches!(r, Row::Base(_))));
@@ -507,7 +529,19 @@ mod tests {
         s.query = "parc".into();
         s.refilter(&[]);
         assert_eq!(s.row(), Some(Row::Data(0)));
-        assert!(!Switcher::layers(&[], Vec::new()).rows.iter().any(|r| matches!(r, Row::Live(_) | Row::Data(_))));
+        assert!(!Switcher::layers(&[], Vec::new(), Vec::new()).rows.iter().any(|r| matches!(r, Row::Live(_) | Row::Data(_))));
+    }
+
+    #[test]
+    fn plugins_start_from_layers() {
+        let plugins = |tfrs| vec![("quakes".to_string(), true), ("tfrs".to_string(), tfrs)];
+        let mut s = Switcher::layers(&[], vec!["Earthquakes".into()], plugins(false));
+        assert!(s.rows.contains(&Row::Plugin(1)) && !s.rows.contains(&Row::Plugin(0)), "only those not running");
+        s.sel = s.rows.iter().position(|r| *r == Row::Plugin(1)).unwrap();
+        s.update(vec!["Earthquakes".into(), "tfrs".into()], plugins(true));
+        assert_eq!(s.row(), Some(Row::Data(1)), "started: chosen still");
+        s.update(vec!["Earthquakes".into(), "Flight restrictions".into()], plugins(true));
+        assert_eq!(s.row(), Some(Row::Data(1)), "and once it says its title");
     }
 
     #[test]

@@ -2074,6 +2074,7 @@ fn draw_switcher(
     overlays: &[(bool, bool)],
     live_state: &dyn Fn(usize) -> (&'static str, Option<&'static str>),
     data_on: &dyn Fn(usize) -> bool,
+    plugins_from: usize,
     legends: bool,
     source: &dyn Fn(mapterm::basemaps::Row) -> Option<(String, String)>,
 ) -> (Rect, Vec<(u16, mapterm::basemaps::Row)>) {
@@ -2094,7 +2095,8 @@ fn draw_switcher(
             Row::Base(i) if list[*i].base.is_imagery() => "imagery",
             Row::Base(_) => "maps",
             Row::Live(_) => "live layers",
-            Row::Data(_) => "data",
+            Row::Data(i) if *i < plugins_from => "data",
+            Row::Data(_) | Row::Plugin(_) => "plugins",
             Row::Labels | Row::Vector | Row::Legends => "map",
             Row::Session(_) | Row::SaveAs | Row::Place(_) | Row::Feature(_) => "",
             Row::Overlay(_) => "imagery overlays",
@@ -2146,7 +2148,8 @@ fn draw_switcher(
             Row::SaveAs => ("＋", sw.text(Row::SaveAs, list).0, if sw.kind == Picker::Places { "B" } else { "S" }.to_string()),
             Row::Place(i) => ("⚑", sw.sessions[*i].0.clone(), sw.sessions[*i].1.clone()),
             Row::Feature(i) => ("◆", sw.sessions[*i].0.clone(), sw.sessions[*i].1.clone()),
-            Row::Data(i) => (if data_on(*i) { "☑" } else { "☐" }, sw.data[*i].clone(), "data layer".to_string()),
+            Row::Data(i) => (if data_on(*i) { "☑" } else { "☐" }, sw.data[*i].clone(), if *i < plugins_from { "data layer" } else { "plugin" }.to_string()),
+            Row::Plugin(i) => ("○", sw.plugins[*i].0.clone(), "not started · enter starts it".to_string()),
             Row::Legends => (if legends { "☑" } else { "☐" }, "legends".to_string(), "keys to the colors".to_string()),
             Row::Live(i) => {
                 let l = &mapterm::basemaps::LIVE[*i];
@@ -3551,6 +3554,62 @@ fn under(map: &Map, sources: &[&str]) -> Option<String> {
 
 /// What moves (and is drawn over everything else live).
 const MOVING: &[&str] = &[SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
+/// The lowest layer drawn over the area layers: one of [`OVER_AREAS`], or a plugin's symbols
+/// (None: nothing is).
+fn over_areas(map: &Map) -> Option<String> {
+    let symbols = |id: &str| id.starts_with("plugin-") && map.layer(id).is_some_and(|l| matches!(l.kind, Kind::Symbol | Kind::Circle));
+    let first = under(map, OVER_AREAS);
+    map.layer_ids().into_iter().find(|id| first.as_deref() == Some(*id) || symbols(id)).map(str::to_string)
+}
+
+/// Add plugin `i`'s layers to the map as any data's are drawn, until it says how it looks.
+/// Where the terminal shows images, its lines and outlines are smooth image lines (the
+/// braille ones hidden), in the tiles returned; points and names stay text.
+fn add_plugin(map: &mut Map, i: usize, color: Color) -> Result<Option<Arc<mapterm::areas::AreaTiles>>> {
+    let id = format!("plugin-{i}");
+    map.add_source(&id, empty_source()?)?;
+    let before = under(map, MOVING);
+    let tiles = if mapterm::kitty::supported() {
+        let t = Arc::new(mapterm::areas::AreaTiles::default());
+        let src = mapterm::areas::tile_source_to(t.clone(), &format!("{id}-lines"), "", 18)?;
+        map.add_source(format!("{id}-tiles"), MapSource::raster(src))?;
+        map.add_layers(vec![StyleLayer::raster(format!("{id}-tiles"), format!("{id}-tiles"))], before.as_deref())?;
+        Some(t)
+    } else {
+        None
+    };
+    map.add_layers(mapterm::geojson::overlay_layers(&id, color, true), before.as_deref())?;
+    if tiles.is_some() {
+        map.set_visibility(&format!("{id}-line"), false)?;
+        map.set_visibility(&format!("{id}-fill"), false)?;
+    }
+    Ok(tiles)
+}
+
+/// Draw plugin `i` as it asks to (`layers`, from its style), in place of what
+/// [`add_plugin`] gave it. Its `areas`' fills and lines go under every layer's points, and
+/// give way to `plugin-I-tiles` where the terminal shows images.
+fn restyle_plugin(map: &mut Map, i: usize, layers: Vec<StyleLayer>, areas: bool) -> Result<()> {
+    let id = format!("plugin-{i}");
+    let old: Vec<String> = map.layer_ids().into_iter().filter(|l| l.starts_with(&format!("{id}-"))).map(str::to_string).collect();
+    map.remove_layers(&old.iter().map(String::as_str).collect::<Vec<_>>());
+    let (flat, rest): (Vec<StyleLayer>, Vec<StyleLayer>) = layers.into_iter().partition(|l| areas && matches!(l.kind, Kind::Fill | Kind::Line));
+    if areas {
+        let before = over_areas(map);
+        let ids: Vec<String> = flat.iter().map(|l| l.id.clone()).collect();
+        map.add_layers(flat, before.as_deref())?;
+        let tiles = format!("{id}-tiles");
+        if map.source(&tiles).is_some() {
+            map.add_layers(vec![StyleLayer::raster(&tiles, &tiles)], before.as_deref())?;
+            for l in &ids {
+                map.set_visibility(l, false)?;
+            }
+        }
+    }
+    let before = under(map, MOVING);
+    map.add_layers(rest, before.as_deref())
+}
+
 /// What's drawn over the area layers (outages, restrictions, fire areas, alerts).
 const OVER_AREAS: &[&str] = &[CLOSURES, CLOSURE_TILES, ROUTE, ROUTE_TILES, TRAFFIC, GAUGES, FIRES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
 
@@ -3992,7 +4051,9 @@ fn plugin_groups(doc: &serde_json::Value) -> Vec<(String, String, Option<Bounds>
 }
 
 /// The plugin feature drawn nearest `dot` (within `within` dots): a line by its nearest
-/// segment, anything else by its points; with its plugin's title (from `titles`).
+/// segment, anything else by its points; else the smallest shaded area (of those plugins
+/// with `areas`) `at` (lon, lat) is in. With its plugin's title (from `titles`).
+#[allow(clippy::too_many_arguments)]
 fn plugin_near(
     docs: &[Option<serde_json::Value>],
     show: &[Show],
@@ -4001,6 +4062,8 @@ fn plugin_near(
     vp: &Viewport,
     dot: (f64, f64),
     within: f64,
+    areas: &[bool],
+    at: (f64, f64),
 ) -> Option<(usize, PluginHit)> {
     // Rows are twice as tall as columns in dots: count them half.
     let d2 = |a: (f64, f64)| ((a.0 - dot.0).powi(2) + ((a.1 - dot.1) / 2.0).powi(2)).sqrt();
@@ -4053,6 +4116,21 @@ fn plugin_near(
             let d = if f["geometry"]["type"] == "Point" { d - 0.5 } else { d };
             if d <= within && best.as_ref().is_none_or(|b| d < b.0) {
                 best = Some((d, i, (titles.get(i).cloned().unwrap_or_default(), f.clone(), along)));
+            }
+        }
+    }
+    if best.is_none() {
+        let mut smallest = f64::MAX;
+        for (i, doc) in docs.iter().enumerate().filter(|(i, _)| areas.get(*i) == Some(&true)) {
+            for f in doc.iter().flat_map(|d| d["features"].as_array()).flatten() {
+                let g = &f["geometry"];
+                if plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref)) && mapterm::areas::contains(g, at.0, at.1) {
+                    let size = mapterm::areas::extent(g);
+                    if size < smallest {
+                        smallest = size;
+                        best = Some((0.0, i, (titles.get(i).cloned().unwrap_or_default(), f.clone(), None)));
+                    }
+                }
             }
         }
     }
@@ -4208,11 +4286,15 @@ fn show_plugin(
     variants: &[Vec<String>],
     tiles: &[Option<Arc<mapterm::areas::AreaTiles>>],
     colors: &[Color],
+    areas: &[bool],
 ) -> Result<()> {
     let Some(Some(doc)) = docs.get(i) else { return Ok(()) };
     let keep = |f: &serde_json::Value| plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref));
     let features: Vec<serde_json::Value> = doc["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
-    if let Some(Some(t)) = tiles.get(i) {
+    if let Some(Some(t)) = tiles.get(i).filter(|_| areas.get(i) == Some(&true)) {
+        t.set(mapterm::plugin::area_shapes(&features));
+        map.put_raster_tile(&format!("plugin-{i}-tiles"), None, true);
+    } else if let Some(Some(t)) = tiles.get(i) {
         let rgb = match colors.get(i) {
             Some(Color::Rgb(r, g, b)) => (*r, *g, *b),
             _ => (0xf0, 0xab, 0xfc),
@@ -4655,6 +4737,8 @@ struct PluginInfo {
     style: Vec<serde_json::Value>,
     /// The basemap it's best over: `aviation`, `weather` or `roads`.
     basemap: Option<String>,
+    /// The shown layer's polygons are shaded areas (smooth images where the terminal can).
+    areas: bool,
 }
 
 impl PluginInfo {
@@ -4680,6 +4764,7 @@ impl PluginInfo {
             attribution: v["attribution"].as_str().unwrap_or("").to_string(),
             refresh_secs: v["refresh_secs"].as_u64().unwrap_or(300),
             serve: v["serve"] == true,
+            areas: shown.is_some_and(|l| l["areas"] == true),
             basemap: v["basemap"].as_str().filter(|b| ["aviation", "weather", "roads"].contains(b)).map(str::to_string),
             style: shown.and_then(|l| l["style"].as_array()).cloned().unwrap_or_default(),
         })
@@ -4700,13 +4785,20 @@ async fn plugin_basemap(plugins: &[String]) -> Option<String> {
     None
 }
 
+/// The plugins `installed`, each with whether it's among the programs running (`progs`: names
+/// or paths).
+fn plugins_running(installed: &[String], progs: &[String]) -> Vec<(String, bool)> {
+    let running: Vec<&str> = progs.iter().filter_map(|p| std::path::Path::new(p).file_stem()?.to_str()?.strip_prefix("mapterm-")).collect();
+    installed.iter().map(|n| (n.clone(), running.contains(&n.as_str()))).collect()
+}
+
 /// The program for plugin `name`: `mapterm-NAME` on the PATH, or `name` itself when it's a
 /// path. Names are plain (letters, digits, dashes) so nothing else gets run.
 fn plugin_program(name: &str) -> Result<String> {
     if name.contains('/') {
         return Ok(name.to_string());
     }
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if !mapterm::plugin::valid_name(name) {
         bail!("--plugin {name:?}: a plugin's name is letters, digits and dashes (mapterm-NAME on the PATH), or a path");
     }
     Ok(format!("mapterm-{name}"))
@@ -4846,16 +4938,24 @@ fn draw_plugin_panel(f: &mut ratatui::Frame, area: Rect, p: &mapterm::plugin::Pa
     let inner = block.inner(area);
     f.render_widget(ratatui::widgets::Clear, area);
     f.render_widget(block, area);
+    // The names' column: as wide as the longest.
+    let col = p.lines.iter().filter_map(|t| t.key.as_ref()).map(|k| k.chars().count() + 1).max().unwrap_or(0).clamp(9, 16);
     let mut l: Vec<Line> = p
         .lines
         .iter()
         .map(|t| {
             let mut spans = vec![Span::raw(" ")];
             if let Some(k) = &t.key {
-                spans.push(Span::styled(format!("{k:<9}"), dim));
+                spans.push(Span::styled(format!("{k:<col$}"), dim));
             }
             if let Some(at) = t.time {
-                spans.push(Span::raw(format!("{} · {}", day_hhmm(at), ago(unix_now() - at))));
+                spans.push(Span::raw(match t.until {
+                    Some(end) => format!("{} to {}", day_hhmm(at), day_hhmm(end)),
+                    None => format!("{} · {}", day_hhmm(at), ago(unix_now() - at)),
+                }));
+                if !t.text.is_empty() {
+                    spans.push(Span::raw(" · "));
+                }
             }
             spans.push(Span::styled(t.text.clone(), text_style(t)));
             Line::from(spans)
@@ -4966,20 +5066,22 @@ fn spawn_outages(outx: mpsc::UnboundedSender<OutageMsg>) {
 async fn main() -> Result<()> {
     let mut a = args()?;
     // Live or hazard data on the map: the disclaimer shows with the credits.
-    let live_data = a.adsb.is_some()
-        || a.ais
-        || a.sats.is_some()
-        || a.sondes
-        || a.nasa.is_some()
-        || a.radar
-        || a.alerts
-        || a.outages
-        || a.fires
-        || a.floods
-        || a.tfrs
-        || a.traffic
-        || a.closures
-        || !a.plugins.is_empty();
+    let live_data = |a: &Args| {
+        a.adsb.is_some()
+            || a.ais
+            || a.sats.is_some()
+            || a.sondes
+            || a.nasa.is_some()
+            || a.radar
+            || a.alerts
+            || a.outages
+            || a.fires
+            || a.floods
+            || a.tfrs
+            || a.traffic
+            || a.closures
+            || !a.plugins.is_empty()
+    };
     // Road closures over rendered roads: Esri's Dark Gray Canvas underneath (quiet greys,
     // made for overlays, no labels of its own), with mapterm's road and place names on top;
     // unless another map was asked for.
@@ -5980,49 +6082,12 @@ async fn main() -> Result<()> {
     // F: the features listed: name, the bounds to fit (west, south, east, north; None: stay),
     // and for a plugin's, which one and what to show of it.
     let mut feature_list: Vec<FeatureRow> = Vec::new();
-    for (i, spec) in a.plugins.iter().enumerate() {
-        let (name, layer) = match spec.split_once(':') {
-            Some((n, l)) => (n.to_string(), Some(l.to_string())),
-            None => (spec.clone(), None),
-        };
-        let id = format!("plugin-{i}");
-        map.add_source(&id, empty_source()?)?;
-        let color = mapterm::geojson::PALETTE[(a.geojson.len() + i) % mapterm::geojson::PALETTE.len()];
-        let before = under(&map, MOVING);
-        // Where the terminal shows images, its lines and outlines are smooth image lines
-        // (the braille ones hidden); points and names stay text.
-        let tiles = if mapterm::kitty::supported() {
-            let t = Arc::new(mapterm::areas::AreaTiles::default());
-            let src = mapterm::areas::tile_source_to(t.clone(), &format!("{id}-lines"), "", 18)?;
-            map.add_source(format!("{id}-tiles"), MapSource::raster(src))?;
-            map.add_layers(vec![StyleLayer::raster(format!("{id}-tiles"), format!("{id}-tiles"))], before.as_deref())?;
-            Some(t)
-        } else {
-            None
-        };
-        map.add_layers(mapterm::geojson::overlay_layers(&id, color, true), before.as_deref())?;
-        if tiles.is_some() {
-            map.set_visibility(&format!("{id}-line"), false)?;
-            map.set_visibility(&format!("{id}-fill"), false)?;
-        }
-        plugin_tiles.push(tiles);
-        plugin_colors.push(color);
-        plugin_docs.push(None);
-        plugin_show.push(Show::All);
-        plugin_single.push(false);
-        plugin_variants.push(Vec::new());
-        plugin_variant.push(None);
-        plugin_titles.push(name.clone());
-        plugin_progs.push(plugin_program(&name).unwrap_or_default());
-        plugin_views.push(Vec::new());
-        plugin_layer_titles.push(String::new());
-        let (sendtx, sendrx) = mpsc::unbounded_channel();
-        plugin_send.push(sendtx);
-        plugin_legends.push(None);
-        plugin_status.push(None);
-        plugin_health.push(mapterm::sources::Status::default());
-        spawn_plugin(i, name, layer, plugtx.clone(), sendrx);
-    }
+    // The plugins to start: those asked for at launch, then any picked in L; and those
+    // installed, as of when L was opened.
+    let mut plugin_start: Vec<String> = a.plugins.clone();
+    let mut plugins_installed: Vec<String> = Vec::new();
+    // Which draw their polygons as shaded areas (their --describe says).
+    let mut plugin_areas: Vec<bool> = Vec::new();
     // --census: the key (optional: without it, the place and outline only), the place
     // clicked and its profiles (or why not), and the lookups' answers.
     let mut census_key = mapterm::raster::find_key(a.census_key_cmd.as_deref(), &["CENSUS_API_KEY"]).ok().flatten();
@@ -7170,7 +7235,7 @@ async fn main() -> Result<()> {
                                 _ => None,
                             }
                         };
-                        draw_switcher(f, map_area, sw, &bases, base_at, loading, labels, vector, &ov, &live_state, &data_on, show_legend, &source)
+                        draw_switcher(f, map_area, sw, &bases, base_at, loading, labels, vector, &ov, &live_state, &data_on, legend.len(), show_legend, &source)
                     }
                     None => (Rect::default(), Vec::new()),
                 };
@@ -7194,7 +7259,7 @@ async fn main() -> Result<()> {
                 }
                 let mut credit_items = if credits.is_empty() { vec![basemap_name.clone()] } else { credits };
                 // With a live or hazard layer on, mapterm's disclaimer after the credits.
-                if live_data {
+                if live_data(&a) || adsb_feed.is_some() {
                     credit_items.push(DISCLAIMER.to_string());
                 }
                 let credits = credit_items.join(" · ");
@@ -8034,6 +8099,46 @@ async fn main() -> Result<()> {
                 }
             }
 
+            // Plugins to start: at launch, or picked in L.
+            for spec in std::mem::take(&mut plugin_start) {
+                let (name, layer) = match spec.split_once(':') {
+                    Some((n, l)) => (n.to_string(), Some(l.to_string())),
+                    None => (spec.clone(), None),
+                };
+                let i = plugin_docs.len();
+                let color = mapterm::geojson::PALETTE[(a.geojson.len() + i) % mapterm::geojson::PALETTE.len()];
+                let tiles = add_plugin(&mut map, i, color)?;
+                // What the toggles (n, v) leave as it is now.
+                base.extend(base_visibility(&map).into_iter().filter(|(l, _)| l.starts_with(&format!("plugin-{i}-"))));
+                if tiles.is_some() && !kitty {
+                    kitty = true;
+                    map.raster_mode = RasterMode::Kitty { cell_px: cpx };
+                    kstate.shm = shm;
+                }
+                plugin_tiles.push(tiles);
+                plugin_colors.push(color);
+                plugin_docs.push(None);
+                plugin_show.push(Show::All);
+                plugin_single.push(false);
+                plugin_variants.push(Vec::new());
+                plugin_variant.push(None);
+                plugin_titles.push(name.clone());
+                plugin_progs.push(plugin_program(&name).unwrap_or_default());
+                plugin_views.push(Vec::new());
+                plugin_layer_titles.push(String::new());
+                let (sendtx, sendrx) = mpsc::unbounded_channel();
+                plugin_send.push(sendtx);
+                plugin_legends.push(None);
+                plugin_status.push(None);
+                plugin_health.push(mapterm::sources::Status::default());
+                plugin_areas.push(false);
+                spawn_plugin(i, name, layer, plugtx.clone(), sendrx);
+            }
+            // L and D keep up with the plugins started, and the titles they give.
+            if let Some(sw) = switcher.as_mut().filter(|s| matches!(s.kind, mapterm::basemaps::Picker::Layers | mapterm::basemaps::Picker::Sources)) {
+                let installed = if sw.kind == mapterm::basemaps::Picker::Layers { plugins_running(&plugins_installed, &plugin_progs) } else { Vec::new() };
+                sw.update(legend.iter().map(|(id, _)| id).chain(&plugin_titles).cloned().collect(), installed);
+            }
             // A session opened in place: the view, then the rest as switcher picks.
             if let Some(sn) = session_open.take() {
                 use mapterm::basemaps::{OVERLAYS, Row};
@@ -8100,7 +8205,7 @@ async fn main() -> Result<()> {
                                     }
                                     _ => None,
                                 };
-                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas) {
                                     note = Some((Instant::now(), format!("{e:#}")));
                                 }
                             }
@@ -8120,6 +8225,15 @@ async fn main() -> Result<()> {
                         }
                     }
                     Row::Legends => show_legend = !show_legend,
+                    // A plugin installed: started as --plugin would, and in sessions saved from here.
+                    Row::Plugin(i) => {
+                        if let Some(name) = plugins_installed.get(i).filter(|n| !a.plugins.contains(n)) {
+                            a.plugins.push(name.clone());
+                            a.kept.extend(["--plugin".to_string(), name.clone()]);
+                            plugin_start.push(name.clone());
+                            note = Some((Instant::now(), format!("starting {name}…")));
+                        }
+                    }
                     Row::Data(i) if i >= legend.len() => {
                         let p = i - legend.len();
                         let id = format!("plugin-{p}");
@@ -8223,7 +8337,7 @@ async fn main() -> Result<()> {
                                 }
                                 "alerts" => {
                                     a.alerts = true;
-                                    let before = under(&map, OVER_AREAS);
+                                    let before = over_areas(&map);
                                     add_alerts(&mut map, before.as_deref())?;
                                     if let Some(rx) = nzreq_rx.take() {
                                         spawn_alerts(natx.clone(), rx, nztx.clone());
@@ -8231,7 +8345,7 @@ async fn main() -> Result<()> {
                                 }
                                 "fires" => {
                                     a.fires = true;
-                                    let below = under(&map, OVER_AREAS);
+                                    let below = over_areas(&map);
                                     add_fire_areas(&mut map, below.as_deref())?;
                                     let before = under(&map, MOVING);
                                     add_points(&mut map, FIRES, mapterm::fires::CREDIT, mapterm::fires::layer(FIRES, FIRES), before.as_deref())?;
@@ -8244,7 +8358,7 @@ async fn main() -> Result<()> {
                                 }
                                 "tfrs" => {
                                     a.tfrs = true;
-                                    let before = under(&map, OVER_AREAS);
+                                    let before = over_areas(&map);
                                     add_tfrs(&mut map, before.as_deref())?;
                                     spawn_tfrs(ttx.clone());
                                 }
@@ -8296,7 +8410,7 @@ async fn main() -> Result<()> {
                                 }
                                 "outages" => {
                                     a.outages = true;
-                                    let before = under(&map, OVER_AREAS);
+                                    let before = over_areas(&map);
                                     add_outages(&mut map, before.as_deref())?;
                                     spawn_outages(outx.clone());
                                 }
@@ -8880,16 +8994,16 @@ async fn main() -> Result<()> {
                                         for w in warnings {
                                             dlog(|| format!("plugin {}: style: {w}", i + 1));
                                         }
-                                        let old: Vec<String> = map.layer_ids().into_iter().filter(|l| l.starts_with(&format!("{id}-"))).map(str::to_string).collect();
-                                        map.remove_layers(&old.iter().map(String::as_str).collect::<Vec<_>>());
-                                        plugin_tiles[i] = None;
-                                        let before = under(&map, MOVING);
-                                        if let Err(e) = map.add_layers(layers, before.as_deref()) {
+                                        plugin_areas[i] = info.areas;
+                                        if !info.areas {
+                                            plugin_tiles[i] = None;
+                                        }
+                                        if let Err(e) = restyle_plugin(&mut map, i, layers, info.areas) {
                                             note = Some((Instant::now(), format!("{}: style: {e:#}", info.title)));
                                         }
                                         // Turned off before it said how it looks: these stay off.
                                         if data_off.contains_key(&id) {
-                                            let saved = hide_sources(&mut map, &[id.as_str()]);
+                                            let saved = hide_sources(&mut map, &[id.as_str(), &format!("{id}-tiles")]);
                                             data_off.insert(id.clone(), saved);
                                         }
                                     }
@@ -8916,7 +9030,7 @@ async fn main() -> Result<()> {
                             if let Some(d) = plugin_docs.get_mut(i) {
                                 *d = Some(doc);
                             }
-                            if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                            if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas) {
                                 note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str))));
                             }
                         }
@@ -8932,7 +9046,7 @@ async fn main() -> Result<()> {
                             FromPlugin::Data(doc) => {
                                 plugin_health[i].ok(unix_now(), doc["features"].as_array().map(Vec::len));
                                 plugin_docs[i] = Some(doc);
-                                if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas) {
                                     note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i])));
                                 }
                             }
@@ -9777,7 +9891,9 @@ async fn main() -> Result<()> {
                                         let listed: Vec<usize> = (0..mapterm::basemaps::LIVE.len())
                                             .filter(|i| live_running.contains(i) || STARTABLE.iter().any(|(k, _)| *k == mapterm::basemaps::LIVE[*i].key))
                                             .collect();
-                                        switcher = Some(mapterm::basemaps::Switcher::layers(&listed, data));
+                                        plugins_installed = std::env::var_os("PATH").map(|p| mapterm::plugin::installed(&p)).unwrap_or_default();
+                                        let plugins = plugins_running(&plugins_installed, &plugin_progs);
+                                        switcher = Some(mapterm::basemaps::Switcher::layers(&listed, data, plugins));
                                     }
                                     KeyCode::Char('p') if !sats.is_empty() || !aircraft.is_empty() || !fleet.is_empty() => {
                                         finder = Some(Finder { query: String::new(), sel: 0, hits: find("", &sats, &sats_hidden, &sat_filter, &aircraft, &fleet) });
@@ -10010,7 +10126,7 @@ async fn main() -> Result<()> {
                                                 };
                                                 let (group, name, b) = list[next].clone();
                                                 plugin_show[p] = Show::Group(group);
-                                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas) {
                                                     note = Some((Instant::now(), format!("{e:#}")));
                                                 } else {
                                                     note = None;
@@ -10053,7 +10169,7 @@ async fn main() -> Result<()> {
                                                 let list = plugin_docs[p].as_ref().map(plugin_groups).unwrap_or_default();
                                                 plugin_badge = list.iter().position(|(x, ..)| x == g).map(|k| badge(&list[k].1, k + 1, list.len(), Some(&next)));
                                             }
-                                            match show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                            match show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas) {
                                                 Ok(()) => {
                                                     let colors: Vec<String> = next.split('+').map(|v| format!("{v} {}", variant_color_name(&plugin_variants[p], v))).collect();
                                                     note = Some((Instant::now(), format!("track: {}", colors.join(" · "))));
@@ -10409,6 +10525,14 @@ async fn main() -> Result<()> {
                                         selected_site = None;
                                         // Layers turned off in L don't catch clicks.
                                         let off = |k: &str| live_off.contains_key(k);
+                                        // The plugin feature there (a balloon flight's path or end, a fire).
+                                        let shown: Vec<Show> = plugin_show
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(p, s)| if data_off.contains_key(&format!("plugin-{p}")) { Show::None } else { s.clone() })
+                                            .collect();
+                                        let plugin_hit =
+                                            plugin_near(&plugin_docs, &shown, &plugin_variant, &plugin_titles, &vp, dot, 6.0, &plugin_areas, (k.lon, k.lat));
                                         if let Some(hex) = aircraft.nearest(unix_now() - adsb_delay, &vp, dot, 6.0).filter(|_| !off("aircraft")) {
                                             if selected.as_deref() != Some(hex.as_str()) {
                                                 follow = false;
@@ -10478,6 +10602,10 @@ async fn main() -> Result<()> {
                                             (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_fire, selected_tfr) =
                                                 (None, None, None, None, None, None, None, None);
                                             follow = false;
+                                        } else if plugin_hit.is_some() {
+                                            // Over the alerts and outages, which cover whole counties.
+                                            (selected_alert, selected_outage, selected_closure, selected_gauge, selected_fire, selected_tfr) = (None, None, None, None, None, None);
+                                            (selected, selected_ship, selected_sat, selected_balloon) = (None, None, None, None);
                                         } else if a.alerts || a.outages || a.tfrs {
                                             selected_closure = None;
                                             selected_fire = None;
@@ -10542,14 +10670,8 @@ async fn main() -> Result<()> {
                                             || selected_tfr.is_some()
                                             || selected_closure.is_some()
                                             || selected_site.is_some();
-                                        // A plugin's feature drawn there (a balloon flight's path or end).
-                                        // Those turned off in L don't catch clicks.
-                                        let shown: Vec<Show> = plugin_show
-                                            .iter()
-                                            .enumerate()
-                                            .map(|(p, s)| if data_off.contains_key(&format!("plugin-{p}")) { Show::None } else { s.clone() })
-                                            .collect();
-                                        let hit = if picked { None } else { plugin_near(&plugin_docs, &shown, &plugin_variant, &plugin_titles, &vp, dot, 6.0) };
+                                        // A plugin's feature drawn there, where none of those is.
+                                        let hit = plugin_hit.filter(|_| !picked);
                                         (plugin_picked, selected_plugin) = match hit {
                                             Some((i, h)) => (Some((i, feature_id(&h.1))), Some(h)),
                                             None => (None, None),

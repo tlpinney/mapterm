@@ -67,6 +67,49 @@ impl Shape {
     }
 }
 
+/// Whether (lon, lat) is inside a GeoJSON Polygon or MultiPolygon (even-odd over all rings).
+pub fn contains(g: &Value, lon: f64, lat: f64) -> bool {
+    let polys: Vec<&Value> = match g["type"].as_str() {
+        Some("Polygon") => vec![&g["coordinates"]],
+        Some("MultiPolygon") => g["coordinates"].as_array().map(|a| a.iter().collect()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    polys.into_iter().any(|p| {
+        let mut inside = false;
+        for ring in p.as_array().into_iter().flatten() {
+            let pts: Vec<(f64, f64)> = ring.as_array().into_iter().flatten().filter_map(|c| Some((c[0].as_f64()?, c[1].as_f64()?))).collect();
+            for i in 0..pts.len() {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                if (a.1 > lat) != (b.1 > lat) && lon < a.0 + (lat - a.1) / (b.1 - a.1) * (b.0 - a.0) {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    })
+}
+
+/// A rough size of a geometry: its bounding box's area in square degrees.
+pub fn extent(g: &Value) -> f64 {
+    let mut b = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    let mut walk = |c: &Value| {
+        fn go(c: &Value, b: &mut (f64, f64, f64, f64)) {
+            match c.as_array() {
+                Some(a) if a.first().is_some_and(Value::is_number) => {
+                    if let (Some(x), Some(y)) = (a[0].as_f64(), a.get(1).and_then(Value::as_f64)) {
+                        *b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                    }
+                }
+                Some(a) => a.iter().for_each(|x| go(x, b)),
+                None => {}
+            }
+        }
+        go(c, &mut b);
+    };
+    walk(&g["coordinates"]);
+    if b.0 > b.2 { 0.0 } else { (b.2 - b.0) * (b.3 - b.1) }
+}
+
 /// A shape ready to draw, with its bounds.
 struct Area {
     shape: Shape,
