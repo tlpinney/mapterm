@@ -4118,7 +4118,7 @@ fn spawn_view(prog: String, key: ViewKey, tx: mpsc::UnboundedSender<ViewDone>) {
             args.extend(["--from", from.as_str(), "--to", to.as_str()]);
         }
         let r = async {
-            let o = tokio::process::Command::new(&prog)
+            let o = plugin_command(&prog)
                 .args(&args)
                 .stdin(std::process::Stdio::null())
                 .kill_on_drop(true)
@@ -4529,13 +4529,21 @@ fn plugin_program(name: &str) -> Result<String> {
     Ok(format!("mapterm-{name}"))
 }
 
+/// Plugin program `prog`, told to use the proxy mapterm does (`--proxy` covers everything).
+fn plugin_command(prog: &str) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new(prog);
+    if let Some(p) = mapterm::proxy::get() {
+        c.envs(p.env());
+    }
+    c
+}
+
 /// Run plugin program `prog` with `args` and return what it prints (its stderr to the log).
 async fn run_plugin(prog: &str, args: &[&str], i: usize) -> Result<Vec<u8>> {
-    let out =
-        tokio::process::Command::new(prog).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output().await.map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => anyhow::anyhow!("{prog} isn't installed (not on the PATH)"),
-            _ => anyhow::Error::new(e).context(format!("running {prog}")),
-        })?;
+    let out = plugin_command(prog).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output().await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => anyhow::anyhow!("{prog} isn't installed (not on the PATH)"),
+        _ => anyhow::Error::new(e).context(format!("running {prog}")),
+    })?;
     for l in String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.trim().is_empty()) {
         dlog(|| format!("plugin {}: {l}", i + 1));
     }
@@ -4611,7 +4619,7 @@ fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::Unbound
 /// stops (Err).
 async fn serve_plugin(prog: &str, args: &[&str], i: usize, tx: &mpsc::UnboundedSender<PluginEvent>, rx: &mut mpsc::UnboundedReceiver<ToPlugin>) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let mut child = tokio::process::Command::new(prog)
+    let mut child = plugin_command(prog)
         .arg("serve")
         .args(args)
         .stdin(std::process::Stdio::piped())
@@ -4655,6 +4663,12 @@ async fn serve_plugin(prog: &str, args: &[&str], i: usize, tx: &mpsc::UnboundedS
     }
 }
 
+/// How many characters a plugin's panel has a line, on a map `width` wide: the panel's 52 (at
+/// most half the map) without its border and margins.
+fn plugin_panel_width(width: u16) -> usize {
+    52.min(width / 2).saturating_sub(3) as usize
+}
+
 /// The panel a plugin sent for the feature selected.
 fn draw_plugin_panel(f: &mut ratatui::Frame, area: Rect, p: &mapterm::plugin::Panel) {
     use ratatui::widgets::{Borders, Wrap};
@@ -4683,6 +4697,7 @@ fn draw_plugin_panel(f: &mut ratatui::Frame, area: Rect, p: &mapterm::plugin::Pa
                 }
             }
             spans.push(Span::styled(t.text.clone(), text_style(t)));
+            spans.extend(t.more.iter().map(|m| Span::styled(m.text.clone(), text_style(m))));
             Line::from(spans)
         })
         .collect();
@@ -5743,7 +5758,7 @@ async fn main() -> Result<()> {
     // To each plugin's `serve`; what each says its colors mean and has for the status line;
     // the view they were last told, and since when it has stood still.
     let mut plugin_send: Vec<mpsc::UnboundedSender<ToPlugin>> = Vec::new();
-    let mut plugin_legends: Vec<Option<mapterm::legend::Legend>> = Vec::new();
+    let mut plugin_legends: Vec<Vec<mapterm::legend::Legend>> = Vec::new();
     let mut plugin_status: Vec<Option<mapterm::plugin::TextLine>> = Vec::new();
     let mut plugin_health: Vec<mapterm::sources::Status> = Vec::new();
     let mut plugin_view: Option<ToPlugin> = None;
@@ -6419,7 +6434,7 @@ async fn main() -> Result<()> {
                         let all: Vec<mapterm::closures::Closure> = closures.values().flatten().cloned().collect();
                         legends.push(mapterm::closures::legend(&all, unix_now()));
                     }
-                    legends.extend(plugin_legends.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).filter_map(|(_, l)| l.clone()));
+                    legends.extend(plugin_legends.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).flat_map(|(_, l)| l.clone()));
                     let mut room = m;
                     for l in &legends {
                         let r = l.rect(room, mapterm::legend::Corner::BottomLeft);
@@ -7375,12 +7390,13 @@ async fn main() -> Result<()> {
             // The serving plugins: what's selected, and the area in view once it's still.
             if !plugin_send.is_empty() {
                 let want = plugin_picked.clone().filter(|(_, id)| selected_plugin.is_some() && !id.is_empty());
+                let width = plugin_panel_width(map_area.width);
                 if want != plugin_told {
                     if let Some((i, _)) = plugin_told.as_ref().filter(|t| want.as_ref().is_none_or(|w| w.0 != t.0)) {
-                        let _ = plugin_send[*i].send(ToPlugin::Select(None));
+                        let _ = plugin_send[*i].send(ToPlugin::Select(None, width));
                     }
                     if let Some((i, id)) = &want {
-                        let _ = plugin_send[*i].send(ToPlugin::Select(Some(id.clone())));
+                        let _ = plugin_send[*i].send(ToPlugin::Select(Some(id.clone()), width));
                     }
                     plugin_told = want;
                     plugin_panel = None;
@@ -7705,7 +7721,7 @@ async fn main() -> Result<()> {
                 plugin_layer_titles.push(String::new());
                 let (sendtx, sendrx) = mpsc::unbounded_channel();
                 plugin_send.push(sendtx);
-                plugin_legends.push(None);
+                plugin_legends.push(Vec::new());
                 plugin_status.push(None);
                 plugin_health.push(mapterm::sources::Status::default());
                 plugin_areas.push(false);
@@ -8531,7 +8547,7 @@ async fn main() -> Result<()> {
                                 let _ = plugin_send[i].send(v.clone());
                             }
                             if let Some((_, id)) = plugin_told.as_ref().filter(|t| t.0 == i) {
-                                let _ = plugin_send[i].send(ToPlugin::Select(Some(id.clone())));
+                                let _ = plugin_send[i].send(ToPlugin::Select(Some(id.clone()), plugin_panel_width(map_area.width)));
                             }
                         }
                         PluginEvent::Said(i, said) => match said {
@@ -8542,7 +8558,7 @@ async fn main() -> Result<()> {
                                     note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i])));
                                 }
                             }
-                            FromPlugin::Legend(l) => plugin_legends[i] = Some(l),
+                            FromPlugin::Legends(l) => plugin_legends[i] = l,
                             FromPlugin::Status(t) => plugin_status[i] = Some(t),
                             FromPlugin::Panel(p) => plugin_panel = Some((i, p)),
                             FromPlugin::Error(e) => {

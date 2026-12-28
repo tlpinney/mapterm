@@ -73,6 +73,16 @@ impl Proxy {
         redact(self.url.as_str())
     }
 
+    /// The environment that has another program (a plugin) use it too: `MAPTERM_PROXY`, and
+    /// the variables most programs read, local addresses excepted.
+    pub fn env(&self) -> Vec<(&'static str, String)> {
+        let url = self.url.as_str().trim_end_matches('/');
+        let mut v: Vec<(&str, String)> =
+            ["MAPTERM_PROXY", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"].map(|k| (k, url.to_string())).into();
+        v.extend(["NO_PROXY", "no_proxy"].map(|k| (k, "localhost,127.0.0.1,::1".to_string())));
+        v
+    }
+
     /// The same proxy for reqwest, local addresses excepted.
     fn for_reqwest(&self) -> Result<reqwest::Proxy> {
         Ok(reqwest::Proxy::all(self.url.as_str())?.no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,::1")))
@@ -292,6 +302,14 @@ fn redact(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passed_on_to_plugins() {
+        let env = Proxy::parse("socks5h://user:p%40ss@host:1080").unwrap().env();
+        let get = |k: &str| env.iter().find(|e| e.0 == k).map(|e| e.1.as_str());
+        assert_eq!(get("MAPTERM_PROXY"), Some("socks5h://user:p%40ss@host:1080"));
+        assert_eq!((get("https_proxy"), get("NO_PROXY")), (get("MAPTERM_PROXY"), Some("localhost,127.0.0.1,::1")));
+    }
     use tokio::net::TcpListener;
 
     #[test]

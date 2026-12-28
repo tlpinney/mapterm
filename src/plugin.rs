@@ -18,8 +18,9 @@ use crate::legend::Legend;
 pub enum ToPlugin {
     /// The area on screen: west, south, east, north, and the zoom.
     View((f64, f64, f64, f64), f64),
-    /// The feature clicked (its id), or None once it's let go.
-    Select(Option<String>),
+    /// The feature clicked (its id), or None once it's let go; and how many characters wide
+    /// its panel is.
+    Select(Option<String>, usize),
 }
 
 impl ToPlugin {
@@ -27,7 +28,7 @@ impl ToPlugin {
     pub fn line(&self) -> String {
         let v = match self {
             ToPlugin::View((w, s, e, n), z) => json!({"type": "view", "west": w, "south": s, "east": e, "north": n, "zoom": z}),
-            ToPlugin::Select(id) => json!({"type": "select", "id": id}),
+            ToPlugin::Select(id, width) => json!({"type": "select", "id": id, "width": width}),
         };
         format!("{v}\n")
     }
@@ -38,8 +39,8 @@ impl ToPlugin {
 pub enum FromPlugin {
     /// The whole layer (a FeatureCollection), in place of the last.
     Data(Json),
-    /// What its colors and symbols mean.
-    Legend(Legend),
+    /// What its colors and symbols mean, in place of the last ones.
+    Legends(Vec<Legend>),
     /// A few words for the status line.
     Status(TextLine),
     /// About the feature selected.
@@ -76,6 +77,8 @@ pub struct TextLine {
     pub bold: bool,
     /// Dim.
     pub dim: bool,
+    /// More on the same line, each with its own look.
+    pub more: Vec<TextLine>,
 }
 
 /// Text from another program: no control characters (they'd reach the terminal), and no
@@ -91,8 +94,15 @@ fn color(v: &Json) -> Option<Color> {
 }
 
 impl TextLine {
+    /// A piece of a line: just text and its look.
+    fn piece(v: &Json) -> TextLine {
+        TextLine { text: text(&v["text"], 2000), color: color(&v["color"]), bold: v["bold"] == true, dim: v["dim"] == true, ..TextLine::default() }
+    }
+
     fn parse(v: &Json) -> TextLine {
         TextLine {
+            // One deep: a piece has no pieces.
+            more: v["more"].as_array().into_iter().flatten().take(20).map(TextLine::piece).collect(),
             key: v["key"].as_str().map(|_| text(&v["key"], 40)),
             text: text(&v["text"], 2000),
             time: v["time"].as_f64(),
@@ -115,10 +125,18 @@ impl FromPlugin {
                 fc["features"].as_array().context("data: not a FeatureCollection")?;
                 FromPlugin::Data(fc)
             }
-            "legend" => FromPlugin::Legend(list(&v["entries"]).iter().take(40).fold(Legend::new(text(&v["title"], 60)), |l, e| {
-                let count = e["count"].as_u64().map(|n| n as usize);
-                l.entry(text(&e["glyph"], 8), color(&e["color"]).unwrap_or(Color::Gray), text(&e["label"], 60), count)
-            })),
+            "legends" => FromPlugin::Legends(
+                list(&v["legends"])
+                    .iter()
+                    .take(8)
+                    .map(|l| {
+                        list(&l["entries"]).iter().take(40).fold(Legend::new(text(&l["title"], 60)), |l, e| {
+                            let count = e["count"].as_u64().map(|n| n as usize);
+                            l.entry(text(&e["glyph"], 8), color(&e["color"]).unwrap_or(Color::Gray), text(&e["label"], 60), count)
+                        })
+                    })
+                    .collect(),
+            ),
             "status" => FromPlugin::Status(TextLine::parse(&v)),
             "panel" => FromPlugin::Panel(Panel {
                 id: text(&v["id"], 200),
@@ -209,7 +227,7 @@ mod tests {
 
     #[test]
     fn says() {
-        assert_eq!(ToPlugin::Select(None).line(), "{\"id\":null,\"type\":\"select\"}\n");
+        assert_eq!(ToPlugin::Select(None, 48).line(), "{\"id\":null,\"type\":\"select\",\"width\":48}\n");
         let v: Json = serde_json::from_str(&ToPlugin::View((-78.0, 38.0, -76.0, 39.0), 9.5).line()).unwrap();
         assert_eq!((v["type"].as_str(), v["west"].as_f64(), v["zoom"].as_f64()), (Some("view"), Some(-78.0), Some(9.5)));
     }
@@ -221,18 +239,21 @@ mod tests {
         assert!(p(r#"{"type":"data","features":{"error":{"code":500}}}"#).is_err(), "an error body isn't an empty layer");
         assert_eq!(p(r#"{"type":"frames"}"#).unwrap(), None, "from a newer plugin");
         assert!(p("hello").is_err());
-        let Ok(Some(FromPlugin::Legend(l))) =
-            p(r##"{"type":"legend","title":"by age","entries":[{"glyph":"●","color":"#ff453a","label":"past hour","count":3}]}"##)
-        else {
-            panic!("a legend")
+        let Ok(Some(FromPlugin::Legends(l))) = p(
+            r##"{"type":"legends","legends":[{"title":"by age","entries":[{"glyph":"●","color":"#ff453a","label":"past hour","count":3}]},{"title":"by size"}]}"##,
+        ) else {
+            panic!("legends")
         };
+        assert_eq!(l.len(), 2);
+        let l = &l[0];
         assert_eq!((l.entries[0].color, l.entries[0].count), (Color::Rgb(0xff, 0x45, 0x3a), Some(3)));
-        let Ok(Some(FromPlugin::Panel(p))) =
-            p("{\"type\":\"panel\",\"id\":\"a\",\"title\":\"t\",\"lines\":[{\"text\":\"\\u001b[2Jhi\",\"bold\":true},{\"key\":\"when\",\"time\":5}]}")
-        else {
+        let Ok(Some(FromPlugin::Panel(p))) = p(
+            "{\"type\":\"panel\",\"id\":\"a\",\"title\":\"t\",\"lines\":[{\"text\":\"\\u001b[2Jhi\",\"bold\":true,\"more\":[{\"text\":\"▁▂\",\"color\":\"#4fa3ff\"}]},{\"key\":\"when\",\"time\":5}]}",
+        ) else {
             panic!("a panel")
         };
         assert_eq!((p.lines[0].text.as_str(), p.lines[0].bold), ("[2Jhi", true), "no escape sequences reach the terminal");
+        assert_eq!((p.lines[0].more[0].text.as_str(), p.lines[0].more[0].color), ("▁▂", Some(Color::Rgb(0x4f, 0xa3, 0xff))));
         assert_eq!((p.lines[1].key.as_deref(), p.lines[1].time), (Some("when"), Some(5.0)));
     }
 
