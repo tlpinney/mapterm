@@ -48,6 +48,8 @@ pub enum FromPlugin {
     Data(Json),
     /// What its colors and symbols mean, in place of the last ones.
     Legends(Vec<Legend>),
+    /// Pictures at different times, in place of the last ones.
+    Frames(crate::frames::Frames),
     /// A few words for the status line.
     Status(TextLine),
     /// About the feature selected.
@@ -90,11 +92,11 @@ pub struct TextLine {
 
 /// Text from another program: no control characters (they'd reach the terminal), and no
 /// longer than `max`.
-fn text(v: &Json, max: usize) -> String {
+pub(crate) fn text(v: &Json, max: usize) -> String {
     v.as_str().map(|s| s.chars().filter(|c| !c.is_control()).take(max).collect()).unwrap_or_default()
 }
 
-fn color(v: &Json) -> Option<Color> {
+pub(crate) fn color(v: &Json) -> Option<Color> {
     let s = v.as_str()?.strip_prefix('#').filter(|s| s.len() == 6 && s.is_ascii())?;
     let n = u32::from_str_radix(s, 16).ok()?;
     Some(Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
@@ -106,7 +108,7 @@ impl TextLine {
         TextLine { text: text(&v["text"], 2000), color: color(&v["color"]), bold: v["bold"] == true, dim: v["dim"] == true, ..TextLine::default() }
     }
 
-    fn parse(v: &Json) -> TextLine {
+    pub(crate) fn parse(v: &Json) -> TextLine {
         TextLine {
             // One deep: a piece has no pieces.
             more: v["more"].as_array().into_iter().flatten().take(20).map(TextLine::piece).collect(),
@@ -144,6 +146,7 @@ impl FromPlugin {
                     })
                     .collect(),
             ),
+            "frames" => FromPlugin::Frames(crate::frames::Frames::parse(&v)?),
             "status" => FromPlugin::Status(TextLine::parse(&v)),
             "panel" => FromPlugin::Panel(Panel {
                 id: text(&v["id"], 200),
@@ -215,6 +218,13 @@ pub fn area_shapes(features: &[Json]) -> Vec<crate::areas::Shape> {
         .collect()
 }
 
+/// Whether a feature is in force at `t` (Unix seconds): between its `from` and `to`, where it
+/// has them.
+pub fn in_force(f: &Json, t: f64) -> bool {
+    let p = &f["properties"];
+    p["from"].as_f64().is_none_or(|from| t >= from) && p["to"].as_f64().is_none_or(|to| t < to)
+}
+
 /// The map layers a plugin's `style` asks for (MapLibre style layers), drawing source
 /// `source`: ids prefixed with it, so plugins can't clash with the map or each other. With
 /// what couldn't be used, for the log.
@@ -251,7 +261,7 @@ mod tests {
         let p = |s: &str| FromPlugin::parse(s);
         assert!(matches!(p(r#"{"type":"data","features":{"type":"FeatureCollection","features":[]}}"#), Ok(Some(FromPlugin::Data(_)))));
         assert!(p(r#"{"type":"data","features":{"error":{"code":500}}}"#).is_err(), "an error body isn't an empty layer");
-        assert_eq!(p(r#"{"type":"frames"}"#).unwrap(), None, "from a newer plugin");
+        assert_eq!(p(r#"{"type":"tilt"}"#).unwrap(), None, "from a newer plugin");
         assert!(p("hello").is_err());
         let Ok(Some(FromPlugin::Legends(l))) = p(
             r##"{"type":"legends","legends":[{"title":"by age","entries":[{"glyph":"●","color":"#ff453a","label":"past hour","count":3}]},{"title":"by size"}]}"##,
@@ -302,6 +312,13 @@ mod tests {
         let tiles = crate::areas::AreaTiles::default();
         tiles.set(s);
         assert!(tiles.draw(0, 0, 0, 256).is_some());
+    }
+
+    #[test]
+    fn features_in_force() {
+        let f = json!({"properties": {"from": 100, "to": 200}});
+        assert!(!in_force(&f, 99.0) && in_force(&f, 100.0) && !in_force(&f, 200.0));
+        assert!(in_force(&json!({"properties": {"to": null}}), 1e12), "no end given");
     }
 
     #[test]

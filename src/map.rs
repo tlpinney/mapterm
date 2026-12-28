@@ -1294,6 +1294,11 @@ impl Map {
         self.prefetch = ids;
     }
 
+    /// What [`Map::set_prefetch`] last asked for.
+    pub fn prefetch(&self) -> &[String] {
+        &self.prefetch
+    }
+
     /// The tiles raster source `id` would draw this view with.
     pub fn raster_view_tiles(&self, id: &str, cam: &Camera, area: Rect) -> Vec<TileId> {
         let Some(MapSource::Raster(r)) = self.source(id) else { return Vec::new() };

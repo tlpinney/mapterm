@@ -1657,15 +1657,27 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect, on: HelpOn) {
     }
 }
 
-/// Whether the timeline shows: with radar that has scans (and isn't hidden), or alerts.
-fn timeline_on(layers: [&Option<mapterm::timelayer::TimeRaster>; 3], alerts: bool) -> bool {
-    alerts || layers.iter().any(|t| t.as_ref().is_some_and(|r| !r.is_off() && !r.frames().is_empty()))
+/// A plugin's pictures at different times: their layer, what the plugin said of them, and its
+/// request limit.
+struct Pictures {
+    raster: mapterm::timelayer::TimeRaster,
+    frames: mapterm::frames::Frames,
+    bucket: Bucket,
 }
 
 /// The time layer the playback keys step through: the first of `layers` (radar, image
 /// history, weather satellites) that's on and has frames.
-fn time_driver(layers: [&Option<mapterm::timelayer::TimeRaster>; 3]) -> Option<&mapterm::timelayer::TimeRaster> {
-    layers.into_iter().find_map(|t| t.as_ref().filter(|r| !r.is_off() && !r.frames().is_empty()))
+fn time_driver<'a>(layers: [&'a Option<mapterm::timelayer::TimeRaster>; 3], plugins: &'a [Option<Pictures>]) -> Option<&'a mapterm::timelayer::TimeRaster> {
+    let theirs = plugins.iter().flatten().map(|p| &p.raster);
+    layers.into_iter().flatten().chain(theirs).find(|r| !r.is_off() && !r.frames().is_empty())
+}
+
+/// The lowest layer drawn over pictures of the map at a time: plugins' own layers, alerts, the
+/// route, what moves (None: nothing is).
+fn over_pictures(map: &Map) -> Option<String> {
+    let first = under(map, OVER_AREAS);
+    let over = |id: &str| (id.starts_with("plugin-") && !id.contains("-frames@")) || id == ALERT_TILES || ALERT_LAYERS.contains(&id);
+    map.layer_ids().into_iter().find(|id| first.as_deref() == Some(*id) || over(id)).map(str::to_string)
 }
 
 /// mapterm's mark, as on mapterm.com: "mt" in braille (⠍⠞) and the name, "map" amber and
@@ -3316,6 +3328,7 @@ fn plugin_near(
     within: f64,
     areas: &[bool],
     at: (f64, f64),
+    time: Option<f64>,
 ) -> Option<(usize, PluginHit)> {
     // Rows are twice as tall as columns in dots: count them half.
     let d2 = |a: (f64, f64)| ((a.0 - dot.0).powi(2) + ((a.1 - dot.1) / 2.0).powi(2)).sqrt();
@@ -3329,7 +3342,8 @@ fn plugin_near(
     for (i, doc) in docs.iter().enumerate() {
         let Some(doc) = doc else { continue };
         for f in doc["features"].as_array().into_iter().flatten() {
-            if !plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref)) {
+            // Those with a priority are only picked by what they cover, below.
+            if !plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref)) || f["properties"]["priority"].is_number() {
                 continue;
             }
             // Every run of coordinates in the geometry: a line's segments, or points.
@@ -3372,14 +3386,16 @@ fn plugin_near(
         }
     }
     if best.is_none() {
-        let mut smallest = f64::MAX;
+        // The highest priority, then the smallest.
+        let mut first = (f64::MIN, f64::MAX);
         for (i, doc) in docs.iter().enumerate().filter(|(i, _)| areas.get(*i) == Some(&true)) {
             for f in doc.iter().flat_map(|d| d["features"].as_array()).flatten() {
                 let g = &f["geometry"];
-                if plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref)) && mapterm::areas::contains(g, at.0, at.1) {
-                    let size = mapterm::areas::extent(g);
-                    if size < smallest {
-                        smallest = size;
+                let shown = plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref)) && time.is_none_or(|t| mapterm::plugin::in_force(f, t));
+                if shown && mapterm::areas::contains(g, at.0, at.1) {
+                    let rank = (f["properties"]["priority"].as_f64().unwrap_or(f64::MAX), mapterm::areas::extent(g));
+                    if rank.0 > first.0 || (rank.0 == first.0 && rank.1 < first.1) {
+                        first = rank;
                         best = Some((0.0, i, (titles.get(i).cloned().unwrap_or_default(), f.clone(), None)));
                     }
                 }
@@ -3539,10 +3555,12 @@ fn show_plugin(
     tiles: &[Option<Arc<mapterm::areas::AreaTiles>>],
     colors: &[Color],
     areas: &[bool],
+    at: Option<f64>,
 ) -> Result<()> {
     let Some(Some(doc)) = docs.get(i) else { return Ok(()) };
     let keep = |f: &serde_json::Value| plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref));
-    let features: Vec<serde_json::Value> = doc["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
+    let now = |f: &serde_json::Value| !f["geometry"].is_null() && at.is_none_or(|t| mapterm::plugin::in_force(f, t));
+    let features: Vec<serde_json::Value> = doc["features"].as_array().into_iter().flatten().filter(|f| keep(f) && now(f)).cloned().collect();
     if let Some(Some(t)) = tiles.get(i).filter(|_| areas.get(i) == Some(&true)) {
         t.set(mapterm::plugin::area_shapes(&features));
         map.put_raster_tile(&format!("plugin-{i}-tiles"), None, true);
@@ -3918,6 +3936,8 @@ struct PluginInfo {
     lines: bool,
     /// The keys it can use, by the environment variables it reads them from.
     keys: Vec<String>,
+    /// The shown layer's features are in force from a time to a time.
+    timed: bool,
     /// It takes clicks on any spot.
     clicks: bool,
     /// Settled facts, not live data to be warned about.
@@ -3953,6 +3973,7 @@ impl PluginInfo {
             areas: shown.is_some_and(|l| l["areas"] == true),
             lines: shown.is_some_and(|l| l["geometry"] == "LineString"),
             keys: v["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect(),
+            timed: shown.is_some_and(|l| l["timed"] == true),
             clicks: v["clicks"] == true,
             reference: v["reference"] == true,
             steps: layers
@@ -5167,6 +5188,11 @@ async fn main() -> Result<()> {
     let mut plugin_spot: Option<(String, f64, f64)> = None;
     let mut plugin_spots = 0usize;
     let mut plugin_clicks: Vec<bool> = Vec::new();
+    // Which have features in force only some of the time; which were when last drawn (a hash
+    // of their ids), and how many.
+    let mut plugin_timed: Vec<bool> = Vec::new();
+    let mut plugin_force: Vec<(u64, usize)> = Vec::new();
+    let mut plugin_frames: Vec<Option<Pictures>> = Vec::new();
     // Which bring live data, for the disclaimer (known once they've said what they are).
     let mut plugin_live: Vec<bool> = Vec::new();
     // Each plugin's layers to step through (C), the one shown, and the one it started with.
@@ -5394,6 +5420,30 @@ async fn main() -> Result<()> {
                 };
                 r.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
             }
+            // Plugins' pictures, each for the clock's time.
+            let mut fetch: Vec<String> = map.prefetch().to_vec();
+            for p in plugin_frames.iter_mut().flatten() {
+                let ahead = match clock.is_playing() {
+                    true => p.frames.ahead.unwrap_or(p.frames.frames.len()),
+                    false if clock.is_live() => 0,
+                    false => 1,
+                };
+                p.raster.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
+                fetch.extend(map.prefetch().iter().cloned());
+            }
+            map.set_prefetch(fetch);
+            // And their features in force then: drawn again when that changes.
+            for p in (0..plugin_docs.len()).filter(|p| plugin_timed[*p]) {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                let now = plugin_docs[p].iter().filter_map(|d| d["features"].as_array()).flatten().filter(|f| mapterm::plugin::in_force(f, clock_t));
+                let n = now.inspect(|f| feature_id(f).hash(&mut h)).count();
+                let force = (h.finish(), n);
+                if force != plugin_force[p] {
+                    plugin_force[p] = force;
+                    show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, Some(clock_t))?;
+                }
+            }
             // The alerts in force at the clock's time. Rebuilding the layer means every area's
             // outline again, so only when what's shown changes: a new list, another set in
             // force, or outlines that arrived meanwhile (once they stop, or every 10 s while
@@ -5589,7 +5639,7 @@ async fn main() -> Result<()> {
                 spawn_view(plugin_progs[want.0].clone(), want, viewtx.clone());
             }
             term.draw(|f| {
-                let tl_rows = if timeline_on([&radar, &scenes, &sky], a.alerts) && f.area().height >= 12 { 2 } else { 0 };
+                let tl_rows = if (a.alerts || plugin_timed.iter().enumerate().any(|(p, t)| *t && !data_off.contains_key(&format!("plugin-{p}"))) || time_driver([&radar, &scenes, &sky], &plugin_frames).is_some()) && f.area().height >= 12 { 2 } else { 0 };
                 let [main, tl, s] = Layout::vertical([Constraint::Min(1), Constraint::Length(tl_rows), Constraint::Length(status_rows)]).areas(f.area());
                 timeline_area = tl;
                 if tl_rows > 0 {
@@ -5597,11 +5647,15 @@ async fn main() -> Result<()> {
                     // now (alerts alone, an hour back to half a day ahead).
                     let now = unix_now();
                     if !timeline_moved {
+                        let pictures = plugin_frames.iter().flatten().map(|p| &p.raster).find(|r| !r.is_off()).and_then(|r| r.span());
                         let images = scenes.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span());
                         match (radar.as_ref().and_then(|r| r.span()), images.or(sky.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span()))) {
                             (Some((start, _)), _) => timeline.set_span(start, now + 900.0),
                             // The pictures' span, with room past the newest.
                             (None, Some((start, stop))) => timeline.set_span(start, (stop + (stop - start) * 0.08).max(now + (stop - start) * 0.05)),
+                            (None, None) if let Some((start, stop)) = pictures => {
+                                timeline.set_span(start, (stop + (stop - start) * 0.08).max(now + ((stop - start) * 0.05).max(900.0)));
+                            }
                             (None, None) => timeline.set_span(now - 3600.0, now + 12.0 * 3600.0),
                         }
                     }
@@ -5625,6 +5679,27 @@ async fn main() -> Result<()> {
                     if let Some(al) = selected_alert.as_ref().and_then(|id| alerts.iter().find(|a| &a.id == id)) {
                         let (r, g, b) = al.severity.rgb();
                         timeline.highlight(al.from.unwrap_or(f64::MIN), al.to.unwrap_or(f64::MAX), Color::Rgb(r / 3, g / 3, b / 3));
+                    }
+                    for p in plugin_frames.iter().flatten().filter(|p| !p.raster.is_off()) {
+                        if let (Some(c), Some((start, stop))) = (p.frames.highlight, p.raster.span()) {
+                            timeline.highlight(start, stop, c);
+                        }
+                        for f in &p.frames.frames {
+                            if let Some(c) = f.mark {
+                                timeline.mark(f.time, c);
+                            }
+                        }
+                    }
+                    // When the feature picked is in force.
+                    if let (Some((_, f, _)), Some((p, _))) = (selected_plugin.as_ref(), plugin_picked.as_ref())
+                        && plugin_timed[*p]
+                    {
+                        let p = &f["properties"];
+                        let color = match p["color"].as_str().and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok()) {
+                            Some(c) => Color::Rgb((c >> 16) as u8 / 3, (c >> 8) as u8 / 3, c as u8 / 3),
+                            None => Color::Rgb(0x33, 0x33, 0x33),
+                        };
+                        timeline.highlight(p["from"].as_f64().unwrap_or(f64::MIN), p["to"].as_f64().unwrap_or(f64::MAX), color);
                     }
                     timeline.zone = zone();
                     timeline.render(f.buffer_mut(), tl, &clock, now);
@@ -5745,8 +5820,8 @@ async fn main() -> Result<()> {
                 }
                 if show_help {
                     let on = HelpOn {
-                        radar: radar.is_some(),
-                        alerts: a.alerts,
+                        radar: radar.is_some() || plugin_frames.iter().any(Option::is_some),
+                        alerts: a.alerts || plugin_timed.contains(&true),
                         live: adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some(),
                         sats: a.sats.is_some(),
                     };
@@ -5880,8 +5955,15 @@ async fn main() -> Result<()> {
                 } else if route_asking {
                     spans.push(Span::styled("⮕ routing… ", TStyle::new().fg(Color::Rgb(0x22, 0xd3, 0xee))));
                 }
-                for t in plugin_status.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).filter_map(|(_, t)| t.as_ref()) {
-                    spans.push(Span::styled(format!("{} ", t.text), text_style(t)));
+                for (p, said) in plugin_status.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))) {
+                    // The picture showing says what it is; else the plugin does.
+                    let picture = plugin_frames[p].as_ref().and_then(|x| x.frames.at(x.raster.shown_time()?)?.status.as_ref());
+                    if let Some(t) = picture {
+                        let when = t.time.map(|at| format!(" {} ({} old)", hhmm(at), mapterm::sources::span((unix_now() - at).max(0.0)))).unwrap_or_default();
+                        spans.push(Span::styled(format!("{}{when} ", t.text), text_style(t)));
+                    } else if let Some(t) = said {
+                        spans.push(Span::styled(format!("{} ", t.text.replace("{shown}", &thousands(plugin_force[p].1))), text_style(t)));
+                    }
                 }
                 // The clock: live, or stopped (or playing) at a time; then the radar scan shown
                 // and how old it is (live, the latest scan is a few minutes old).
@@ -6510,6 +6592,12 @@ async fn main() -> Result<()> {
                     held_back = true;
                     continue;
                 }
+                if let Some(p) = plugin_frames.iter_mut().flatten().find(|p| p.raster.owns(&req.source))
+                    && !p.bucket.take()
+                {
+                    held_back = true;
+                    continue;
+                }
                 if req.source == raster_id
                     && let Some(b) = limiter.as_mut()
                     && !b.take()
@@ -6819,6 +6907,9 @@ async fn main() -> Result<()> {
                 plugin_health.push(mapterm::sources::Status::default());
                 plugin_areas.push(false);
                 plugin_clicks.push(false);
+                plugin_timed.push(false);
+                plugin_force.push((0, 0));
+                plugin_frames.push(None);
                 plugin_live.push(false);
                 plugin_steps.push((Vec::new(), 0, 0));
                 spawn_plugin(i, name, layer, a.plugin_keys.clone(), plugtx.clone(), sendrx);
@@ -6894,7 +6985,7 @@ async fn main() -> Result<()> {
                                     }
                                     _ => None,
                                 };
-                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas) {
+                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[p].then(|| clock.time())) {
                                     note = Some((Instant::now(), format!("{e:#}")));
                                 }
                             }
@@ -6926,6 +7017,13 @@ async fn main() -> Result<()> {
                     Row::Data(i) if i >= legend.len() => {
                         let p = i - legend.len();
                         let id = format!("plugin-{p}");
+                        if let Some(x) = plugin_frames[p].as_mut() {
+                            x.raster.set_off(&mut map, !data_off.contains_key(&id));
+                            // Nothing left to follow the clock: back to now.
+                            if time_driver([&radar, &scenes, &sky], &plugin_frames).is_none() {
+                                clock.go_live(unix_now());
+                            }
+                        }
                         match data_off.remove(&id) {
                             Some(saved) => {
                                 if let Err(e) = show_live(&mut map, saved) {
@@ -7434,6 +7532,7 @@ async fn main() -> Result<()> {
                             }
                             plugin_views[i] = info.views.clone();
                             plugin_clicks[i] = info.clicks;
+                            plugin_timed[i] = info.timed;
                             plugin_live[i] = !info.reference;
                             plugin_steps[i] = (info.steps.clone(), info.step, info.step);
                             plugin_layer_titles[i] = info.layer_title.clone();
@@ -7455,7 +7554,7 @@ async fn main() -> Result<()> {
                             if let Some(d) = plugin_docs.get_mut(i) {
                                 *d = Some(doc);
                             }
-                            if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas) {
+                            if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[i].then(|| clock.time())) {
                                 note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str))));
                             }
                         }
@@ -7475,12 +7574,39 @@ async fn main() -> Result<()> {
                             FromPlugin::Data(doc) => {
                                 plugin_health[i].ok(unix_now(), doc["features"].as_array().map(Vec::len));
                                 plugin_docs[i] = Some(doc);
-                                if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas) {
+                                if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[i].then(|| clock.time())) {
                                     note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i])));
                                 }
                             }
                             FromPlugin::Legends(l) => plugin_legends[i] = l,
                             FromPlugin::Status(t) => plugin_status[i] = Some(t),
+                            FromPlugin::Frames(f) => match f.sources() {
+                                Ok(sources) => {
+                                    plugin_health[i].ok(unix_now(), Some(sources.len()));
+                                    let new = || Pictures {
+                                        raster: mapterm::timelayer::TimeRaster::new(format!("plugin-{i}-frames"), f.opacity),
+                                        frames: f.clone(),
+                                        bucket: Bucket::new(f.per_minute),
+                                    };
+                                    let before = over_pictures(&map);
+                                    let x = plugin_frames[i].get_or_insert_with(new);
+                                    x.raster.set_frames(&mut map, sources, f.last_for, before.as_deref())?;
+                                    if data_off.contains_key(&format!("plugin-{i}")) {
+                                        x.raster.set_off(&mut map, true);
+                                    } else if let Some(t) = f.start.filter(|_| clock.is_live()) {
+                                        clock.seek(t);
+                                    }
+                                    if let Some(n) = &f.note {
+                                        note = Some((Instant::now(), n.clone()));
+                                    }
+                                    x.frames = f;
+                                    tokio::task::spawn_blocking(mapterm::frames::prune);
+                                }
+                                Err(e) => {
+                                    plugin_health[i].fail(unix_now(), format!("{e:#}"));
+                                    note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i])));
+                                }
+                            },
                             FromPlugin::Panel(p) => plugin_panel = Some((i, p)),
                             FromPlugin::Error(e) => {
                                 plugin_health[i].fail(unix_now(), e.clone());
@@ -8213,8 +8339,8 @@ async fn main() -> Result<()> {
                                         let by = ["orbit", "country", "mission"][sat_color as usize];
                                         note = Some((Instant::now(), format!("satellites colored by {by}")));
                                     }
-                                    KeyCode::Char(' ') if time_driver([&radar, &scenes, &sky]).is_some() => {
-                                        let r = time_driver([&radar, &scenes, &sky]).expect("checked");
+                                    KeyCode::Char(' ') if time_driver([&radar, &scenes, &sky], &plugin_frames).is_some() => {
+                                        let r = time_driver([&radar, &scenes, &sky], &plugin_frames).expect("checked");
                                         let what = if r.owns_id("radar") { "radar" } else { "images" };
                                         let span = r.span();
                                         if clock.is_playing() {
@@ -8227,8 +8353,8 @@ async fn main() -> Result<()> {
                                             note = Some((Instant::now(), format!("{what} playing · space pauses")));
                                         }
                                     }
-                                    KeyCode::Char(c @ (',' | '.')) if time_driver([&radar, &scenes, &sky]).is_some() => {
-                                        let r = time_driver([&radar, &scenes, &sky]).expect("checked");
+                                    KeyCode::Char(c @ (',' | '.')) if time_driver([&radar, &scenes, &sky], &plugin_frames).is_some() => {
+                                        let r = time_driver([&radar, &scenes, &sky], &plugin_frames).expect("checked");
                                         // From the clock's frame, not the one on screen, which waits
                                         // for its tiles: quick presses each count.
                                         let last = r.frames().all().last().map(|f| f.start);
@@ -8241,10 +8367,10 @@ async fn main() -> Result<()> {
                                             clock.seek(t);
                                         }
                                     }
-                                    KeyCode::Char(c @ ('<' | '>')) if time_driver([&radar, &scenes, &sky]).is_some() => {
+                                    KeyCode::Char(c @ ('<' | '>')) if time_driver([&radar, &scenes, &sky], &plugin_frames).is_some() => {
                                         // Play backward or forward (Cesium's reverse button).
                                         let back = c == '<';
-                                        if let Some((start, stop)) = time_driver([&radar, &scenes, &sky]).and_then(|r| r.span()) {
+                                        if let Some((start, stop)) = time_driver([&radar, &scenes, &sky], &plugin_frames).and_then(|r| r.span()) {
                                             let speed = SPEEDS[speed_i] * ((stop - start) / 7200.0).max(1.0) * if back { -1.0 } else { 1.0 };
                                             if clock.is_live() {
                                                 clock.seek(stop);
@@ -8253,7 +8379,7 @@ async fn main() -> Result<()> {
                                             note = Some((Instant::now(), format!("playing {} · space pauses", if back { "backward" } else { "forward" })));
                                         }
                                     }
-                                    KeyCode::Char(c @ ('[' | ']')) if radar.is_some() || sky.is_some() || scenes.is_some() => {
+                                    KeyCode::Char(c @ ('[' | ']')) if radar.is_some() || sky.is_some() || scenes.is_some() || plugin_frames.iter().any(Option::is_some) => {
                                         // Slower or faster (Cesium's shuttle ring).
                                         speed_i = if c == '[' { speed_i.saturating_sub(1) } else { (speed_i + 1).min(SPEEDS.len() - 1) };
                                         clock.set_speed(SPEEDS[speed_i]);
@@ -8267,6 +8393,14 @@ async fn main() -> Result<()> {
                                             clock.go_live(unix_now());
                                         }
                                         note = Some((Instant::now(), if off { "radar off · R shows it" } else { "radar on" }.into()));
+                                    }
+                                    // R: plugins' pictures (radar, satellites) off, or on again.
+                                    KeyCode::Char('R') if plugin_frames.iter().any(Option::is_some) => {
+                                        let theirs: Vec<usize> = (0..plugin_frames.len()).filter(|p| plugin_frames[*p].is_some()).collect();
+                                        let on: Vec<usize> = theirs.iter().copied().filter(|p| !data_off.contains_key(&format!("plugin-{p}"))).collect();
+                                        let off = !on.is_empty();
+                                        switcher_picks.extend((if off { on } else { theirs }).into_iter().map(|p| mapterm::basemaps::Row::Data(legend.len() + p)));
+                                        note = Some((Instant::now(), if off { "pictures off · R shows them" } else { "pictures on" }.into()));
                                     }
                                     KeyCode::Char('?') => show_help = true,
                                     // K: the legends on or off (also a row in L).
@@ -8513,7 +8647,7 @@ async fn main() -> Result<()> {
                                                 };
                                                 let (group, name, b) = list[next].clone();
                                                 plugin_show[p] = Show::Group(group);
-                                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas) {
+                                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[p].then(|| clock.time())) {
                                                     note = Some((Instant::now(), format!("{e:#}")));
                                                 } else {
                                                     note = None;
@@ -8559,7 +8693,7 @@ async fn main() -> Result<()> {
                                                 let list = plugin_docs[p].as_ref().map(plugin_groups).unwrap_or_default();
                                                 plugin_badge = list.iter().position(|(x, ..)| x == g).map(|k| badge(&list[k].1, k + 1, list.len(), Some(&next)));
                                             }
-                                            match show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas) {
+                                            match show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[p].then(|| clock.time())) {
                                                 Ok(()) => {
                                                     let colors: Vec<String> = next.split('+').map(|v| format!("{v} {}", variant_color_name(&plugin_variants[p], v))).collect();
                                                     note = Some((Instant::now(), format!("track: {}", colors.join(" · "))));
@@ -8922,7 +9056,7 @@ async fn main() -> Result<()> {
                                             .map(|(p, s)| if plugin_clicks[p] || data_off.contains_key(&format!("plugin-{p}")) { Show::None } else { s.clone() })
                                             .collect();
                                         let plugin_hit =
-                                            plugin_near(&plugin_docs, &shown, &plugin_variant, &plugin_titles, &vp, dot, 6.0, &plugin_areas, (k.lon, k.lat));
+                                            plugin_near(&plugin_docs, &shown, &plugin_variant, &plugin_titles, &vp, dot, 6.0, &plugin_areas, (k.lon, k.lat), Some(clock.time()));
                                         if let Some(hex) = aircraft.nearest(unix_now() - adsb_delay, &vp, dot, 6.0).filter(|_| !off("aircraft")) {
                                             if selected.as_deref() != Some(hex.as_str()) {
                                                 follow = false;
