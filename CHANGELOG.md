@@ -11,6 +11,12 @@ All notable changes to mapterm are listed here. The format follows
 - `m` turns the mouse off and on (off, the terminal selects text and scrolls; the status
   line says so); the next base map moved to `M` (`'` goes back, `b` lists them).
 
+### Fixed
+
+- Shaded areas (alerts, outages, closures and the rest) shown as images could keep a tile
+  drawn from the data before last, leaving an area out until the next change: a tile whose
+  areas changed while it was drawn is now drawn again.
+
 ### Added
 
 - Plugins that stay running (`serve` in the plugin protocol): mapterm starts

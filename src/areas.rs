@@ -84,6 +84,8 @@ pub fn world(lon: f64, lat: f64) -> (f64, f64) {
 #[derive(Default)]
 pub struct AreaTiles {
     areas: RwLock<Vec<Area>>,
+    /// How many times they've been set.
+    version: std::sync::atomic::AtomicU64,
 }
 
 impl AreaTiles {
@@ -103,6 +105,7 @@ impl AreaTiles {
             })
             .collect();
         *self.areas.write().unwrap_or_else(|e| e.into_inner()) = areas;
+        self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Tile `z/x/y` as RGBA, `size` pixels square plus [`BLEED`] past its right and bottom
@@ -166,6 +169,10 @@ impl AreaTiles {
 impl crate::raster::TileRender for AreaTiles {
     fn render(&self, z: u8, x: u32, y: u32, size: u32) -> Option<Vec<u8>> {
         crate::raster::encode_png(&self.draw(z, x, y, size)?, size + BLEED, size + BLEED).ok()
+    }
+
+    fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
