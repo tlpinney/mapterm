@@ -13,6 +13,13 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Added
 
+- Plugins that stay running (`serve` in the plugin protocol): mapterm starts
+  `mapterm-NAME serve` once and they talk in JSON lines. mapterm says what area is in view
+  and which feature is clicked; the plugin sends its layer when it changes, a legend, a
+  status line and the panel for the feature clicked. Plugins can also say how they're
+  drawn, as MapLibre style layers (`style` in `--describe`). Those without `serve` work as
+  before. `mapterm::plugin`.
+
 - Settings: your default options in `~/.config/mapterm/config` (or
   `$XDG_CONFIG_HOME/mapterm/config`), written as you'd type them with `#` comments, before a
   session's and the command line's, which win (`--no-config` skips it). `--overlay

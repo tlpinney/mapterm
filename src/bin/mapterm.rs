@@ -20,6 +20,7 @@ use std::io::Write;
 use mapterm::{
     Camera, Controller, KittyState, Map, MapSource, Markers, Overlay, RasterMode, Source, StyleLayer, TileId, Viewport,
     map::Loaded,
+    plugin::{FromPlugin, ToPlugin},
     smooth,
     source::OPENFREEMAP,
     spec::Kind,
@@ -4095,7 +4096,7 @@ fn plugin_near(
     vp: &Viewport,
     dot: (f64, f64),
     within: f64,
-) -> Option<PluginHit> {
+) -> Option<(usize, PluginHit)> {
     // Rows are twice as tall as columns in dots: count them half.
     let d2 = |a: (f64, f64)| ((a.0 - dot.0).powi(2) + ((a.1 - dot.1) / 2.0).powi(2)).sqrt();
     let seg = |a: (f64, f64), b: (f64, f64)| {
@@ -4104,7 +4105,7 @@ fn plugin_near(
         let t = if len == 0.0 { 0.0 } else { (((dot.0 - a.0) * dx + (dot.1 - a.1) * dy) / len).clamp(0.0, 1.0) };
         (d2((a.0 + t * dx, a.1 + t * dy)), t)
     };
-    let mut best: Option<(f64, PluginHit)> = None;
+    let mut best: Option<(f64, usize, PluginHit)> = None;
     for (i, doc) in docs.iter().enumerate() {
         let Some(doc) = doc else { continue };
         for f in doc["features"].as_array().into_iter().flatten() {
@@ -4146,11 +4147,11 @@ fn plugin_near(
             // Points (named ends) win a tie with the line under them.
             let d = if f["geometry"]["type"] == "Point" { d - 0.5 } else { d };
             if d <= within && best.as_ref().is_none_or(|b| d < b.0) {
-                best = Some((d, (titles.get(i).cloned().unwrap_or_default(), f.clone(), along)));
+                best = Some((d, i, (titles.get(i).cloned().unwrap_or_default(), f.clone(), along)));
             }
         }
     }
-    best.map(|(_, h)| h)
+    best.map(|(_, i, h)| (i, h))
 }
 
 /// A plugin feature clicked: its layer's title, the feature, and on a line, where (the
@@ -4277,6 +4278,11 @@ fn variant_color_name(variants: &[String], v: &str) -> &'static str {
         Some(2) => "(cyan)",
         _ => "(yellow)",
     }
+}
+
+/// A feature's id as text (empty: none).
+fn feature_id(f: &serde_json::Value) -> String {
+    f["id"].as_str().map_or_else(|| f["id"].as_u64().map(|n| n.to_string()).unwrap_or_default(), str::to_string)
 }
 
 /// A feature's group: its `group` property, else its id, else its name.
@@ -4738,10 +4744,13 @@ struct PluginInfo {
     one_at_a_time: bool,
     attribution: String,
     refresh_secs: u64,
+    /// It answers `serve`: it stays running and sends what changes.
+    serve: bool,
+    /// How the shown layer is drawn (MapLibre style layers); empty: as any data.
+    style: Vec<serde_json::Value>,
 }
 
 impl PluginInfo {
-    /// From what `--describe` prints.
     /// From what `--describe` prints; `layer`: the one shown (None: its first).
     fn parse(body: &[u8], layer: Option<&str>) -> Result<PluginInfo> {
         let v: serde_json::Value = serde_json::from_slice(body).context("its --describe isn't JSON")?;
@@ -4763,6 +4772,8 @@ impl PluginInfo {
             title: v["title"].as_str().or(v["name"].as_str()).context("its --describe has no title")?.to_string(),
             attribution: v["attribution"].as_str().unwrap_or("").to_string(),
             refresh_secs: v["refresh_secs"].as_u64().unwrap_or(300),
+            serve: v["serve"] == true,
+            style: shown.and_then(|l| l["style"].as_array()).cloned().unwrap_or_default(),
         })
     }
 }
@@ -4801,7 +4812,9 @@ async fn run_plugin(prog: &str, args: &[&str], i: usize) -> Result<Vec<u8>> {
 /// --plugin: ask plugin `name` what it is, then print its layer (`layer`, else its first)
 /// every refresh interval it gives (at least 15 s) and send each as plugin `i`'s data. The
 /// plugin keeps its own cache and decides when to ask its source again.
-fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::UnboundedSender<PluginEvent>) {
+///
+/// One that answers `serve` stays running instead, and is told what `rx` brings.
+fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::UnboundedSender<PluginEvent>, mut rx: mpsc::UnboundedReceiver<ToPlugin>) {
     tokio::spawn(async move {
         let prog = match plugin_program(&name) {
             Ok(p) => p,
@@ -4818,6 +4831,7 @@ fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::Unbound
             }
         };
         let every = Duration::from_secs(info.refresh_secs.max(15));
+        let serve = info.serve;
         if tx.send(PluginEvent::Info(i, info)).is_err() {
             return;
         }
@@ -4825,6 +4839,23 @@ fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::Unbound
             Some(l) => vec!["--layer", l.as_str()],
             None => Vec::new(),
         };
+        if serve {
+            // Started again if it stops, waiting longer each time it does so quickly.
+            let mut wait = Duration::from_secs(2);
+            loop {
+                let began = Instant::now();
+                match serve_plugin(&prog, &args, i, &tx, &mut rx).await {
+                    Ok(()) => return,
+                    Err(e) => {
+                        if tx.send(PluginEvent::Failed(i, e)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                wait = if began.elapsed() > Duration::from_secs(60) { Duration::from_secs(2) } else { (wait * 2).min(Duration::from_secs(300)) };
+                tokio::time::sleep(wait).await;
+            }
+        }
         loop {
             let r = run_plugin(&prog, &args, i).await.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).context("it didn't print GeoJSON"));
             let ev = match r {
@@ -4839,8 +4870,109 @@ fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::Unbound
     });
 }
 
+/// Run `prog serve` and pass messages both ways until the viewer quits (Ok) or the plugin
+/// stops (Err).
+async fn serve_plugin(prog: &str, args: &[&str], i: usize, tx: &mpsc::UnboundedSender<PluginEvent>, rx: &mut mpsc::UnboundedReceiver<ToPlugin>) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut child = tokio::process::Command::new(prog)
+        .arg("serve")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("running {prog} serve"))?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let mut out = BufReader::new(child.stdout.take().context("no stdout")?).lines();
+    let mut err = BufReader::new(child.stderr.take().context("no stderr")?).lines();
+    tokio::spawn(async move {
+        while let Ok(Some(l)) = err.next_line().await {
+            dlog(|| format!("plugin {}: {l}", i + 1));
+        }
+    });
+    // A fresh process has to be told where the map is and what's selected again.
+    if tx.send(PluginEvent::Started(i)).is_err() {
+        return Ok(());
+    }
+    loop {
+        tokio::select! {
+            line = out.next_line() => {
+                let Some(line) = line.with_context(|| format!("reading {prog}"))? else {
+                    bail!("{prog} serve stopped: {}", child.wait().await?);
+                };
+                match mapterm::plugin::FromPlugin::parse(&line) {
+                    Ok(Some(msg)) => if tx.send(PluginEvent::Said(i, msg)).is_err() {
+                        return Ok(());
+                    },
+                    Ok(None) => {}
+                    Err(e) => dlog(|| format!("plugin {}: {e:#}", i + 1)),
+                }
+            }
+            msg = rx.recv() => {
+                let Some(msg) = msg else { return Ok(()) };
+                // If this fails it has stopped, which its stdout says too.
+                let _ = stdin.write_all(msg.line().as_bytes()).await;
+            }
+        }
+    }
+}
+
+/// The panel a plugin sent for the feature selected.
+fn draw_plugin_panel(f: &mut ratatui::Frame, area: Rect, p: &mapterm::plugin::Panel) {
+    use ratatui::widgets::{Borders, Wrap};
+    let dim = TStyle::new().fg(Color::DarkGray);
+    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(format!(" {} ", p.title));
+    let inner = block.inner(area);
+    f.render_widget(ratatui::widgets::Clear, area);
+    f.render_widget(block, area);
+    let mut l: Vec<Line> = p
+        .lines
+        .iter()
+        .map(|t| {
+            let mut spans = vec![Span::raw(" ")];
+            if let Some(k) = &t.key {
+                spans.push(Span::styled(format!("{k:<9}"), dim));
+            }
+            if let Some(at) = t.time {
+                spans.push(Span::raw(format!("{} · {}", day_hhmm(at), ago(unix_now() - at))));
+            }
+            spans.push(Span::styled(t.text.clone(), text_style(t)));
+            Line::from(spans)
+        })
+        .collect();
+    l.push(Line::from(Span::styled(" esc close", dim)));
+    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
+}
+
+/// The style of a plugin's line of text.
+fn text_style(t: &mapterm::plugin::TextLine) -> TStyle {
+    let mut st = TStyle::new();
+    if let Some(c) = t.color.or(t.dim.then_some(Color::DarkGray)) {
+        st = st.fg(c);
+    }
+    if t.bold { st.add_modifier(ratatui::style::Modifier::BOLD) } else { st }
+}
+
+/// "12 min ago", "3.4 h ago", "2.1 days ago" (or "in 12 min").
+fn ago(secs: f64) -> String {
+    let s = secs.abs();
+    let t = if s < 3600.0 {
+        format!("{:.0} min", s / 60.0)
+    } else if s < 86400.0 {
+        format!("{:.1} h", s / 3600.0)
+    } else {
+        format!("{:.1} days", s / 86400.0)
+    };
+    if secs < 0.0 { format!("in {t}") } else { format!("{t} ago") }
+}
+
 /// What a plugin's task reports.
 enum PluginEvent {
+    /// Its `serve` process is up (again).
+    Started(usize),
+    /// Something it said, serving.
+    Said(usize, mapterm::plugin::FromPlugin),
     Info(usize, PluginInfo),
     Data(usize, serde_json::Value),
     Failed(usize, anyhow::Error),
@@ -4927,7 +5059,8 @@ async fn main() -> Result<()> {
         || a.floods
         || a.tfrs
         || a.traffic
-        || a.closures;
+        || a.closures
+        || !a.plugins.is_empty();
     // Road closures over rendered roads: Esri's Dark Gray Canvas underneath (quiet greys,
     // made for overlays, no labels of its own), with mapterm's road and place names on top;
     // unless another map was asked for.
@@ -5910,6 +6043,19 @@ async fn main() -> Result<()> {
     let (viewtx, mut viewrx) = mpsc::unbounded_channel::<ViewDone>();
     // A plugin feature clicked: its layer's title and the feature.
     let mut selected_plugin: Option<PluginHit> = None;
+    // Which plugin it's of and its id; what the plugins were last told is selected, and the
+    // panel one sent back for it.
+    let mut plugin_picked: Option<(usize, String)> = None;
+    let mut plugin_told: Option<(usize, String)> = None;
+    let mut plugin_panel: Option<(usize, mapterm::plugin::Panel)> = None;
+    // To each plugin's `serve`; what each says its colors mean and has for the status line;
+    // the view they were last told, and since when it has stood still.
+    let mut plugin_send: Vec<mpsc::UnboundedSender<ToPlugin>> = Vec::new();
+    let mut plugin_legends: Vec<Option<mapterm::legend::Legend>> = Vec::new();
+    let mut plugin_status: Vec<Option<mapterm::plugin::TextLine>> = Vec::new();
+    let mut plugin_view: Option<ToPlugin> = None;
+    let mut plugin_view_told: Option<ToPlugin> = None;
+    let mut plugin_view_since = Instant::now();
     // Where the terminal shows images, each plugin's lines and outlines as image tiles.
     let mut plugin_tiles: Vec<Option<Arc<mapterm::areas::AreaTiles>>> = Vec::new();
     let mut plugin_colors: Vec<Color> = Vec::new();
@@ -5952,7 +6098,11 @@ async fn main() -> Result<()> {
         plugin_progs.push(plugin_program(&name).unwrap_or_default());
         plugin_views.push(Vec::new());
         plugin_layer_titles.push(String::new());
-        spawn_plugin(i, name, layer, plugtx.clone());
+        let (sendtx, sendrx) = mpsc::unbounded_channel();
+        plugin_send.push(sendtx);
+        plugin_legends.push(None);
+        plugin_status.push(None);
+        spawn_plugin(i, name, layer, plugtx.clone(), sendrx);
     }
     // --census: the key (optional: without it, the place and outline only), the place
     // clicked and its profiles (or why not), and the lookups' answers.
@@ -6664,6 +6814,7 @@ async fn main() -> Result<()> {
                     if a.traffic && !sensors.is_empty() && !live_off.contains_key("traffic") {
                         legends.push(mapterm::traffic::legend(&sensors));
                     }
+                    legends.extend(plugin_legends.iter().flatten().cloned());
                     let mut room = m;
                     for l in &legends {
                         let r = l.rect(room, mapterm::legend::Corner::BottomLeft);
@@ -6708,6 +6859,12 @@ async fn main() -> Result<()> {
                     }
                     _ if let Some((place, profiles)) = census_pick.as_ref() => {
                         draw_census(f, panel, place, profiles.as_ref(), census_key.is_some());
+                        Vec::new()
+                    }
+                    _ if selected_plugin.is_some()
+                        && let Some((_, p)) = plugin_panel.as_ref().filter(|(i, p)| plugin_picked.as_ref().is_some_and(|(j, id)| i == j && *id == p.id)) =>
+                    {
+                        draw_plugin_panel(f, panel, p);
                         Vec::new()
                     }
                     _ if let Some((layer, feat, along)) = selected_plugin.as_ref() => {
@@ -6963,6 +7120,9 @@ async fn main() -> Result<()> {
                     let wild = fires.iter().filter(|f| f.kind != "RX").count();
                     let text = if fires.is_empty() { "✹ … ".to_string() } else { format!("✹ {wild} wildfires · {} perimeters ", fire_perimeters.len()) };
                     spans.push(Span::styled(text, st));
+                }
+                for t in plugin_status.iter().flatten() {
+                    spans.push(Span::styled(format!("{} ", t.text), text_style(t)));
                 }
                 if let Some(period) = a.quakes.filter(|_| !live_off.contains_key("quakes")) {
                     let st = TStyle::new().fg(Color::Rgb(0xff, 0x9f, 0x0a));
@@ -7632,6 +7792,34 @@ async fn main() -> Result<()> {
                     }
                     changed
                 });
+            }
+            // The serving plugins: what's selected, and the area in view once it's still.
+            if !plugin_send.is_empty() {
+                let want = plugin_picked.clone().filter(|(_, id)| selected_plugin.is_some() && !id.is_empty());
+                if want != plugin_told {
+                    if let Some((i, _)) = plugin_told.as_ref().filter(|t| want.as_ref().is_none_or(|w| w.0 != t.0)) {
+                        let _ = plugin_send[*i].send(ToPlugin::Select(None));
+                    }
+                    if let Some((i, id)) = &want {
+                        let _ = plugin_send[*i].send(ToPlugin::Select(Some(id.clone())));
+                    }
+                    plugin_told = want;
+                    plugin_panel = None;
+                }
+                if map_area.width > 0 && map_area.height > 0 {
+                    let vp = Viewport::new(&last_cam, map_area);
+                    let (west, north) = vp.cell_to_lonlat(0, 0);
+                    let (east, south) = vp.cell_to_lonlat(map_area.width - 1, map_area.height - 1);
+                    let v = Some(ToPlugin::View((west, south, east, north), last_cam.zoom));
+                    if v != plugin_view {
+                        (plugin_view, plugin_view_since) = (v, Instant::now());
+                    } else if v != plugin_view_told && plugin_view_since.elapsed() >= Duration::from_millis(300) {
+                        for tx in &plugin_send {
+                            let _ = tx.send(v.clone().expect("a view"));
+                        }
+                        plugin_view_told = v;
+                    }
+                }
             }
             // Quakes: again when the feed changes, another is selected, or a minute on (their
             // colors go by age).
@@ -8795,6 +8983,24 @@ async fn main() -> Result<()> {
                             let id = format!("plugin-{i}");
                             let _ = map.set_attribution(&id, &info.attribution);
                             note = Some((Instant::now(), format!("{}: every {} s", info.title, info.refresh_secs.max(15))));
+                            // Its own look, in place of the one for any data.
+                            if !info.style.is_empty() {
+                                match mapterm::plugin::style_layers(&id, &info.style) {
+                                    Ok((layers, warnings)) => {
+                                        for w in warnings {
+                                            dlog(|| format!("plugin {}: style: {w}", i + 1));
+                                        }
+                                        let old: Vec<String> = map.layer_ids().into_iter().filter(|l| l.starts_with(&format!("{id}-"))).map(str::to_string).collect();
+                                        map.remove_layers(&old.iter().map(String::as_str).collect::<Vec<_>>());
+                                        plugin_tiles[i] = None;
+                                        let before = under(&map, MOVING);
+                                        if let Err(e) = map.add_layers(layers, before.as_deref()) {
+                                            note = Some((Instant::now(), format!("{}: style: {e:#}", info.title)));
+                                        }
+                                    }
+                                    Err(e) => note = Some((Instant::now(), format!("{}: style: {e:#}", info.title))),
+                                }
+                            }
                             plugin_views[i] = info.views.clone();
                             plugin_layer_titles[i] = info.layer_title.clone();
                             if let Some(first) = info.variants.first() {
@@ -8818,6 +9024,29 @@ async fn main() -> Result<()> {
                                 note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str))));
                             }
                         }
+                        PluginEvent::Started(i) => {
+                            if let Some(v) = &plugin_view_told {
+                                let _ = plugin_send[i].send(v.clone());
+                            }
+                            if let Some((_, id)) = plugin_told.as_ref().filter(|t| t.0 == i) {
+                                let _ = plugin_send[i].send(ToPlugin::Select(Some(id.clone())));
+                            }
+                        }
+                        PluginEvent::Said(i, said) => match said {
+                            FromPlugin::Data(doc) => {
+                                plugin_docs[i] = Some(doc);
+                                if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                    note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i])));
+                                }
+                            }
+                            FromPlugin::Legend(l) => plugin_legends[i] = Some(l),
+                            FromPlugin::Status(t) => plugin_status[i] = Some(t),
+                            FromPlugin::Panel(p) => plugin_panel = Some((i, p)),
+                            FromPlugin::Error(e) => {
+                                dlog(|| format!("plugin {}: {e}", i + 1));
+                                note = Some((Instant::now(), format!("{}: {e}", plugin_titles[i])));
+                            }
+                        },
                         PluginEvent::Failed(i, e) => note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str)))),
                     }
                 }
@@ -10132,6 +10361,7 @@ async fn main() -> Result<()> {
                                                     })
                                                 });
                                                 if let Some(f) = path {
+                                                    plugin_picked = Some((*p, feature_id(f)));
                                                     selected_plugin = Some((plugin_titles.get(*p).cloned().unwrap_or_default(), f.clone(), along_at(f, t)));
                                                     note = Some((Instant::now(), format!("marked {} on the map · 1 to see it", hms(t))));
                                                 }
@@ -10419,7 +10649,11 @@ async fn main() -> Result<()> {
                                             || selected_closure.is_some()
                                             || selected_site.is_some();
                                         // A plugin's feature drawn there (a balloon flight's path or end).
-                                        selected_plugin = if picked { None } else { plugin_near(&plugin_docs, &plugin_show, &plugin_variant, &plugin_titles, &vp, dot, 6.0) };
+                                        let hit = if picked { None } else { plugin_near(&plugin_docs, &plugin_show, &plugin_variant, &plugin_titles, &vp, dot, 6.0) };
+                                        (plugin_picked, selected_plugin) = match hit {
+                                            Some((i, h)) => (Some((i, feature_id(&h.1))), Some(h)),
+                                            None => (None, None),
+                                        };
                                         // The spot clicked on a path is the view tab's cursor too.
                                         if let Some((_, f, Some((k, fr)))) = selected_plugin.as_ref()
                                             && let Some(ts) = f["properties"]["samples"]["time"].as_array()

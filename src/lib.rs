@@ -113,6 +113,7 @@ pub mod pick;
 pub mod pixels;
 pub mod places;
 pub mod planetary;
+pub mod plugin;
 pub mod pmtiles;
 pub mod proxy;
 pub mod quakes;
