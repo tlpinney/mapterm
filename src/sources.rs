@@ -81,8 +81,6 @@ pub fn live_desc(key: &str) -> Option<Desc> {
         "census-map" => ("census map", "ACS 5-year bulk tables and boundary files, kept once downloaded", TimeKind::Timeless, crate::census::CREDIT),
         "census" => ("census", "Census Geocoder, TIGERweb, ACS 5-year (the profile with your key)", TimeKind::Timeless, crate::census::CREDIT),
         "mapillary" => ("street view", "Mapillary coverage tiles (with your token)", TimeKind::Timeless, crate::mapillary::CREDIT),
-        "towers" => ("antenna structures", "FCC Antenna Structure Registration, weekly file", TimeKind::Timeless, crate::towers::CREDIT),
-        "nasa" => ("NASA balloons", "NASA CSBF flight pages and tracks (csbf.nasa.gov)", TimeKind::Tracks, crate::csbf::CREDIT),
         "radar" => ("radar", "RainViewer scans, the last two hours", TimeKind::Frames, crate::rainviewer::CREDIT),
         "scenes" => (
             "image history",
@@ -93,7 +91,6 @@ pub fn live_desc(key: &str) -> Option<Desc> {
         "sky" => ("weather satellites", "NASA GIBS: GOES and Himawari every 10 minutes, VIIRS daily", TimeKind::Frames, crate::gibs::CREDIT),
         "alerts" => ("weather alerts", "NWS api.weather.gov", TimeKind::Intervals, crate::nws::CREDIT),
         "gauges" => ("river levels", "NOAA NWPS gauges", TimeKind::Timeless, crate::floods::CREDIT),
-        "outages" => ("power outages", "utilities' outage maps, PA and MD", TimeKind::Intervals, "Outages: utilities, PA and MD"),
         "closures" => ("road closures", "state and county closure feeds, WZDx", TimeKind::Intervals, crate::closures::CREDIT),
         _ => return None,
     };

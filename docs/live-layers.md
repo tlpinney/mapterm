@@ -1,7 +1,7 @@
 # Live layers
 
 Things that move or change while the map is open: where you are, aircraft, ships and
-satellites, weather, outages, river levels, road closures, and what plugins add.
+satellites, weather, river levels, road closures, and what plugins add.
 
 > **Disclaimer.** mapterm shows other people's data as they publish it, and that data can be
 > late, incomplete or wrong. mapterm is not for navigation, flight planning or emergencies:
@@ -132,16 +132,6 @@ are on the [SondeHub Amateur tracker](https://amateur.sondehub.org). If you head
 recover one, read SondeHub's
 [Radiosonde Hunting Etiquette](https://github.com/projecthorus/sondehub-tracker/wiki/Radiosonde-Hunting-Etiquette)
 first.
-
-## Antenna structures
-
-`--towers` draws the structures registered with the FCC's
-[Antenna Structure Registration](https://www.fcc.gov/wireless/systems-utilities/antenna-structure-registration)
-(US; public domain, no key): towers, masts, poles and antennas on buildings that are tall or
-near airports, about 142,000 standing. Each is a Ψ (an antenna) with its height (from zoom 8, as there
-are so many); `i` shows the structure type, owner, place and registration number. These are
-the physical structures only: which carriers or radios are on them isn't in the database.
-mapterm keeps the FCC's weekly file (~38 MB) for a week.
 
 ## Image history
 
@@ -376,39 +366,6 @@ entity's availability): live, that's now; with `--radar` paused or playing, the 
 time. The NWS lists only alerts still active, so ones that ended within the radar's two
 hours don't come back.
 
-## Power outages
-
-```
-mapterm --outages --at 39.6,-76.6 -z 7
-```
-
-Customers without power, from the states that publish them as a public feed (no key), from
-the utilities' reports, updated every 15 minutes:
-
-| State | From | Counties | From zoom 9 |
-|---|---|---|---|
-| Pennsylvania | PEMA and PennDOT | by share out | municipalities, by share out |
-| Maryland | Maryland Department of Emergency Management | by share out | ZIP codes, by customers out |
-
-Areas are shaded by the share of customers out: yellow under 1%, through orange and red, to
-magenta at 30% or more. Maryland's ZIP codes don't come with how many customers each has, so
-they're shaded by how many are out instead (1–9 up to 2,000 or more), with a legend of their
-own. Counties with nobody out are a faint outline. As with alerts, image tiles where the
-terminal shows images, braille elsewhere.
-
-Click an area for its numbers: customers out and served (an estimate), the share, the
-county's total for a municipality, and when the figures were gathered. The status line has
-each state's total (⚡ PA 207,492 · MD 176,862 out), and the legends count the areas in each
-band.
-
-mapterm asks every 5 minutes, with each layer's ETag, so an unchanged answer is a tiny reply.
-The outlines never change: each layer's are fetched once and kept for 30 days. There are no
-outage areas or restoration times; the states' maps have neither. With `--outages` the map
-switches to `mapterm-weather`, like `--radar` and `--alerts`.
-
-A state with a public feed of its own can be added as a few lines in `src/outages.rs`
-(`FEEDS`): its layers' URLs and which fields hold what.
-
 ## River and creek levels
 
 ```
@@ -487,6 +444,9 @@ mapterm --plugin quakes --at 20,-150 -z 2   # earthquakes, the past day
 mapterm --plugin quakes:week                # another of its layers
 mapterm --plugin fires --at 40,-112 -z 4    # US wildfires and their perimeters
 mapterm --plugin tfrs --at 38.9,-77.03 -z 8 # FAA flight restrictions
+mapterm --plugin outages --at 39.6,-76.6 -z 7   # power outages, Pennsylvania and Maryland
+mapterm --plugin towers --at 38.9,-77.03 -z 10  # antenna structures registered with the FCC
+mapterm --plugin nasa-balloons --at -80,100 -z 2 # NASA's scientific balloons (nasa-balloons:all: past flights)
 ```
 
 `--plugin NAME[:LAYER]` draws a layer from a data plugin: the program `mapterm-NAME` on your

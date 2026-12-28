@@ -148,8 +148,6 @@ pub const LIVE: &[Live] = &[
     Live { key: "ships", label: "ships", detail: "AIS, live" },
     Live { key: "satellites", label: "satellites", detail: "orbits from CelesTrak" },
     Live { key: "balloons", label: "weather balloons", detail: "radiosondes, SondeHub" },
-    Live { key: "nasa", label: "NASA balloons", detail: "scientific balloons, CSBF" },
-    Live { key: "towers", label: "antenna structures", detail: "FCC tower registrations" },
     Live { key: "mapillary", label: "street view", detail: "Mapillary photos: where, and click for one" },
     Live { key: "census", label: "census", detail: "US tracts: people and homes where you click" },
     Live { key: "census-map", label: "census map", detail: "counties and tracts shaded by a measure · C" },
@@ -158,7 +156,6 @@ pub const LIVE: &[Live] = &[
     Live { key: "scenes", label: "image history", detail: "Sentinel-2 and Landsat images of this spot, by date" },
     Live { key: "alerts", label: "weather alerts", detail: "NWS warnings and watches" },
     Live { key: "gauges", label: "river levels", detail: "NWS gauges, flooding" },
-    Live { key: "outages", label: "power outages", detail: "by county" },
     Live { key: "closures", label: "road closures", detail: "closures and work zones" },
 ];
 

@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 const USAGE: &str = "mapterm -- a map in your terminal
 
-usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--plugin NAME[:LAYER]] [--floods] [--closures] [--route FROM TO] [--radar] [--alerts] [--outages] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
+usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--plugin NAME[:LAYER]] [--floods] [--closures] [--route FROM TO] [--radar] [--alerts] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
 
   SOURCE        .pmtiles file or URL, .mbtiles file, XYZ template with {z}/{x}/{y}, or
                 TileJSON URL, drawn with mapterm's terminal style (default: OpenFreeMap planet)
@@ -64,7 +64,7 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 Overture Maps' latest release of each (addresses show house numbers; / finds
                 addresses and streets among those loaded)
   --cache       show mapterm's disk caches (tiles, imagery, geoparquet, docs, buildings,
-                stac, orbits, radio, zones, radar, outages, and old files from earlier
+                stac, orbits, radio, zones, radar, and old files from earlier
                 versions): how big, and their limits; then exit
   --cache-clear NAME|all  empty one cache, or all of them, then exit
   --tile-cache SIZE, --imagery-cache SIZE  disk for map tiles and for imagery (default
@@ -145,11 +145,6 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 text. Areas that name forecast zones fill in as their outlines arrive
                 (one a second, kept 90 days). With --radar, the alerts in force at the
                 radar's time
-  --outages     power outages by county from the states that publish a feed:
-                Pennsylvania (PEMA / PennDOT) and Maryland (MDEM), with municipalities
-                or ZIP codes from zoom 9. Shaded by the share of customers out, or by
-                how many where that isn't given; click one for its numbers.
-                Asked for every 5 minutes; no key
   --floods      river and creek levels from NOAA's National Water Prediction Service (no
                 key): every gauge in view from zoom 8, ◆ colored by NWS flood category
                 (green none, yellow action, orange minor, red moderate, purple major), ↑
@@ -177,9 +172,6 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 radio receivers (no key): ▲ climbing, ▼ falling, colored by altitude, with
                 their flight as a trail; click or Tab for readings, frequency and the
                 predicted landing
-  --towers      antenna structures registered with the FCC (US; no key): Ψ with their height,
-                from zoom 8; inspect (i) for the structure type, owner and registration.
-                The FCC's weekly file (~38 MB) is kept for a week
   --census      US census data where the map is clicked: the tract (a few thousand
                 people), town, county and state there, the tract's outline, and a profile
                 of the people and homes there beside the county's and the state's
@@ -201,10 +193,6 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 page; tab steps through the others nearby. Needs your Mapillary client token
                 (register an app at mapillary.com/dashboard/developers):
                 --mapillary-key-cmd 'pass mapillary/token', else MAPILLARY_TOKEN
-  --nasa-balloons [all]
-                NASA's scientific balloons from its balloon facility (CSBF, no key): ◓ with
-                the payload's name and its track so far, for flights heard in the last 3
-                days; `all` adds past flights where they came down, dimmed, with their tracks
   --vdot-key-cmd CMD
                 print your VDOT SmarterRoads token with a command (else
                 VDOT_SMARTERROADS_TOKEN): --closures adds Virginia's work zones. Free
@@ -360,10 +348,6 @@ struct Args {
     scenes_cloud: f64,
     /// --sondes: live weather balloons from SondeHub.
     sondes: bool,
-    /// --nasa-balloons: NASA's scientific balloons; `all`: past flights too.
-    nasa: Option<bool>,
-    /// --towers: the FCC's registered antenna structures.
-    towers: bool,
     /// --census: the US Census Bureau's profile of the tract where the map is clicked.
     census: bool,
     /// --census-key-cmd: prints the Census Data API key.
@@ -388,8 +372,6 @@ struct Args {
     route_mode: mapterm::route::Mode,
     /// --router: a Valhalla server of your own.
     router: Option<String>,
-    /// --outages: power outages (Pennsylvania, Maryland).
-    outages: bool,
     /// --utc: show times in UTC rather than the computer's time zone.
     utc: bool,
     /// --ais-key-cmd: prints the aisstream.io API key.
@@ -457,8 +439,6 @@ fn args() -> Result<Args> {
         scenes: None,
         scenes_cloud: 60.0,
         sondes: false,
-        nasa: None,
-        towers: false,
         streetview: false,
         overlay: None,
         census: false,
@@ -466,7 +446,6 @@ fn args() -> Result<Args> {
         census_map: None,
         mapillary_key_cmd: None,
         alerts: false,
-        outages: false,
         floods: false,
         closures: false,
         route: None,
@@ -650,8 +629,8 @@ fn args() -> Result<Args> {
             }
             "--ais" => a.ais = true,
             "--sondes" | "--balloons" => a.sondes = true,
-            "--nasa-balloons" => a.nasa = Some(it.next_if(|n| n == "all").is_some()),
-            "--towers" => a.towers = true,
+            "--nasa-balloons" => bail!("NASA's balloons are a plugin now: --plugin nasa-balloons (or nasa-balloons:all), from mapterm-plugins"),
+            "--towers" => bail!("antenna structures are a plugin now: --plugin towers, from mapterm-plugins"),
             "--streetview" | "--mapillary" => a.streetview = true,
             "--census" => a.census = true,
             "--census-map" => {
@@ -675,7 +654,7 @@ fn args() -> Result<Args> {
                 a.sky = Some(name.map(|n| mapterm::gibs::Sky::named(&n).expect("checked")));
             }
             "--alerts" => a.alerts = true,
-            "--outages" => a.outages = true,
+            "--outages" => bail!("power outages are a plugin now: --plugin outages, from mapterm-plugins"),
             "--fires" | "--wildfires" => bail!("wildfires are a plugin now: --plugin fires, from mapterm-plugins"),
             "--floods" | "--rivers" | "--gauges" => a.floods = true,
             "--tfrs" | "--tfr" | "--restrictions" => bail!("flight restrictions are a plugin now: --plugin tfrs, from mapterm-plugins"),
@@ -834,14 +813,11 @@ fn live_sources(key: &str) -> &'static [&'static str] {
         "ships" => &[SHIPS],
         "satellites" => &[SATS],
         "balloons" => &[BALLOONS, STATIONS, STATION_LINKS, STATION_AREAS, STATION_LINK_TILES, LAUNCH_SITES],
-        "nasa" => &[NASA, NASA_TRACKS],
-        "towers" => &[TOWERS],
         "mapillary" => &[MLY, MLY_TILES],
         "census" => &[CENSUS],
         "census-map" => &[CMAP, CMAP_TILES, CMAP_BG],
         "alerts" => &[ALERTS, ALERT_TILES],
         "gauges" => &[GAUGES],
-        "outages" => &[OUTAGES, OUTAGE_TILES],
         "closures" => &[CLOSURES, CLOSURE_TILES],
         _ => &[],
     }
@@ -1306,12 +1282,6 @@ const SHIPS: &str = "ships";
 const BALLOONS: &str = "balloons";
 /// The stations receiving the balloons, and the lines from the selected balloon to them.
 const STATIONS: &str = "balloon-stations";
-/// NASA's scientific balloons (--nasa-balloons) and their tracks.
-const NASA: &str = "nasa-balloons";
-/// The FCC's registered antenna structures (--towers).
-const TOWERS: &str = "fcc-towers";
-/// Towers are drawn from this zoom (142,000 of them).
-const TOWERS_MIN_ZOOM: f64 = 8.0;
 /// The census tract clicked (with --census): its outline.
 const CENSUS: &str = "census-tract";
 /// The census map (--census-map): areas shaded by a measure, and their image tiles.
@@ -1323,7 +1293,6 @@ const CMAP_BG: &str = "census-map-bg";
 const MLY: &str = "mapillary-coverage";
 /// Its sequence lines as image tiles, where the terminal shows images.
 const MLY_TILES: &str = "mapillary-coverage-tiles";
-const NASA_TRACKS: &str = "nasa-tracks";
 const STATION_LINKS: &str = "balloon-links";
 /// The stations' areas (where each is, somewhere inside).
 const STATION_AREAS: &str = "balloon-station-areas";
@@ -1364,10 +1333,6 @@ const PHOTO_IMAGE: u32 = 4_000_000_007;
 const ALERT_LAYERS: [&str; 3] = ["alerts-fill", "alerts-line", "alerts-selected"];
 /// The alert areas as image tiles drawn here (where it does).
 const ALERT_TILES: &str = "alert-tiles";
-/// The outage areas' style layers (braille, where the terminal doesn't show images).
-const OUTAGE_LAYERS: [&str; 3] = ["outages-fill", "outages-line", "outages-selected"];
-/// The outage areas as image tiles drawn here (where it does).
-const OUTAGE_TILES: &str = "outage-tiles";
 /// --ais draws ships this many seconds in the past (ships under way report every 2 to 10 s;
 /// small boats every 30 s, which past the last fix move along their course).
 const AIS_DELAY: f64 = 10.0;
@@ -1595,7 +1560,6 @@ fn find(
 struct HelpOn {
     radar: bool,
     alerts: bool,
-    outages: bool,
     live: bool,
     sats: bool,
 }
@@ -1649,8 +1613,8 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
             ],
         ),
     ];
-    if on.live || on.alerts || on.outages {
-        let areas = on.alerts || on.outages;
+    if on.live || on.alerts {
+        let areas = on.alerts;
         let click = match (on.live, areas) {
             (true, true) => ("click · Tab", "select (aircraft, ship, satellite; or click an area)"),
             (true, false) => ("click · Tab", "select (aircraft, ship, satellite)"),
@@ -2214,7 +2178,6 @@ fn draw_switcher(
 /// The --sats source and layer.
 const SATS: &str = "satellites";
 const ALERTS: &str = "alerts";
-const OUTAGES: &str = "outages";
 
 /// `HH:MM` (UTC) of a Unix time.
 /// The time zone times are shown in: this computer's, or UTC with --utc.
@@ -2699,30 +2662,6 @@ fn draw_route(f: &mut ratatui::Frame, area: Rect, routes: &[mapterm::route::Rout
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
-/// What the --outages task sends.
-enum OutageMsg {
-    /// A feed's level's outlines, by key.
-    Outlines(usize, mapterm::outages::Level, std::collections::HashMap<String, serde_json::Value>),
-    /// A feed's level's figures (finer areas: those with customers out).
-    Counts(usize, mapterm::outages::Level, Vec<mapterm::outages::Area>),
-    /// Why a request failed.
-    Error(String),
-}
-
-/// "WEST PENN POWER COMPANY" as "West Penn Power Company" (short words like "&" kept).
-fn title_words(s: &str) -> String {
-    if s.chars().any(|c| c.is_lowercase()) {
-        return s.to_string();
-    }
-    s.split_whitespace()
-        .map(|w| {
-            let mut c = w.chars();
-            c.next().map(|f| f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect::<String>()).unwrap_or_default()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// A time with its weekday when it isn't today: "03:00", "Fri 03:00".
 fn day_hhmm(t: f64) -> String {
     let day = |t: f64| ((t + zone().at(t).0 as f64) / 86400.0).floor();
@@ -2732,64 +2671,6 @@ fn day_hhmm(t: f64) -> String {
         let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(day(t) as i64).rem_euclid(7) as usize];
         format!("{wd} {}", hhmm(t))
     }
-}
-
-/// The --outages panel for the selected county, municipality or ZIP code.
-fn draw_outage(f: &mut ratatui::Frame, area: Rect, o: &mapterm::outages::Area) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" power outage ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (r, g, b) = mapterm::outages::rgb(o);
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let mut l = vec![Line::from(Span::styled(format!(" {}", o.title()), TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)))];
-    let under = match &o.county {
-        Some(c) => format!(" {c} County, {}", o.state),
-        None if o.kind == "county" => format!(" {}", o.state),
-        None => format!(" {}, {}", o.kind, o.state),
-    };
-    l.push(Line::from(Span::styled(under, dim)));
-    l.push(Line::default());
-    l.push(Line::from(vec![key("out"), Span::styled(format!("{} customers", thousands(o.out as usize)), TStyle::new().fg(Color::Rgb(r, g, b)))]));
-    if let (Some(served), Some(share)) = (o.served, o.share()) {
-        l.push(Line::from(vec![key("served"), Span::raw(format!("{} (estimated)", thousands(served as usize)))]));
-        let pct = share * 100.0;
-        l.push(Line::from(vec![key("share"), Span::raw(if pct > 0.0 && pct < 1.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") })]));
-    } else {
-        l.push(Line::from(vec![key("served"), Span::styled("not given for this area", dim)]));
-    }
-    if let (Some(c), Some(county)) = (o.county_out, &o.county) {
-        l.push(Line::from(vec![key("county"), Span::raw(format!("{} out in {county} County", thousands(c as usize)))]));
-    }
-    for (i, (u, n)) in o.utilities.iter().take(6).enumerate() {
-        l.push(Line::from(vec![
-            key(if i == 0 { "utility" } else { "" }),
-            Span::raw(format!("{} ", title_words(u))),
-            Span::styled(thousands(*n as usize), dim),
-        ]));
-    }
-    if let Some(t) = o.restore {
-        l.push(Line::from(vec![key("back by"), Span::raw(format!("{} (the utility's estimate)", day_hhmm(t)))]));
-    }
-    if !o.causes.is_empty() {
-        l.push(Line::from(vec![key("cause"), Span::raw(o.causes.join(", "))]));
-    }
-    if let Some(t) = o.updated {
-        let ago = ((unix_now() - t) / 60.0).max(0.0).round();
-        l.push(Line::from(vec![key("updated"), Span::raw(format!("{} · {ago:.0} min ago", hhmm(t)))]));
-    }
-    if let Some(d) = &o.disclaimer {
-        l.push(Line::default());
-        l.push(Line::from(Span::styled(format!(" {d}"), dim)));
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(format!(" From {}: the utilities' reports to the state, every 15 minutes.", o.source), dim)));
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
 /// The --sondes panel for the selected balloon: its readings, and where it's predicted to land.
@@ -3227,7 +3108,7 @@ fn apply_toggles(map: &mut Map, base: &std::collections::HashMap<String, bool>, 
             || id == ROUTE
             || id == format!("{ROUTE}-line")
             || [CLOSURES, GAUGES].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
-            || [STATIONS, STATION_LINKS, NASA, NASA_TRACKS, LAUNCH_SITES, TOWERS].contains(&id.as_str())
+            || [STATIONS, STATION_LINKS, LAUNCH_SITES].contains(&id.as_str())
             || id.starts_with(MLY)
             || id.starts_with(STATION_AREAS)
             || (id.starts_with("plugin-") && id.contains("-style-"));
@@ -3263,8 +3144,6 @@ fn base_visibility(map: &Map) -> std::collections::HashMap<String, bool> {
 const STARTABLE: &[(&str, &str)] = &[
     ("aircraft", "--adsb"),
     ("balloons", "--sondes"),
-    ("nasa", "--nasa-balloons"),
-    ("towers", "--towers"),
     ("mapillary", "--streetview"),
     ("census", "--census"),
     ("census-map", "--census-map"),
@@ -3276,7 +3155,6 @@ const STARTABLE: &[(&str, &str)] = &[
     ("scenes", "--scenes"),
     ("satellites", "--sats"),
     ("ships", "--ais"),
-    ("outages", "--outages"),
 ];
 
 /// The census tract outline: source and layers [`CENSUS`], under what moves.
@@ -3417,7 +3295,7 @@ fn restyle_plugin(map: &mut Map, i: usize, layers: Vec<StyleLayer>, areas: bool)
     map.add_layers(rest, before.as_deref())
 }
 
-/// What's drawn over the area layers (outages, plugins' areas, alerts).
+/// What's drawn over the area layers (plugins' areas, alerts).
 const OVER_AREAS: &[&str] = &[CLOSURES, CLOSURE_TILES, ROUTE, ROUTE_TILES, GAUGES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
 
 /// An empty GeoJSON source.
@@ -3483,73 +3361,6 @@ fn add_balloons(map: &mut Map, link_tiles: &Arc<mapterm::areas::AreaTiles>, befo
     }
     add_points(map, STATIONS, SONDE_CREDIT, mapterm::sondehub::station_layer(STATIONS, STATIONS), before)?;
     add_points(map, BALLOONS, SONDE_CREDIT, mapterm::sondehub::layer(BALLOONS, BALLOONS), before)
-}
-
-/// NASA's balloons over their tracks, under `before` (None: on top).
-fn add_nasa(map: &mut Map, before: Option<&str>) -> Result<()> {
-    add_points(map, NASA_TRACKS, mapterm::csbf::CREDIT, mapterm::csbf::track_layer(NASA_TRACKS, NASA_TRACKS), before)?;
-    add_points(map, NASA, mapterm::csbf::CREDIT, mapterm::csbf::layer(NASA, NASA), before)
-}
-
-/// What the NASA balloon task sends: the flights read, a flight's track, or what failed.
-enum NasaMsg {
-    Flights(Vec<mapterm::csbf::Flight>),
-    Track(String, Vec<mapterm::csbf::TrackPoint>),
-    Error(String),
-}
-
-/// --nasa-balloons: the flights the campaigns link to (looked for hourly), the pages of the
-/// recent ones every 2 minutes (all of them after each look), and the recent flights' tracks
-/// every 10 minutes (`all`: every flight's track, once).
-fn spawn_nasa(tx: mpsc::UnboundedSender<NasaMsg>, all: bool) {
-    use mapterm::csbf;
-    tokio::spawn(async move {
-        let mut urls: Vec<String> = Vec::new();
-        let mut looked: Option<Instant> = None;
-        let mut flights: std::collections::HashMap<String, csbf::Flight> = std::collections::HashMap::new();
-        let mut tracked: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
-        loop {
-            let mut read_all = false;
-            if looked.is_none_or(|t| t.elapsed() >= Duration::from_secs(csbf::DISCOVER)) {
-                match csbf::discover().await {
-                    Ok(u) => (urls, looked, read_all) = (u, Some(Instant::now()), true),
-                    Err(e) => {
-                        if tx.send(NasaMsg::Error(format!("{e:#}"))).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-            let now = unix_now();
-            for u in &urls {
-                let recent = flights.get(u).is_none_or(|f| now - f.t <= csbf::RECENT);
-                if (read_all || recent)
-                    && let Ok(Some(f)) = csbf::flight(u).await
-                {
-                    flights.insert(u.clone(), f);
-                }
-            }
-            if tx.send(NasaMsg::Flights(flights.values().cloned().collect())).is_err() {
-                return;
-            }
-            for f in flights.values() {
-                let recent = now - f.t <= csbf::RECENT;
-                let due = match tracked.get(&f.id) {
-                    None => recent || all,
-                    Some(t) => recent && t.elapsed() >= Duration::from_secs(600),
-                };
-                if let (true, Some(url)) = (due, &f.track_url) {
-                    tracked.insert(f.id.clone(), Instant::now());
-                    if let Ok(pts) = csbf::track(url).await
-                        && tx.send(NasaMsg::Track(f.id.clone(), pts)).is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(csbf::REFRESH)).await;
-        }
-    });
 }
 
 /// The aircraft and their trails, from `feed`, under `before` (None: on top).
@@ -4752,73 +4563,12 @@ fn spawn_radar(rvtx: mpsc::UnboundedSender<Result<mapterm::rainviewer::Scans>>) 
     });
 }
 
-/// --outages: each state's outlines once and counts every 5 minutes.
-fn spawn_outages(outx: mpsc::UnboundedSender<OutageMsg>) {
-    tokio::spawn(async move {
-        use mapterm::outages::{FEEDS, Level, counts, outlines};
-        let mut tags: std::collections::HashMap<(usize, Level), Option<String>> = std::collections::HashMap::new();
-        let mut have: std::collections::HashSet<(usize, Level)> = std::collections::HashSet::new();
-        loop {
-            let mut failed = false;
-            // Every state's counties first, as they're shown first, then the finer areas.
-            for level in [Level::County, Level::Local] {
-                for (i, feed) in FEEDS.iter().enumerate().filter(|(_, f)| f.layer(level).is_some()) {
-                    if !have.contains(&(i, level)) {
-                        let m = match outlines(feed, level).await {
-                            Ok(o) => {
-                                have.insert((i, level));
-                                OutageMsg::Outlines(i, level, o)
-                            }
-                            Err(e) => {
-                                failed = true;
-                                OutageMsg::Error(format!("{e:#}"))
-                            }
-                        };
-                        if outx.send(m).is_err() {
-                            return;
-                        }
-                    }
-                    let tag = tags.get(&(i, level)).cloned().flatten();
-                    let m = match counts(feed, level, tag.as_deref()).await {
-                        Ok(Some((areas, t))) => {
-                            tags.insert((i, level), t);
-                            Some(OutageMsg::Counts(i, level, areas))
-                        }
-                        Ok(None) => None,
-                        Err(e) => {
-                            failed = true;
-                            Some(OutageMsg::Error(format!("{e:#}")))
-                        }
-                    };
-                    if let Some(m) = m
-                        && outx.send(m).is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(if failed { 900 } else { 300 })).await;
-        }
-    });
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut a = args()?;
     // Live or hazard data on the map: the disclaimer shows with the credits.
-    let live_data = |a: &Args| {
-        a.adsb.is_some()
-            || a.ais
-            || a.sats.is_some()
-            || a.sondes
-            || a.nasa.is_some()
-            || a.radar
-            || a.alerts
-            || a.outages
-            || a.floods
-            || a.closures
-            || !a.plugins.is_empty()
-    };
+    let live_data =
+        |a: &Args| a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.radar || a.alerts || a.floods || a.closures || !a.plugins.is_empty();
     // Road closures over rendered roads: Esri's Dark Gray Canvas underneath (quiet greys,
     // made for overlays, no labels of its own), with mapterm's road and place names on top;
     // unless another map was asked for.
@@ -4915,7 +4665,7 @@ async fn main() -> Result<()> {
         let schema = detect_schema(&src, &cam).await;
         // Watching weather over the default basemap: the weather style; aircraft, ships or
         // satellites alone, the aviation style; unless --light.
-        if (a.radar || a.alerts || a.outages || a.floods || suits("weather")) && a.source.is_none() && !a.light {
+        if (a.radar || a.alerts || a.floods || suits("weather")) && a.source.is_none() && !a.light {
             map = Map::weather(src, schema)?;
         } else if (a.closures || suits("roads")) && a.source.is_none() && !a.light {
             map = Map::roads(src, schema)?;
@@ -4937,7 +4687,7 @@ async fn main() -> Result<()> {
     let builtin_source = a.source.clone().unwrap_or_else(|| OPENFREEMAP.to_string());
     let mut styles: Vec<String> = a.style.iter().cloned().collect();
     let default_dark = a.style.is_none() && a.source.is_none() && !a.light;
-    if (a.radar || a.alerts || a.outages || a.floods || suits("weather")) && default_dark {
+    if (a.radar || a.alerts || a.floods || suits("weather")) && default_dark {
         styles.push(WEATHER.to_string());
     } else if (a.closures || suits("roads")) && default_dark {
         styles.push(ROADS.to_string());
@@ -5090,19 +4840,6 @@ async fn main() -> Result<()> {
         }
         legend.push((id, color));
     }
-    // Power outages (--outages): under the alerts.
-    let outage_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
-    let add_outages = |map: &mut Map, before: Option<&str>| -> Result<()> {
-        let credit = mapterm::outages::credit();
-        let tiles = match mapterm::kitty::supported() {
-            true => Some((OUTAGE_TILES, MapSource::raster(mapterm::areas::tile_source(outage_tiles.clone(), "outages", &credit)?), &OUTAGE_LAYERS[..])),
-            false => None,
-        };
-        add_areas(map, OUTAGES, &credit, mapterm::outages::layers(OUTAGES)?, tiles, before)
-    };
-    if a.outages {
-        add_outages(&mut map, None)?;
-    }
     // Weather alerts (--alerts): under everything that moves.
     let alert_tiles = std::sync::Arc::new(mapterm::nws::AlertTiles::default());
     // Where the terminal shows images, the areas are tiles drawn here, moved like imagery;
@@ -5142,14 +4879,6 @@ async fn main() -> Result<()> {
         add_points(&mut map, SHIPS, "aisstream.io", mapterm::ais::layer(SHIPS, SHIPS), above.as_deref())?;
     }
     // Live weather balloons (--sondes), between the ships and the aircraft.
-    if a.nasa.is_some() {
-        let above = map.layer_ids().into_iter().find(|id| *id == TRAILS || *id == AIRCRAFT).map(str::to_string);
-        add_nasa(&mut map, above.as_deref())?;
-    }
-    if a.towers {
-        let above = under(&map, MOVING);
-        add_points(&mut map, TOWERS, mapterm::towers::CREDIT, mapterm::towers::layer(TOWERS, TOWERS), above.as_deref())?;
-    }
     // The lines from a selected balloon to the stations hearing it, as image tiles.
     let link_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
     if a.sondes {
@@ -5610,19 +5339,6 @@ async fn main() -> Result<()> {
     if a.radar {
         spawn_radar(rvtx.clone());
     }
-    // --outages: each level's outlines once (kept on disk for 30 days), then its counts every
-    // 5 minutes (the state updates them every 15) with their ETag; counties first, as
-    // they're shown first.
-    let mut outages = mapterm::outages::Outages::default();
-    // What the outage layer was last built from: new data since, the level, the selection.
-    let mut outages_new = false;
-    let mut outage_level: Option<mapterm::outages::Level> = None;
-    let mut outage_shown_selected: Option<String> = None;
-    let mut selected_outage: Option<String> = None;
-    let (outx, mut outrx) = mpsc::unbounded_channel::<OutageMsg>();
-    if a.outages {
-        spawn_outages(outx.clone());
-    }
     // --alerts: the NWS list every 5 minutes (with its ETag), and zone outlines one a second
     // (from the disk cache at once), the most severe alerts' first.
     let mut alerts: Vec<mapterm::nws::Alert> = Vec::new();
@@ -5840,27 +5556,6 @@ async fn main() -> Result<()> {
     let (sonde_area_tx, sonde_area_rx) = tokio::sync::watch::channel::<Option<mapterm::sondehub::Area>>(None);
     let (sonde_sel_tx, sonde_sel_rx) = tokio::sync::watch::channel::<Option<String>>(None);
     let (btx, mut brx) = mpsc::unbounded_channel::<mapterm::sondehub::Event>();
-    // --nasa-balloons: the flights and their tracks, drawn again when either comes.
-    let mut nasa_flights: Vec<mapterm::csbf::Flight> = Vec::new();
-    let mut nasa_tracks: std::collections::HashMap<String, Vec<mapterm::csbf::TrackPoint>> = std::collections::HashMap::new();
-    let mut nasa_new = false;
-    let (nasatx, mut nasarx) = mpsc::unbounded_channel::<NasaMsg>();
-    // --towers: the FCC's structures (read once, kept a week), and the view they were last
-    // drawn for.
-    let mut towers: Vec<mapterm::towers::Tower> = Vec::new();
-    let mut towers_drawn: Option<(i32, i64, i64)> = None;
-    let (towertx, mut towerrx) = mpsc::unbounded_channel::<Result<Vec<mapterm::towers::Tower>>>();
-    let load_towers = |tx: mpsc::UnboundedSender<Result<Vec<mapterm::towers::Tower>>>| {
-        tokio::spawn(async move {
-            let _ = tx.send(mapterm::towers::load().await);
-        });
-    };
-    if a.towers {
-        load_towers(towertx.clone());
-    }
-    if let Some(all) = a.nasa {
-        spawn_nasa(nasatx.clone(), all);
-    }
     if a.sondes {
         tokio::spawn(mapterm::sondehub::stream(sonde_area_rx.clone(), sonde_sel_rx.clone(), btx.clone()));
     }
@@ -5906,8 +5601,6 @@ async fn main() -> Result<()> {
             "ships" => ais_key.is_some(),
             "satellites" => a.sats.is_some(),
             "balloons" => a.sondes,
-            "nasa" => a.nasa.is_some(),
-            "towers" => a.towers,
             "mapillary" => a.streetview,
             "census" => a.census,
             "census-map" => a.census_map.is_some(),
@@ -5916,7 +5609,6 @@ async fn main() -> Result<()> {
             "scenes" => scenes.is_some(),
             "alerts" => a.alerts,
             "gauges" => a.floods,
-            "outages" => a.outages,
             "closures" => a.closures,
             _ => false,
         })
@@ -6160,17 +5852,6 @@ async fn main() -> Result<()> {
                     (alerts_list_new, alerts_zones_new, alerts_drawn, alerts_in_force) = (false, false, Instant::now(), in_force);
                 }
             }
-            // The outages at the level the zoom shows: rebuilt when new figures or outlines
-            // arrive, the level changes, or another area is selected.
-            if a.outages {
-                let level = mapterm::outages::Level::at(draw_cam.zoom);
-                if outages_new || outage_level != Some(level) || selected_outage != outage_shown_selected {
-                    map.set_data(OUTAGES, &outages.features(level, selected_outage.as_deref()))?;
-                    outage_tiles.set(outages.shapes(level, selected_outage.as_deref()));
-                    map.put_raster_tile(OUTAGE_TILES, None, true);
-                    (outages_new, outage_level, outage_shown_selected) = (false, Some(level), selected_outage.clone());
-                }
-            }
             // Highlight the selected feature and the clicked spot.
             let mut overlays = Vec::new();
             if let Some(p) = picks.get(sel) {
@@ -6391,13 +6072,12 @@ async fn main() -> Result<()> {
                 let balloon = selected_balloon.as_deref().and_then(|s| balloons.get(s, unix_now() - SONDE_DELAY));
                 let sat = sats.iter().find(|s| Some(s.norad) == selected_sat).and_then(|s| Some((s, s.at(unix_now())?)));
                 let alert = selected_alert.as_ref().and_then(|id| alerts.iter().find(|a| &a.id == id));
-                let outage = selected_outage.as_deref().and_then(|k| outages.find(k));
                 let show_route = (route_panel && !routes.is_empty()).then_some(routes.as_slice());
                 let closure = selected_closure.as_deref().and_then(|k| closures.values().flatten().find(|c| c.key == k));
                 let gauge = selected_gauge.as_deref().and_then(|id| gauges.iter().find(|g| g.lid == id));
                 let site = selected_site.as_deref().and_then(|id| launch_sites.iter().find(|s| s.id == id));
                 let panel_w =
-                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || gauge.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
+                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || gauge.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
                         // Walking, the photo takes more of the screen.
                         if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
@@ -6423,9 +6103,6 @@ async fn main() -> Result<()> {
                     }
                     if let Some(lg) = cmap_legend.as_ref().filter(|_| a.census_map.is_some() && !live_off.contains_key("census-map")) {
                         legends.push(lg.clone());
-                    }
-                    if a.outages && !live_off.contains_key("outages") {
-                        legends.extend(outages.legends(mapterm::outages::Level::at(cam.zoom)));
                     }
                     if a.floods && !gauges.is_empty() && !live_off.contains_key("gauges") {
                         legends.push(mapterm::floods::legend(&gauges));
@@ -6518,10 +6195,6 @@ async fn main() -> Result<()> {
                         draw_alert(f, panel, al);
                         Vec::new()
                     }
-                    _ if let Some(o) = outage => {
-                        draw_outage(f, panel, o);
-                        Vec::new()
-                    }
                     _ if let Some(r) = show_route => {
                         draw_route(f, panel, r, route_pick);
                         Vec::new()
@@ -6535,7 +6208,6 @@ async fn main() -> Result<()> {
                     let on = HelpOn {
                         radar: radar.is_some(),
                         alerts: a.alerts,
-                        outages: a.outages,
                         live: adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some(),
                         sats: a.sats.is_some(),
                     };
@@ -6630,29 +6302,6 @@ async fn main() -> Result<()> {
                     let of = sat_filter.describe();
                     spans.push(Span::styled(format!("◇ {} sats{of} ", sats.len()), st));
                 }
-                if a.towers && !live_off.contains_key("towers") {
-                    let text = if towers.is_empty() {
-                        "Ψ … ".to_string()
-                    } else if cam.zoom < TOWERS_MIN_ZOOM {
-                        "Ψ zoom in for towers ".to_string()
-                    } else {
-                        let vp = Viewport::new(&cam, map_area);
-                        let (w, n) = vp.cell_to_lonlat(0, 0);
-                        let (e, s) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                        let inview = towers.iter().filter(|t| t.lon >= w && t.lon <= e && t.lat >= s && t.lat <= n).count();
-                        format!("Ψ {} towers ", thousands(inview))
-                    };
-                    spans.push(Span::styled(text, TStyle::new().fg(Color::Rgb(0x8a, 0xa4, 0xc8))));
-                }
-                if a.nasa.is_some() && !live_off.contains_key("nasa") {
-                    let flying = nasa_flights.iter().filter(|f| unix_now() - f.t <= mapterm::csbf::RECENT).count();
-                    let text = match (flying, status.get("nasa").and_then(|s| s.updated)) {
-                        (_, None) => "◓ … ".to_string(),
-                        (0, _) => "◓ no NASA balloons flying ".to_string(),
-                        (n, _) => format!("◓ {n} NASA balloon{} ", if n == 1 { "" } else { "s" }),
-                    };
-                    spans.push(Span::styled(text, TStyle::new().fg(Color::Rgb(0xff, 0x6b, 0x6b))));
-                }
                 if a.sondes && !live_off.contains_key("balloons") {
                     let st = TStyle::new().fg(Color::Rgb(127, 178, 255));
                     spans.push(Span::styled(format!("▲ {} sondes{} ", balloons.len(), sonde_state), st));
@@ -6714,17 +6363,6 @@ async fn main() -> Result<()> {
                 }
                 for t in plugin_status.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).filter_map(|(_, t)| t.as_ref()) {
                     spans.push(Span::styled(format!("{} ", t.text), text_style(t)));
-                }
-                if a.outages && !live_off.contains_key("outages") {
-                    let st = TStyle::new().fg(Color::Rgb(0xff, 0xb4, 0x46));
-                    let totals = outages.totals();
-                    let text = if totals.is_empty() {
-                        "⚡ … ".to_string()
-                    } else {
-                        let each: Vec<String> = totals.iter().map(|(st, n)| format!("{st} {}", thousands(*n as usize))).collect();
-                        format!("⚡ {} out ", each.join(" · "))
-                    };
-                    spans.push(Span::styled(text, st));
                 }
                 // The clock: live, or stopped (or playing) at a time; then the radar scan shown
                 // and how old it is (live, the latest scan is a few minutes old).
@@ -7475,28 +7113,6 @@ async fn main() -> Result<()> {
                     });
                 }
             }
-            // Towers around the view, drawn again when it moves a quarter of its width (or the
-            // zoom changes); none zoomed out.
-            if a.towers && !towers.is_empty() && map_area.width > 0 {
-                let vp = Viewport::new(&cam, map_area);
-                let (west, north) = vp.cell_to_lonlat(0, 0);
-                let (east, south) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                let step = ((east - west).abs() / 4.0).max(1e-9);
-                let key = if cam.zoom >= TOWERS_MIN_ZOOM { (cam.zoom.floor() as i32, (cam.lon / step).round() as i64, (cam.lat / step).round() as i64) } else { (-1, 0, 0) };
-                if towers_drawn != Some(key) {
-                    towers_drawn = Some(key);
-                    let (dx, dy) = ((east - west).abs() / 2.0, (north - south).abs() / 2.0);
-                    let pts = if key.0 < 0 { serde_json::json!({"type": "FeatureCollection", "features": []}) } else { mapterm::towers::points(&towers, (west - dx, south - dy, east + dx, north + dy)) };
-                    map.set_data(TOWERS, &pts)?;
-                }
-            }
-            if let (Some(all), true) = (a.nasa, nasa_new) {
-                nasa_new = false;
-                let now = unix_now();
-                map.set_data(NASA, &mapterm::csbf::points(&nasa_flights, now, all))?;
-                let shown: HashSet<&String> = nasa_flights.iter().filter(|f| all || now - f.t <= mapterm::csbf::RECENT).map(|f| &f.id).collect();
-                map.set_data(NASA_TRACKS, &mapterm::csbf::track_lines(nasa_tracks.iter().filter(|(id, _)| shown.contains(id))))?;
-            }
             if a.sondes && !balloons.is_empty() && balloons_drawn.elapsed() >= Duration::from_millis(250) {
                 balloons_drawn = Instant::now();
                 balloons.prune(unix_now());
@@ -7902,18 +7518,6 @@ async fn main() -> Result<()> {
                                     mapillary_token = Some(token);
                                     a.streetview = true;
                                 }
-                                "towers" => {
-                                    a.towers = true;
-                                    let before = under(&map, MOVING);
-                                    add_points(&mut map, TOWERS, mapterm::towers::CREDIT, mapterm::towers::layer(TOWERS, TOWERS), before.as_deref())?;
-                                    load_towers(towertx.clone());
-                                }
-                                "nasa" => {
-                                    a.nasa = Some(false);
-                                    let before = under(&map, &[TRAILS, AIRCRAFT, SATS]);
-                                    add_nasa(&mut map, before.as_deref())?;
-                                    spawn_nasa(nasatx.clone(), false);
-                                }
                                 "balloons" => {
                                     a.sondes = true;
                                     let before = under(&map, &[TRAILS, AIRCRAFT, SATS]);
@@ -7981,12 +7585,6 @@ async fn main() -> Result<()> {
                                     tokio::spawn(mapterm::ais::stream(key.clone(), area_rx.clone(), stx_ais.clone()));
                                     ais_key = Some(key);
                                     trails_kitty |= mapterm::kitty::supported();
-                                }
-                                "outages" => {
-                                    a.outages = true;
-                                    let before = over_areas(&map);
-                                    add_outages(&mut map, before.as_deref())?;
-                                    spawn_outages(outx.clone());
                                 }
                                 _ => bail!("{key} can't be started yet: start mapterm with it"),
                             }
@@ -8058,7 +7656,6 @@ async fn main() -> Result<()> {
                                     "balloons" => selected_balloon = None,
                                     "alerts" => selected_alert = None,
                                     "gauges" => selected_gauge = None,
-                                    "outages" => selected_outage = None,
                                     "closures" => selected_closure = None,
                                     _ => {}
                                 }
@@ -8294,22 +7891,6 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                }
-                Some(m) = outrx.recv() => {
-                    match m {
-                        OutageMsg::Outlines(f, level, o) => outages.set_outlines(f, level, o),
-                        OutageMsg::Counts(f, level, v) => {
-                            status.entry("outages").or_default().ok(unix_now(), None);
-                            dlog(|| format!("outages: {} {:?}: {} areas, {} out", mapterm::outages::FEEDS[f].state, level, v.len(), v.iter().map(|c| c.out).sum::<u64>()));
-                            outages.set_counts(f, level, v);
-                        }
-                        OutageMsg::Error(e) => {
-                            status.entry("outages").or_default().fail(unix_now(), e.to_string());
-                            dlog(|| format!("outages: {e}"));
-                            note = Some((Instant::now(), format!("outages: {e}")));
-                        }
-                    }
-                    outages_new = true;
                 }
                 Some((z, g)) = nzrx.recv() => {
                     alert_zones.insert(z, g);
@@ -8643,38 +8224,6 @@ async fn main() -> Result<()> {
                             Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
                         }
                     }
-                }
-                Some(r) = towerrx.recv() => {
-                    match r {
-                        Ok(v) => {
-                            status.entry("towers").or_default().ok(unix_now(), Some(v.len()));
-                            dlog(|| format!("towers: {}", v.len()));
-                            towers = v;
-                            towers_drawn = None;
-                        }
-                        Err(e) => {
-                            status.entry("towers").or_default().fail(unix_now(), format!("{e:#}"));
-                            note = Some((Instant::now(), format!("towers: {e:#}")));
-                        }
-                    }
-                }
-                Some(m) = nasarx.recv() => {
-                    match m {
-                        NasaMsg::Flights(f) => {
-                            let flying = f.iter().filter(|f| unix_now() - f.t <= mapterm::csbf::RECENT).count();
-                            status.entry("nasa").or_default().ok(unix_now(), Some(flying));
-                            dlog(|| format!("nasa: {} flights, {flying} recent", f.len()));
-                            nasa_flights = f;
-                        }
-                        NasaMsg::Track(id, pts) => {
-                            nasa_tracks.insert(id, pts);
-                        }
-                        NasaMsg::Error(e) => {
-                            dlog(|| format!("nasa: {e}"));
-                            status.entry("nasa").or_default().fail(unix_now(), e);
-                        }
-                    }
-                    nasa_new = true;
                 }
                 Some(ev) = brx.recv() => {
                     match ev {
@@ -9453,7 +9002,7 @@ async fn main() -> Result<()> {
                                         photo_at = if k.code == KeyCode::Tab { (photo_at + 1) % n } else { (photo_at + n - 1) % n };
                                         fetch_image(photos[photo_at].clone(), imgtx.clone());
                                     }
-                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_outage.is_none() && selected_gauge.is_none() && selected_closure.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
+                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_gauge.is_none() && selected_closure.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
                                         route_panel = false;
                                     }
                                     KeyCode::Char('g') if !locating => {
@@ -9464,11 +9013,10 @@ async fn main() -> Result<()> {
                                             let _ = tx.send(mapterm::locate::locate(cmd.as_deref()));
                                         });
                                     }
-                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_outage.is_some() || selected_gauge.is_some() || selected_closure.is_some() || selected_balloon.is_some()) && !inspect => {
+                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_gauge.is_some() || selected_closure.is_some() || selected_balloon.is_some()) && !inspect => {
                                         selected_gauge = None;
                                         selected_closure = None;
                                         selected_alert = None;
-                                        selected_outage = None;
                                         selected_balloon = None;
                                         selected = None;
                                         selected_ship = None;
@@ -10023,7 +9571,7 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.floods || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
+                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.sondes || a.floods || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
                                         // A click on (or next to) an aircraft, else a balloon, else a
                                         // ship, selects it.
                                         let vp = Viewport::new(&last_cam, map_area);
@@ -10073,8 +9621,8 @@ async fn main() -> Result<()> {
                                             selected_alert = None;
                                         } else if let Some(id) = mapterm::floods::nearest(&gauges, &vp, dot, 4.0).filter(|_| !off("gauges")) {
                                             selected_gauge = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage) =
-                                                (None, None, None, None, None, None);
+                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert) =
+                                                (None, None, None, None, None);
                                             follow = false;
                                         } else if let Some(id) = (a.sondes && !off("balloons"))
                                             .then(|| mapterm::upperair::nearest(&launch_sites, &vp, dot, 4.0).map(|s| s.id.clone()))
@@ -10082,22 +9630,22 @@ async fn main() -> Result<()> {
                                         {
                                             // A weather balloon launch site.
                                             selected_site = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage) =
-                                                (None, None, None, None, None, None);
+                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert) =
+                                                (None, None, None, None, None);
                                             follow = false;
                                         } else if let Some(k) = (a.closures && !off("closures"))
                                             .then(|| map.query_features(&last_cam, map_area, dot))
                                             .and_then(|hits| hits.iter().filter(|p| p.source.as_deref() == Some(CLOSURES)).find_map(|p| p.prop("key").and_then(|v| v.as_str()).map(str::to_string)))
                                         {
                                             selected_closure = Some(k);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage) =
-                                                (None, None, None, None, None, None);
+                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert) =
+                                                (None, None, None, None, None);
                                             follow = false;
                                         } else if plugin_hit.is_some() {
-                                            // Over the alerts and outages, which cover whole counties.
-                                            (selected_alert, selected_outage, selected_closure, selected_gauge) = (None, None, None, None);
+                                            // Over the alerts, which cover whole counties.
+                                            (selected_alert, selected_closure, selected_gauge) = (None, None, None);
                                             (selected, selected_ship, selected_sat, selected_balloon) = (None, None, None, None);
-                                        } else if a.alerts || a.outages {
+                                        } else if a.alerts {
                                             selected_closure = None;
                                             let hits = map.query_features(&last_cam, map_area, dot);
                                             // An alert area under the click: the most severe.
@@ -10109,20 +9657,7 @@ async fn main() -> Result<()> {
                                                 .filter_map(|id| alerts.iter().find(|a| a.id == id))
                                                 .max_by_key(|a| a.severity)
                                                 .map(|a| a.id.clone());
-                                            // Else the outage area under it, at the level shown.
-                                            let level = mapterm::outages::Level::at(last_cam.zoom);
-                                            selected_outage = if selected_alert.is_some() {
-                                                None
-                                            } else {
-                                                hits.iter()
-                                                    .filter(|_| !off("outages"))
-                                                    .filter(|p| p.source.as_deref() == Some(OUTAGES))
-                                                    .filter(|p| p.prop("level").and_then(|v| v.as_str()) == Some(level.name()))
-                                                    .filter_map(|p| p.prop("key").and_then(|v| v.as_str()))
-                                                    .next()
-                                                    .map(str::to_string)
-                                            };
-                                            if selected_alert.is_some() || selected_outage.is_some() {
+                                            if selected_alert.is_some() {
                                                 (selected, selected_ship, selected_sat) = (None, None, None);
                                             }
                                         }
@@ -10132,7 +9667,7 @@ async fn main() -> Result<()> {
                                             || selected_sat.is_some()
                                             || selected_balloon.is_some()
                                             || selected_alert.is_some()
-                                            || selected_outage.is_some()
+
                                             || selected_gauge.is_some()
                                             || selected_closure.is_some()
                                             || selected_site.is_some();

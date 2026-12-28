@@ -1,5 +1,5 @@
 //! Areas (polygons) drawn as map tiles here, for terminals that show images: weather alerts
-//! and power outages. Each area is a fill and a smooth outline in its own color, drawn in
+//! and the areas of plugins (power outages, wildfires). Each area is a fill and a smooth outline in its own color, drawn in
 //! the order given (the last on top), with one optionally highlighted. Shown and moved like
 //! imagery, so panning and zooming stay images; a tile draws only the areas it touches.
 

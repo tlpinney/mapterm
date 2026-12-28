@@ -36,10 +36,9 @@ https://github.com/user-attachments/assets/8bf59b7f-3156-4820-aeeb-2b138fc5bc2b
   SondeHub, gliding between reports with trails; satellites placed from their orbits;
   weather radar you can play back over the last two hours and US weather alerts;
   river and
-  creek levels with flood stages (NOAA); county road closures and work zones (MD, VA, DE, NJ); power outages
-  by county, town and ZIP code in Pennsylvania and Maryland;
-  and your own location. More, such as earthquakes, wildfires and FAA flight restrictions,
-  as plugins.
+  creek levels with flood stages (NOAA); county road closures and work zones (MD, VA, DE, NJ);
+  and your own location. More as plugins: earthquakes, US wildfires, FAA flight
+  restrictions, power outages, antenna structures, NASA's balloons.
 - **Search and inspect:** find a place and fly there; point at anything to see its
   features and properties, and copy them as JSON.
 - **Scriptable:** `--snapshot` prints a frame as text, ANSI or HTML, and `--pick` prints
@@ -159,8 +158,7 @@ out for a run:
 - [Live layers](docs/live-layers.md): your location, weather radar (`--radar`) and alerts (`--alerts`), aircraft (`--adsb`), ships
   (`--ais`), weather balloons (`--sondes`), satellites (`--sats`), data
   plugins (`--plugin`), river levels (`--floods`), road closures (`--closures`),
-  directions (`--route`), power outages
-  (`--outages`)
+  directions (`--route`)
 - [Use it in your own app](docs/library.md): the library API
 - [Network and proxies](docs/network.md): `--proxy` (SOCKS5 or HTTP) for everything
   mapterm fetches

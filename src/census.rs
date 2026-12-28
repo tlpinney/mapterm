@@ -542,7 +542,7 @@ async fn boundaries(name: &str) -> Result<Vec<Shape>> {
             b
         }
     };
-    let files = crate::towers::unzip(&zip, |n| [".shp", ".dbf", ".prj", ".cpg"].iter().any(|e| n.ends_with(e)))?;
+    let files = crate::zip::unzip(&zip, |n| [".shp", ".dbf", ".prj", ".cpg"].iter().any(|e| n.ends_with(e)))?;
     let part = |ext: &str| files.iter().find(|(n, _)| n.ends_with(ext)).map(|(_, b)| b.as_slice());
     let shp = part(".shp").with_context(|| format!("{name}: no .shp"))?;
     let gj = crate::shp::to_geojson(&crate::shp::Parts { shp, dbf: part(".dbf"), prj: part(".prj"), cpg: part(".cpg") })?;

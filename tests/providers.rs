@@ -5,18 +5,10 @@
 //! `cargo test --test providers -- --ignored`. One small request per provider, to stay well
 //! within each one's fair use (aisstream.io needs a key and isn't checked).
 
-use mapterm::outages::{FEEDS, Level};
-
 /// One runtime for every test (mapterm shares one HTTP client; see tests/network.rs).
 fn block_on<F: std::future::Future>(f: F) -> F::Output {
     static RT: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().expect("tokio runtime"));
     RT.block_on(f)
-}
-
-/// Whether the request never got through (no connection, or timed out), as opposed to an
-/// answer mapterm couldn't use.
-fn unreachable(e: &anyhow::Error) -> bool {
-    e.chain().filter_map(|c| c.downcast_ref::<reqwest::Error>()).any(|r| r.is_connect() || r.is_timeout())
 }
 
 /// Seconds since 1970.
@@ -78,38 +70,6 @@ fn rainviewer_radar() {
         let s = mapterm::rainviewer::frames().await.expect("RainViewer index");
         assert!(s.past.len() >= 6, "only {} scans", s.past.len());
         assert!((s.generated as f64) > now() - 3600.0, "the index is over an hour old");
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
-fn state_power_outages() {
-    block_on(async {
-        for feed in &FEEDS {
-            // PennDOT's server sometimes won't take connections from CI's cloud addresses
-            // (it answers fine elsewhere): try twice, then skip that state with a warning.
-            // Anything else, such as a changed format, still fails.
-            let mut tries = 0;
-            let answer = loop {
-                tries += 1;
-                match mapterm::outages::counts(feed, Level::County, None).await {
-                    Ok(answer) => break Some(answer.expect("an answer")),
-                    Err(e) if unreachable(&e) && tries < 2 => tokio::time::sleep(std::time::Duration::from_secs(30)).await,
-                    Err(e) if unreachable(&e) => {
-                        eprintln!("warning: skipping {}: server unreachable from here: {e:#}", feed.state);
-                        break None;
-                    }
-                    Err(e) => panic!("{} counts: {e:#}", feed.state),
-                }
-            };
-            let Some((areas, _)) = answer else { continue };
-            assert!(areas.len() >= 20, "{}: only {} counties", feed.state, areas.len());
-            assert!(areas.iter().any(|a| a.served.is_some_and(|s| s > 1000)), "{}: no customers served", feed.state);
-            let outlines = mapterm::outages::outlines(feed, Level::County).await.unwrap_or_else(|e| panic!("{} outlines: {e:#}", feed.state));
-            assert!(areas.iter().filter(|a| outlines.contains_key(&a.key)).count() >= areas.len() * 9 / 10, "{}: outlines don't match counties", feed.state);
-            // The finer level answers (it may have nobody out).
-            mapterm::outages::counts(feed, Level::Local, None).await.unwrap_or_else(|e| panic!("{} local: {e:#}", feed.state));
-        }
     });
 }
 

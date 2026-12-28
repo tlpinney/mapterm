@@ -18,8 +18,9 @@ All notable changes to mapterm are listed here. The format follows
   and which feature is clicked; the plugin sends its layer when it changes, a legend, a
   status line and the panel for the feature clicked. Plugins can also say how they're
   drawn, as MapLibre style layers (`style` in `--describe`), and over which basemap
-  (`basemap`). They're in `L` and `D` with the other layers. Earthquakes, US wildfires and
-  FAA flight restrictions are ones: `--plugin quakes`, `fires`, `tfrs`. Those without `serve` work as
+  (`basemap`). They're in `L` and `D` with the other layers. There are plugins
+  for earthquakes, US wildfires, FAA flight restrictions, power outages, antenna structures
+  and NASA's balloons (`quakes`, `fires`, `tfrs`, `outages`, `towers`, `nasa-balloons`). Those without `serve` work as
   before. `mapterm::plugin`.
 
 - Plugins start from `L`: those installed (programs called `mapterm-NAME` on the PATH) are
@@ -29,6 +30,8 @@ All notable changes to mapterm are listed here. The format follows
 - A plugin layer can say its polygons are shaded `areas`: smooth images where the terminal
   shows them, under every layer's points, each feature with its own color and opacity; a
   click inside one picks the smallest there.
+
+- Plugins go through the proxy mapterm does (`--proxy`, `MAPTERM_PROXY`): it's passed to them.
 
 - Settings: your default options in `~/.config/mapterm/config` (or
   `$XDG_CONFIG_HOME/mapterm/config`), written as you'd type them with `#` comments, before a
@@ -113,11 +116,6 @@ All notable changes to mapterm are listed here. The format follows
   image lines (drawn from the same cached vector tiles), the braille ones hidden.
   `mapterm::mapillary`.
 
-- Antenna structures (`--towers`, or from `L`): the towers and other structures registered
-  with the FCC (US, public domain), 142,000 constructed ones, as Ψ with their height from
-  zoom 8; inspect for the structure type, owner and registration. The FCC's weekly file
-  (~38 MB) is kept for a week. `mapterm::towers`, with a small zip reader.
-
 - Weather balloon launch sites (with `--sondes`): NOAA's upper-air stations still
   launching (~800 worldwide, from the IGRA station list, public domain, cached 30 days) as
   ⊙. Click one for its WMO number, how long it's launched, its usual launch times and the
@@ -147,12 +145,6 @@ All notable changes to mapterm are listed here. The format follows
   their radio is, often their home. From zoom 9 the area itself is drawn, faintly, the
   station somewhere inside. A cache from an earlier version is replaced on load.
 
-- NASA's scientific balloons (`--nasa-balloons`, or from `L`): the flights of NASA's
-  balloon facility (CSBF) from its campaign and flight pages (no key): ◓ with the payload's
-  name and its track so far, for flights heard in the last 3 days; `--nasa-balloons all`
-  adds past flights where they came down, dimmed, with their tracks. Pages of recent flights
-  are read every 2 minutes, tracks every 10, the campaigns hourly. `mapterm::csbf`.
-
 - Weather balloon receiving stations (`--sondes`): the amateur stations that hear the
   balloons, from the reports themselves (each says which station heard it, where the station
   is, its antenna and the signal strength). ⌂ on the map, green while hearing a balloon,
@@ -170,8 +162,8 @@ All notable changes to mapterm are listed here. The format follows
   `Timeline::badge`.
 
 - Live layers start from `L` while the viewer runs: aircraft (adsb.lol), weather balloons,
-  weather alerts, river levels, road closures, radar, satellites, ships (with an aisstream.io key) and power
-  outages are listed even when not started (○), and enter starts one as its option would
+  weather alerts, river levels, road closures, radar, satellites and ships (with an aisstream.io key)
+  are listed even when not started (○), and enter starts one as its option would
   have at launch, in its usual place among the layers. Sessions saved afterwards start it
   too. In the pickers, space types a space once something is typed (as in fzf).
 
@@ -188,7 +180,7 @@ All notable changes to mapterm are listed here. The format follows
     be switched while the viewer runs; `m`/`M` step through the list, `'` flips back to the
     one before.
   - `L`, what's over it, each on or off: the live layers running (aircraft, ships,
-    satellites, balloons, radar, alerts, river levels, outages,
+    satellites, balloons, radar, alerts, river levels,
     closures), plugins, imagery overlays (hillshade drawn as shading, Esri roads and places,
     NASA GIBS's daily picture half transparent), data layers, labels, the vector map over
     imagery, legends (`L` used to toggle the legends alone). Off takes a layer off the map,
@@ -230,14 +222,13 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Removed
 
-- ODIN, the nationwide county power outages in `--outages` (and `mapterm::odin`): its
-  server (odin.ornl.gov) has answered every request with 404 since about 2026-12-12.
-  `--outages` now has Pennsylvania and Maryland only. Nationwide outage data is to come back
-  as a plugin.
+- `--outages` and `mapterm::outages`: power outages are a plugin now, `--plugin outages`
+  (Pennsylvania and Maryland). The nationwide county outages from ODIN are gone: its server
+  (odin.ornl.gov) has answered every request with 404 since about 2026-12-12.
 
 ### Fixed
 
-- Shaded areas (alerts, outages, closures and the rest) shown as images could keep a tile
+- Shaded areas (alerts, closures and the rest) shown as images could keep a tile
   drawn from the data before last, leaving an area out until the next change: a tile whose
   areas changed while it was drawn is now drawn again.
 
@@ -247,7 +238,7 @@ All notable changes to mapterm are listed here. The format follows
 
 - Layers turned off in `L` no longer catch clicks (an outage area, a restriction, a quake...
   under the pointer was still picked).
-- Weather balloon receiving stations and NASA balloons no longer disappear with the map's
+- Weather balloon receiving stations no longer disappear with the map's
   names (`n`) or the overlay over imagery (`v`); like the other live layers, they stay.
 
 - A flaky tile-cache test: its scratch folder is named by process id, and a folder left by
