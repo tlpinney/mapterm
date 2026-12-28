@@ -90,7 +90,6 @@ pub fn live_desc(key: &str) -> Option<Desc> {
         ),
         "sky" => ("weather satellites", "NASA GIBS: GOES and Himawari every 10 minutes, VIIRS daily", TimeKind::Frames, crate::gibs::CREDIT),
         "alerts" => ("weather alerts", "NWS api.weather.gov", TimeKind::Intervals, crate::nws::CREDIT),
-        "gauges" => ("river levels", "NOAA NWPS gauges", TimeKind::Timeless, crate::floods::CREDIT),
         "closures" => ("road closures", "state and county closure feeds, WZDx", TimeKind::Intervals, crate::closures::CREDIT),
         _ => return None,
     };

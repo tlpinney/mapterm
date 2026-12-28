@@ -1,7 +1,7 @@
 # Live layers
 
 Things that move or change while the map is open: where you are, aircraft, ships and
-satellites, weather, river levels, road closures, and what plugins add.
+satellites, weather, road closures, and what plugins add.
 
 > **Disclaimer.** mapterm shows other people's data as they publish it, and that data can be
 > late, incomplete or wrong. mapterm is not for navigation, flight planning or emergencies:
@@ -366,26 +366,6 @@ entity's availability): live, that's now; with `--radar` paused or playing, the 
 time. The NWS lists only alerts still active, so ones that ended within the radar's two
 hours don't come back.
 
-## River and creek levels
-
-```
-mapterm --floods --at 38.8,-77.3 -z 9
-```
-
-Every stream gauge in view from NOAA's National Water Prediction Service (public, no key),
-down to small creeks, from zoom 8. Each is a ◆ in its NWS flood category: green no
-flooding, yellow action stage (near flooding), orange minor, red moderate, purple major,
-and a grey dot when it's out of service. Where a forecast is worse than now, the gauge is
-drawn in the forecast's color with ↑ by its name; gauges from action stage up are named.
-The status line counts them (◆ 158 gauges · 8 flooding), and the legend by category.
-
-Click a gauge for its stage and flow now, its category and forecast, the stages at which
-it floods (action, minor, moderate, major) with where it is now, the stage over the last
-three days and the forecast as a small chart, and its record crests. The gauges are asked
-for around the view (the service can't give the whole country at once), again when the
-view leaves that area and every 10 minutes; a gauge's details once, when it's selected.
-With `--floods` the map switches to `mapterm-weather`. For flood safety, follow your local
-NWS office.
 ## Road closures
 
 ```
@@ -445,6 +425,7 @@ mapterm --plugin quakes:week                # another of its layers
 mapterm --plugin fires --at 40,-112 -z 4    # US wildfires and their perimeters
 mapterm --plugin tfrs --at 38.9,-77.03 -z 8 # FAA flight restrictions
 mapterm --plugin outages --at 39.6,-76.6 -z 7   # power outages, Pennsylvania and Maryland
+mapterm --plugin floods --at 38.8,-77.3 -z 9    # river and creek levels
 mapterm --plugin towers --at 38.9,-77.03 -z 10  # antenna structures registered with the FCC
 mapterm --plugin nasa-balloons --at -80,100 -z 2 # NASA's scientific balloons (nasa-balloons:all: past flights)
 ```

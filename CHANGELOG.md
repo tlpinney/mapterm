@@ -19,8 +19,9 @@ All notable changes to mapterm are listed here. The format follows
   status line and the panel for the feature clicked. Plugins can also say how they're
   drawn, as MapLibre style layers (`style` in `--describe`), and over which basemap
   (`basemap`). They're in `L` and `D` with the other layers. There are plugins
-  for earthquakes, US wildfires, FAA flight restrictions, power outages, antenna structures
-  and NASA's balloons (`quakes`, `fires`, `tfrs`, `outages`, `towers`, `nasa-balloons`). Those without `serve` work as
+  for earthquakes, US wildfires, FAA flight restrictions, power outages, river levels, antenna
+  structures and NASA's balloons (`quakes`, `fires`, `tfrs`, `outages`, `floods`, `towers`,
+  `nasa-balloons`). Those without `serve` work as
   before. `mapterm::plugin`.
 
 - Plugins start from `L`: those installed (programs called `mapterm-NAME` on the PATH) are
@@ -162,7 +163,7 @@ All notable changes to mapterm are listed here. The format follows
   `Timeline::badge`.
 
 - Live layers start from `L` while the viewer runs: aircraft (adsb.lol), weather balloons,
-  weather alerts, river levels, road closures, radar, satellites and ships (with an aisstream.io key)
+  weather alerts, road closures, radar, satellites and ships (with an aisstream.io key)
   are listed even when not started (○), and enter starts one as its option would
   have at launch, in its usual place among the layers. Sessions saved afterwards start it
   too. In the pickers, space types a space once something is typed (as in fzf).
@@ -180,7 +181,7 @@ All notable changes to mapterm are listed here. The format follows
     be switched while the viewer runs; `m`/`M` step through the list, `'` flips back to the
     one before.
   - `L`, what's over it, each on or off: the live layers running (aircraft, ships,
-    satellites, balloons, radar, alerts, river levels,
+    satellites, balloons, radar, alerts,
     closures), plugins, imagery overlays (hillshade drawn as shading, Esri roads and places,
     NASA GIBS's daily picture half transparent), data layers, labels, the vector map over
     imagery, legends (`L` used to toggle the legends alone). Off takes a layer off the map,
@@ -259,11 +260,6 @@ All notable changes to mapterm are listed here. The format follows
   WZDx work-zone feeds of MDOT SHA, DelDOT and NJDOT, as lines or points colored by impact.
   Click one for its road, reason, times and source. Every 5 minutes. `mapterm::closures`.
 
-- River and creek levels: `--floods` draws every NOAA National Water Prediction Service
-  gauge in view (from zoom 8; public, no key) in its NWS flood category, with ↑ where the
-  forecast is worse. Click one for its stage and flow, flood stages, the last three days and
-  the forecast as a small chart, and record crests. Gauges around the view, again when it
-  leaves that area and every 10 minutes. `mapterm::floods`.
 - Overture Maps themes by name: `--geojson overture-addresses`, `overture-buildings` and
   `overture-places` find the latest release in Overture's STAC catalog and load as the map
   moves. From zoom 17, address points are labeled with their house numbers (`number` or

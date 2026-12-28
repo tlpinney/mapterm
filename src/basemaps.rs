@@ -155,7 +155,6 @@ pub const LIVE: &[Live] = &[
     Live { key: "sky", label: "weather satellites", detail: "GOES, Himawari or VIIRS pictures (NASA)" },
     Live { key: "scenes", label: "image history", detail: "Sentinel-2 and Landsat images of this spot, by date" },
     Live { key: "alerts", label: "weather alerts", detail: "NWS warnings and watches" },
-    Live { key: "gauges", label: "river levels", detail: "NWS gauges, flooding" },
     Live { key: "closures", label: "road closures", detail: "closures and work zones" },
 ];
 
@@ -509,14 +508,14 @@ mod tests {
     #[test]
     fn layers_picker() {
         let radar = live_index("radar").unwrap();
-        let gauges = live_index("gauges").unwrap();
-        let mut s = Switcher::layers(&[radar, gauges], vec!["parcels".into()], Vec::new());
+        let alerts = live_index("alerts").unwrap();
+        let mut s = Switcher::layers(&[radar, alerts], vec!["parcels".into()], Vec::new());
         assert_eq!(s.rows[0], Row::Live(radar), "live layers first");
         assert!(s.rows.contains(&Row::Data(0)) && s.rows.contains(&Row::Legends) && s.rows.contains(&Row::Overlay(0)));
         assert!(!s.rows.iter().any(|r| matches!(r, Row::Base(_))));
-        s.query = "river".into();
+        s.query = "weather al".into();
         s.refilter(&[]);
-        assert_eq!(s.row(), Some(Row::Live(gauges)));
+        assert_eq!(s.row(), Some(Row::Live(alerts)));
         s.query = "hillsh".into();
         s.refilter(&[]);
         assert_eq!(s.row(), Some(Row::Overlay(0)));
@@ -540,9 +539,9 @@ mod tests {
 
     #[test]
     fn sources_picker() {
-        let gauges = live_index("gauges").unwrap();
-        let mut s = Switcher::sources(&[gauges], vec!["parcels".into()]);
-        assert_eq!(s.rows, vec![Row::Live(gauges), Row::Data(0)]);
+        let alerts = live_index("alerts").unwrap();
+        let mut s = Switcher::sources(&[alerts], vec!["parcels".into()]);
+        assert_eq!(s.rows, vec![Row::Live(alerts), Row::Data(0)]);
         s.query = "parc".into();
         s.refilter(&[]);
         assert_eq!(s.row(), Some(Row::Data(0)));

@@ -18,20 +18,6 @@ fn now() -> f64 {
 
 #[test]
 #[ignore = "nightly provider check"]
-fn nwps_river_gauges() {
-    block_on(async {
-        let g = mapterm::floods::gauges((-77.6, 38.6, -76.8, 39.3)).await.expect("NWPS gauges");
-        assert!(g.len() > 50, "only {} gauges around DC", g.len());
-        let live = g.iter().filter(|g| g.stage.is_some()).collect::<Vec<_>>();
-        assert!(live.len() > 20, "only {} with a current stage", live.len());
-        assert!(live.iter().any(|g| g.category != mapterm::floods::Category::Unknown), "no flood categories");
-        let d = mapterm::floods::detail(&live[0].lid).await.expect("a gauge's detail");
-        assert!(!d.observed.is_empty(), "no observed stages for {}", live[0].lid);
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
 fn road_closures() {
     block_on(async {
         use mapterm::closures::{FEEDS, fetch};

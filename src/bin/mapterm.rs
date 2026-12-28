@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 const USAGE: &str = "mapterm -- a map in your terminal
 
-usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--plugin NAME[:LAYER]] [--floods] [--closures] [--route FROM TO] [--radar] [--alerts] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
+usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--plugin NAME[:LAYER]] [--closures] [--route FROM TO] [--radar] [--alerts] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
 
   SOURCE        .pmtiles file or URL, .mbtiles file, XYZ template with {z}/{x}/{y}, or
                 TileJSON URL, drawn with mapterm's terminal style (default: OpenFreeMap planet)
@@ -145,11 +145,6 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 text. Areas that name forecast zones fill in as their outlines arrive
                 (one a second, kept 90 days). With --radar, the alerts in force at the
                 radar's time
-  --floods      river and creek levels from NOAA's National Water Prediction Service (no
-                key): every gauge in view from zoom 8, ◆ colored by NWS flood category
-                (green none, yellow action, orange minor, red moderate, purple major), ↑
-                when the forecast is worse. Click one for its stage, flood stages, record
-                crests and the stage over the last days with the forecast. Every 10 minutes
   --closures    road closures and work zones (no key): Maryland's county and city closures
                 (construction, accidents, parades, special events; planned ones a week
                 ahead), Montgomery County, Prince William County, Fairfax County, and
@@ -275,7 +270,7 @@ pickers, in the middle of the map, fzf-style (typing filters, matched letters li
       providers once their key is set): space picks it, enter picks it and closes
   L   what's over it, each on or off (enter or space): the live layers (○ not started yet:
       enter starts it, as its option would at launch: aircraft from adsb.lol, balloons,
-      alerts, river levels, closures) and the plugins installed, imagery
+      alerts, closures) and the plugins installed, imagery
       overlays (hillshade, Esri roads and places, NASA's daily picture), data layers,
       labels, the vector map over imagery, legends
   D   the data sources (live feeds and data files): how many features, when each last
@@ -362,8 +357,6 @@ struct Args {
     mapillary_key_cmd: Option<String>,
     /// --alerts: US weather alerts from the NWS.
     alerts: bool,
-    /// --floods: river and creek gauges from NOAA NWPS.
-    floods: bool,
     /// --closures: road closures and work zones.
     closures: bool,
     /// --route FROM TO: directions.
@@ -446,7 +439,6 @@ fn args() -> Result<Args> {
         census_map: None,
         mapillary_key_cmd: None,
         alerts: false,
-        floods: false,
         closures: false,
         route: None,
         route_mode: mapterm::route::Mode::Car,
@@ -656,7 +648,7 @@ fn args() -> Result<Args> {
             "--alerts" => a.alerts = true,
             "--outages" => bail!("power outages are a plugin now: --plugin outages, from mapterm-plugins"),
             "--fires" | "--wildfires" => bail!("wildfires are a plugin now: --plugin fires, from mapterm-plugins"),
-            "--floods" | "--rivers" | "--gauges" => a.floods = true,
+            "--floods" | "--rivers" | "--gauges" => bail!("river levels are a plugin now: --plugin floods, from mapterm-plugins"),
             "--tfrs" | "--tfr" | "--restrictions" => bail!("flight restrictions are a plugin now: --plugin tfrs, from mapterm-plugins"),
             "--closures" | "--roads" | "--workzones" => a.closures = true,
             "--traffic" | "--speeds" => bail!("the Maryland traffic speeds are gone from mapterm"),
@@ -817,7 +809,6 @@ fn live_sources(key: &str) -> &'static [&'static str] {
         "census" => &[CENSUS],
         "census-map" => &[CMAP, CMAP_TILES, CMAP_BG],
         "alerts" => &[ALERTS, ALERT_TILES],
-        "gauges" => &[GAUGES],
         "closures" => &[CLOSURES, CLOSURE_TILES],
         _ => &[],
     }
@@ -1302,7 +1293,6 @@ const STATION_LINK_TILES: &str = "balloon-link-tiles";
 const LAUNCH_SITES: &str = "balloon-launch-sites";
 /// Their color: violet, apart from the stations' green and the predicted path's blue.
 const STATION_LINK_RGB: (u8, u8, u8) = (0xc0, 0x84, 0xfc);
-const GAUGES: &str = "gauges";
 const CLOSURES: &str = "closures";
 const ROUTE: &str = "route";
 /// The route as an image tile layer (where the terminal shows images).
@@ -2457,102 +2447,6 @@ fn draw_alert(f: &mut ratatui::Frame, area: Rect, al: &mapterm::nws::Alert) {
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
-/// What the --floods requests send.
-enum GaugeMsg {
-    /// The gauges around the view.
-    Gauges(std::result::Result<Vec<mapterm::floods::Gauge>, String>),
-    /// A gauge's details and stage series.
-    Detail(String, std::result::Result<mapterm::floods::Detail, String>),
-}
-
-/// The --floods panel for the selected gauge: its stage, flood stages, the stage over the
-/// last three days with the forecast, and record crests.
-fn draw_gauge(f: &mut ratatui::Frame, area: Rect, g: &mapterm::floods::Gauge, d: Option<&mapterm::floods::Detail>) {
-    use mapterm::floods::Category;
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" river gauge ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let rgb = |c: Category| {
-        let (r, gr, b) = c.rgb();
-        Color::Rgb(r, gr, b)
-    };
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let units = if g.units.is_empty() { "ft" } else { g.units.as_str() };
-    let mut l = vec![Line::from(Span::styled(format!(" {}", g.name), TStyle::new().fg(rgb(g.worst())).add_modifier(Modifier::BOLD)))];
-    l.push(Line::from(Span::styled(format!(" {} · NWS", g.lid), dim)));
-    l.push(Line::default());
-    match g.stage {
-        Some(st) => {
-            let when = g.time.map(|t| format!(" · {}", day_hhmm(t))).unwrap_or_default();
-            l.push(Line::from(vec![key("stage"), Span::raw(format!("{st:.2} {units}{when}"))]));
-        }
-        None => l.push(Line::from(vec![key("stage"), Span::styled("no current reading", dim)])),
-    }
-    if let Some(q) = g.flow {
-        l.push(Line::from(vec![key("flow"), Span::raw(format!("{} cfs", thousands(q.round() as usize)))]));
-    }
-    l.push(Line::from(vec![key("now"), Span::styled(g.category.label(), TStyle::new().fg(rgb(g.category)))]));
-    if let Some(fc) = g.forecast {
-        let at = g.forecast_stage.map(|s| format!(" ({s:.1} {units})")).unwrap_or_default();
-        l.push(Line::from(vec![key("forecast"), Span::styled(format!("{}{at}", fc.label()), TStyle::new().fg(rgb(fc)))]));
-    }
-    match d {
-        None => {
-            l.push(Line::default());
-            l.push(Line::from(Span::styled(" loading flood stages…", dim)));
-        }
-        Some(d) => {
-            if !d.stages.is_empty() {
-                l.push(Line::default());
-                for (c, s) in d.stages.iter().rev() {
-                    let here = g.stage.is_some_and(|st| st >= *s);
-                    l.push(Line::from(vec![
-                        key(match c {
-                            Category::Major => "major",
-                            Category::Moderate => "moderate",
-                            Category::Minor => "minor",
-                            _ => "action",
-                        }),
-                        Span::styled(format!("{s} {units}{}", if here { "  ◀ at or above" } else { "" }), TStyle::new().fg(rgb(*c))),
-                    ]));
-                }
-            }
-            let width = (inner.width as usize).saturating_sub(2).min(60);
-            let (line, start, (lo, hi)) = mapterm::floods::sparkline(&d.observed, &d.forecast, unix_now() - 3.0 * 86400.0, width);
-            if !line.is_empty() {
-                l.push(Line::default());
-                let chars: Vec<char> = line.chars().collect();
-                let cut = start.unwrap_or(chars.len()).min(chars.len());
-                l.push(Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled(chars[..cut].iter().collect::<String>(), TStyle::new().fg(Color::Rgb(0x4f, 0xa3, 0xff))),
-                    Span::styled(chars[cut..].iter().collect::<String>(), TStyle::new().fg(Color::Rgb(0xc8, 0x4d, 0xe8))),
-                ]));
-                let fc = if start.is_some() { " · forecast in purple" } else { "" };
-                l.push(Line::from(Span::styled(format!(" last 3 days, {lo:.1}–{hi:.1} {units}{fc}"), dim)));
-            }
-            if !d.crests.is_empty() {
-                l.push(Line::default());
-                l.push(Line::from(Span::styled(" record crests", dim)));
-                for (s, t) in &d.crests {
-                    let year = 1970 + (t / 31_556_952.0).floor() as i64;
-                    l.push(Line::from(Span::raw(format!("   {s:.2} {units} · {year}"))));
-                }
-            }
-            if !d.attribution.is_empty() {
-                l.push(Line::default());
-                l.push(Line::from(Span::styled(format!(" Data: {}; NOAA NWPS.", d.attribution.join(", ")), dim)));
-            }
-        }
-    }
-    l.push(Line::from(Span::styled(" Floods: follow your local NWS office. esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
 /// The --closures panel for the selected closure.
 fn draw_closure(f: &mut ratatui::Frame, area: Rect, c: &mapterm::closures::Closure) {
     use ratatui::style::Modifier;
@@ -3102,12 +2996,12 @@ fn apply_toggles(map: &mut Map, base: &std::collections::HashMap<String, bool>, 
     for id in ids {
         // Live aircraft stay up whatever the overlay shows: imagery with only the planes on
         // it is the clearest view of them.
-        // So do the other live layers: closures, gauges, plugins'.
+        // So do the other live layers: closures, plugins'.
         let live = id == CLOSURE_TILES
             || id == ROUTE_TILES
             || id == ROUTE
             || id == format!("{ROUTE}-line")
-            || [CLOSURES, GAUGES].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
+            || [CLOSURES].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
             || [STATIONS, STATION_LINKS, LAUNCH_SITES].contains(&id.as_str())
             || id.starts_with(MLY)
             || id.starts_with(STATION_AREAS)
@@ -3148,7 +3042,6 @@ const STARTABLE: &[(&str, &str)] = &[
     ("census", "--census"),
     ("census-map", "--census-map"),
     ("alerts", "--alerts"),
-    ("gauges", "--floods"),
     ("closures", "--closures"),
     ("radar", "--radar"),
     ("sky", "--sky"),
@@ -3296,7 +3189,7 @@ fn restyle_plugin(map: &mut Map, i: usize, layers: Vec<StyleLayer>, areas: bool)
 }
 
 /// What's drawn over the area layers (plugins' areas, alerts).
-const OVER_AREAS: &[&str] = &[CLOSURES, CLOSURE_TILES, ROUTE, ROUTE_TILES, GAUGES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
+const OVER_AREAS: &[&str] = &[CLOSURES, CLOSURE_TILES, ROUTE, ROUTE_TILES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
 
 /// An empty GeoJSON source.
 fn empty_source() -> Result<MapSource> {
@@ -4567,8 +4460,7 @@ fn spawn_radar(rvtx: mpsc::UnboundedSender<Result<mapterm::rainviewer::Scans>>) 
 async fn main() -> Result<()> {
     let mut a = args()?;
     // Live or hazard data on the map: the disclaimer shows with the credits.
-    let live_data =
-        |a: &Args| a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.radar || a.alerts || a.floods || a.closures || !a.plugins.is_empty();
+    let live_data = |a: &Args| a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.radar || a.alerts || a.closures || !a.plugins.is_empty();
     // Road closures over rendered roads: Esri's Dark Gray Canvas underneath (quiet greys,
     // made for overlays, no labels of its own), with mapterm's road and place names on top;
     // unless another map was asked for.
@@ -4665,7 +4557,7 @@ async fn main() -> Result<()> {
         let schema = detect_schema(&src, &cam).await;
         // Watching weather over the default basemap: the weather style; aircraft, ships or
         // satellites alone, the aviation style; unless --light.
-        if (a.radar || a.alerts || a.floods || suits("weather")) && a.source.is_none() && !a.light {
+        if (a.radar || a.alerts || suits("weather")) && a.source.is_none() && !a.light {
             map = Map::weather(src, schema)?;
         } else if (a.closures || suits("roads")) && a.source.is_none() && !a.light {
             map = Map::roads(src, schema)?;
@@ -4687,7 +4579,7 @@ async fn main() -> Result<()> {
     let builtin_source = a.source.clone().unwrap_or_else(|| OPENFREEMAP.to_string());
     let mut styles: Vec<String> = a.style.iter().cloned().collect();
     let default_dark = a.style.is_none() && a.source.is_none() && !a.light;
-    if (a.radar || a.alerts || a.floods || suits("weather")) && default_dark {
+    if (a.radar || a.alerts || suits("weather")) && default_dark {
         styles.push(WEATHER.to_string());
     } else if (a.closures || suits("roads")) && default_dark {
         styles.push(ROADS.to_string());
@@ -4909,11 +4801,6 @@ async fn main() -> Result<()> {
         if mapterm::kitty::supported() {
             map.set_visibility(&format!("{ROUTE}-line"), false)?;
         }
-    }
-    // River gauges (--floods).
-    if a.floods {
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        add_points(&mut map, GAUGES, mapterm::floods::CREDIT, mapterm::floods::layer(GAUGES, GAUGES), above.as_deref())?;
     }
     // Satellites (--sats), over everything else that moves.
     if a.sats.is_some() {
@@ -5576,16 +5463,6 @@ async fn main() -> Result<()> {
         // Your own SmarterRoads token, for Virginia's work zones; only ever sent to VDOT's feed.
         spawn_closures(cltx.clone(), mapterm::raster::find_key(a.vdot_key_cmd.as_deref(), &["VDOT_SMARTERROADS_TOKEN"])?);
     }
-    // --floods: the gauges around the view (asked for when the view leaves the area, or every
-    // 10 minutes), and the selected one's details.
-    let mut gauges: Vec<mapterm::floods::Gauge> = Vec::new();
-    let mut gauges_area: Option<(Instant, (f64, f64, f64, f64))> = None;
-    let mut gauges_asking = false;
-    let mut gauges_new = false;
-    let mut gauges_shown_selected: Option<String> = None;
-    let mut selected_gauge: Option<String> = None;
-    let mut gauge_details: std::collections::HashMap<String, Option<mapterm::floods::Detail>> = std::collections::HashMap::new();
-    let (gatx, mut garx) = mpsc::unbounded_channel::<GaugeMsg>();
     // `g`: the location helper runs on a blocking task; its answer flies the map there.
     let (ltx, mut lrx) = mpsc::unbounded_channel::<Result<mapterm::locate::Fix>>();
     let mut locating = false;
@@ -5608,7 +5485,6 @@ async fn main() -> Result<()> {
             "sky" => sky.is_some(),
             "scenes" => scenes.is_some(),
             "alerts" => a.alerts,
-            "gauges" => a.floods,
             "closures" => a.closures,
             _ => false,
         })
@@ -6074,10 +5950,9 @@ async fn main() -> Result<()> {
                 let alert = selected_alert.as_ref().and_then(|id| alerts.iter().find(|a| &a.id == id));
                 let show_route = (route_panel && !routes.is_empty()).then_some(routes.as_slice());
                 let closure = selected_closure.as_deref().and_then(|k| closures.values().flatten().find(|c| c.key == k));
-                let gauge = selected_gauge.as_deref().and_then(|id| gauges.iter().find(|g| g.lid == id));
                 let site = selected_site.as_deref().and_then(|id| launch_sites.iter().find(|s| s.id == id));
                 let panel_w =
-                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || gauge.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
+                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
                         // Walking, the photo takes more of the screen.
                         if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
@@ -6103,9 +5978,6 @@ async fn main() -> Result<()> {
                     }
                     if let Some(lg) = cmap_legend.as_ref().filter(|_| a.census_map.is_some() && !live_off.contains_key("census-map")) {
                         legends.push(lg.clone());
-                    }
-                    if a.floods && !gauges.is_empty() && !live_off.contains_key("gauges") {
-                        legends.push(mapterm::floods::legend(&gauges));
                     }
                     if a.closures && !closures.is_empty() && !live_off.contains_key("closures") {
                         let all: Vec<mapterm::closures::Closure> = closures.values().flatten().cloned().collect();
@@ -6181,10 +6053,6 @@ async fn main() -> Result<()> {
                     }
                     _ if let Some(s) = ship => {
                         draw_ship(f, panel, s, unix_now(), follow, me.as_ref());
-                        Vec::new()
-                    }
-                    _ if let Some(g) = gauge => {
-                        draw_gauge(f, panel, g, gauge_details.get(&g.lid).and_then(Option::as_ref));
                         Vec::new()
                     }
                     _ if let Some(c) = closure => {
@@ -6335,18 +6203,6 @@ async fn main() -> Result<()> {
                     let more = if have < want.len() { format!(" (areas {have}/{})", want.len()) } else { String::new() };
                     spans.push(Span::styled(format!("⚠ {now_in}{more} "), TStyle::new().fg(Color::Rgb(0xff, 0xa6, 0x4d))));
                 }
-                if a.floods {
-                    let st = TStyle::new().fg(Color::Rgb(0x4f, 0xa3, 0xff));
-                    let flooding = gauges.iter().filter(|g| g.worst() >= mapterm::floods::Category::Minor).count();
-                    let text = if cam.zoom < mapterm::floods::MIN_ZOOM {
-                        "◆ zoom in for gauges ".to_string()
-                    } else if gauges.is_empty() {
-                        "◆ … ".to_string()
-                    } else {
-                        format!("◆ {} gauges{} ", gauges.len(), if flooding > 0 { format!(" · {flooding} flooding") } else { String::new() })
-                    };
-                    spans.push(Span::styled(text, st));
-                }
                 if let Some(r) = &route {
                     let st = TStyle::new().fg(Color::Rgb(0x22, 0xd3, 0xee));
                     spans.push(Span::styled(format!("⮕ {} · {} ", mapterm::route::distance(r.miles), mapterm::route::duration(r.seconds)), st));
@@ -6445,7 +6301,7 @@ async fn main() -> Result<()> {
                                 ("○", Some("not started · enter starts it"))
                             } else if !live_on(i) {
                                 ("☐", None)
-                            } else if status.get(key).is_none_or(|s| s.updated.is_none()) && !matches!(key, "satellites" | "gauges" | "mapillary") {
+                            } else if status.get(key).is_none_or(|s| s.updated.is_none()) && !matches!(key, "satellites" | "mapillary") {
                                 ("◌", Some("starting…"))
                             } else {
                                 ("☑", None)
@@ -7099,20 +6955,6 @@ async fn main() -> Result<()> {
                 map.put_raster_tile(CLOSURE_TILES, None, true);
                 (closures_new, closures_drawn, closures_shown_selected) = (false, Instant::now(), selected_closure.clone());
             }
-            // Gauges: again when new ones come or another is selected.
-            if a.floods && (gauges_new || selected_gauge != gauges_shown_selected) {
-                map.set_data(GAUGES, &mapterm::floods::points(&gauges, selected_gauge.as_deref()))?;
-                (gauges_new, gauges_shown_selected) = (false, selected_gauge.clone());
-                // The selected gauge's details, once.
-                if let Some(lid) = selected_gauge.clone().filter(|l| !gauge_details.contains_key(l)) {
-                    gauge_details.insert(lid.clone(), None);
-                    let tx = gatx.clone();
-                    tokio::spawn(async move {
-                        let r = mapterm::floods::detail(&lid).await.map_err(|e| format!("{e:#}"));
-                        let _ = tx.send(GaugeMsg::Detail(lid, r));
-                    });
-                }
-            }
             if a.sondes && !balloons.is_empty() && balloons_drawn.elapsed() >= Duration::from_millis(250) {
                 balloons_drawn = Instant::now();
                 balloons.prune(unix_now());
@@ -7186,25 +7028,6 @@ async fn main() -> Result<()> {
                     let (feed, atx) = (feed.clone(), atx.clone());
                     tokio::spawn(async move {
                         let _ = atx.send(mapterm::adsb::fetch(&feed, lon, lat, nm).await);
-                    });
-                }
-            }
-            // --floods: the gauges in a box around the view (half a view more on each side),
-            // again when the view leaves it or every 10 minutes; none when zoomed out.
-            if a.floods && map_area.width > 0 && !ctl.animating() && !gauges_asking && cam.zoom >= mapterm::floods::MIN_ZOOM {
-                let vp = Viewport::new(&cam, map_area);
-                let (w, n) = vp.cell_to_lonlat(0, 0);
-                let (e, s) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                let inside = gauges_area.is_some_and(|(_, b)| w >= b.0 && s >= b.1 && e <= b.2 && n <= b.3);
-                let stale = gauges_area.is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(mapterm::floods::REFRESH));
-                if !inside || stale {
-                    let (dx, dy) = ((e - w) / 2.0, (n - s) / 2.0);
-                    let b = ((w - dx).max(-180.0), (s - dy).max(-90.0), (e + dx).min(180.0), (n + dy).min(90.0));
-                    gauges_area = Some((Instant::now(), b));
-                    gauges_asking = true;
-                    let tx = gatx.clone();
-                    tokio::spawn(async move {
-                        let _ = tx.send(GaugeMsg::Gauges(mapterm::floods::gauges(b).await.map_err(|e| format!("{e:#}"))));
                     });
                 }
             }
@@ -7540,11 +7363,6 @@ async fn main() -> Result<()> {
                                         spawn_alerts(natx.clone(), rx, nztx.clone());
                                     }
                                 }
-                                "gauges" => {
-                                    a.floods = true;
-                                    let before = under(&map, MOVING);
-                                    add_points(&mut map, GAUGES, mapterm::floods::CREDIT, mapterm::floods::layer(GAUGES, GAUGES), before.as_deref())?;
-                                }
                                 "closures" => {
                                     let token = mapterm::raster::find_key(a.vdot_key_cmd.as_deref(), &["VDOT_SMARTERROADS_TOKEN"])?;
                                     a.closures = true;
@@ -7655,7 +7473,6 @@ async fn main() -> Result<()> {
                                     "satellites" => selected_sat = None,
                                     "balloons" => selected_balloon = None,
                                     "alerts" => selected_alert = None,
-                                    "gauges" => selected_gauge = None,
                                     "closures" => selected_closure = None,
                                     _ => {}
                                 }
@@ -7808,31 +7625,6 @@ async fn main() -> Result<()> {
                             status.entry("alerts").or_default().fail(unix_now(), format!("{e:#}"));
                             dlog(|| format!("alerts: {e:#}"));
                             note = Some((Instant::now(), format!("alerts: {e:#}")));
-                        }
-                    }
-                }
-                Some(m) = garx.recv() => {
-                    match m {
-                        GaugeMsg::Gauges(Ok(g)) => {
-                            status.entry("gauges").or_default().ok(unix_now(), Some(g.len()));
-                            dlog(|| format!("floods: {} gauges", g.len()));
-                            gauges = g;
-                            gauges_new = true;
-                            gauges_asking = false;
-                        }
-                        GaugeMsg::Gauges(Err(e)) => {
-                            status.entry("gauges").or_default().fail(unix_now(), e.to_string());
-                            dlog(|| format!("floods: {e}"));
-                            note = Some((Instant::now(), format!("gauges: {e}")));
-                            gauges_asking = false;
-                        }
-                        GaugeMsg::Detail(lid, Ok(d)) => {
-                            gauge_details.insert(lid, Some(d));
-                        }
-                        GaugeMsg::Detail(lid, Err(e)) => {
-                            dlog(|| format!("floods: {lid}: {e}"));
-                            gauge_details.remove(&lid);
-                            note = Some((Instant::now(), format!("gauge {lid}: {e}")));
                         }
                     }
                 }
@@ -9002,7 +8794,7 @@ async fn main() -> Result<()> {
                                         photo_at = if k.code == KeyCode::Tab { (photo_at + 1) % n } else { (photo_at + n - 1) % n };
                                         fetch_image(photos[photo_at].clone(), imgtx.clone());
                                     }
-                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_gauge.is_none() && selected_closure.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
+                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_closure.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
                                         route_panel = false;
                                     }
                                     KeyCode::Char('g') if !locating => {
@@ -9013,8 +8805,7 @@ async fn main() -> Result<()> {
                                             let _ = tx.send(mapterm::locate::locate(cmd.as_deref()));
                                         });
                                     }
-                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_gauge.is_some() || selected_closure.is_some() || selected_balloon.is_some()) && !inspect => {
-                                        selected_gauge = None;
+                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_closure.is_some() || selected_balloon.is_some()) && !inspect => {
                                         selected_closure = None;
                                         selected_alert = None;
                                         selected_balloon = None;
@@ -9571,7 +9362,7 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.sondes || a.floods || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
+                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.sondes || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
                                         // A click on (or next to) an aircraft, else a balloon, else a
                                         // ship, selects it.
                                         let vp = Viewport::new(&last_cam, map_area);
@@ -9619,11 +9410,6 @@ async fn main() -> Result<()> {
                                             selected = None;
                                             selected_ship = None;
                                             selected_alert = None;
-                                        } else if let Some(id) = mapterm::floods::nearest(&gauges, &vp, dot, 4.0).filter(|_| !off("gauges")) {
-                                            selected_gauge = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert) =
-                                                (None, None, None, None, None);
-                                            follow = false;
                                         } else if let Some(id) = (a.sondes && !off("balloons"))
                                             .then(|| mapterm::upperair::nearest(&launch_sites, &vp, dot, 4.0).map(|s| s.id.clone()))
                                             .flatten()
@@ -9643,7 +9429,7 @@ async fn main() -> Result<()> {
                                             follow = false;
                                         } else if plugin_hit.is_some() {
                                             // Over the alerts, which cover whole counties.
-                                            (selected_alert, selected_closure, selected_gauge) = (None, None, None);
+                                            (selected_alert, selected_closure) = (None, None);
                                             (selected, selected_ship, selected_sat, selected_balloon) = (None, None, None, None);
                                         } else if a.alerts {
                                             selected_closure = None;
@@ -9668,7 +9454,7 @@ async fn main() -> Result<()> {
                                             || selected_balloon.is_some()
                                             || selected_alert.is_some()
 
-                                            || selected_gauge.is_some()
+
                                             || selected_closure.is_some()
                                             || selected_site.is_some();
                                         // A plugin's feature drawn there, where none of those is.
