@@ -133,46 +133,6 @@ recover one, read SondeHub's
 [Radiosonde Hunting Etiquette](https://github.com/projecthorus/sondehub-tracker/wiki/Radiosonde-Hunting-Etiquette)
 first.
 
-## Image history
-
-`--scenes` finds every satellite image of the view's center taken in the last year and
-shows them one at a time, each with its date: Sentinel-2 (10 m, about every 5 days) and
-Landsat 8/9 (30 m, every 8 days together) by default (`optical`), or `sentinel1` for
-Sentinel-1 radar, which sees through clouds and at night, or `all`. They come from
-[Microsoft Planetary Computer](https://planetarycomputer.microsoft.com)'s catalogue (free,
-no key), which renders each image as map tiles, from zoom 8.
-
-The timeline marks when each image was taken, bright when clear and dim when cloudy;
-`,` and `.` step from one image to the next, space plays them, and it opens on the newest
-clear image. Images more than 60% cloudy are left out (`--scenes-cloud 100` keeps them
-all). The status line says which satellite took the one shown, when, and how cloudy it
-was. Move the view more than 15 km and it searches again. It's "image history" in `L`.
-
-Unlike `--raster sentinel2`, a mosaic that blends the newest clear images together, each
-image here is one pass of one satellite on one day.
-
-## Weather satellites
-
-`--sky` shows the weather satellites' pictures of the Earth from NASA's
-[GIBS](https://nasa-gibs.github.io/gibs-api-docs/) (public domain, no key):
-
-| name | satellite | every | covers |
-|---|---|---|---|
-| `goes-east` | GOES-East GeoColor | 10 minutes, the last 3 hours | the Americas, the Atlantic |
-| `goes-west` | GOES-West GeoColor | 10 minutes, the last 3 hours | the Pacific, western North America |
-| `himawari` | Himawari visible | 10 minutes, the last 3 hours | Asia, Australia, the western Pacific |
-| `viirs` | VIIRS (NOAA-20) true color | daily, the last 2 weeks | the world |
-
-Without a name it takes the geostationary satellite over the view, else VIIRS. GeoColor is
-true color by day and infrared clouds with city lights by night. GIBS publishes the
-geostationary pictures 45 to 60 minutes after they're taken, so the newest is about an
-hour old.
-
-They follow the clock like the radar: the timeline marks when each picture was taken (a
-magenta ┃), `,` and `.` step from one to the next, space plays them, `<` and `>` play
-backward and forward, and `.` at the newest goes back to live. It's "weather satellites"
-in `L`, to start while running and turn off and on.
-
 ## Street-level photos
 
 `--streetview` shows street-level photos from [Mapillary](https://www.mapillary.com)
@@ -255,83 +215,6 @@ smoothly (mapterm's ISS agrees with live trackers to within a kilometer).
   `iceye`, `umbra`, `spire`, `airbus`... Filters combine (Chinese imaging satellites:
   choose China, then imaging); "Show all satellites" clears them.
 
-## Weather radar
-
-```
-mapterm --radar --at here -z 6
-```
-
-Rain and snow worldwide from [RainViewer](https://www.rainviewer.com) (no key), drawn over
-the map. With `--radar` or `--alerts` the map switches to `mapterm-weather` (unless you give
-`--style`, a source or `--light`; `M` cycles styles): greys only, so the radar and alert
-colors are the only color on it, with water a slightly different grey rather than blue
-(light rain is blue), coastlines and state and country borders as lines that stay readable
-over the radar, motorways faintly, and city names light enough to read over rain. The radar
-itself: where the terminal shows images, the radar's own colors over the land and water,
-under the roads and labels; elsewhere, cell colors where it rains. RainViewer keeps the
-last two hours in 10-minute scans:
-
-| Key | Does |
-| --- | --- |
-| `space` | play the two hours in a loop (about six seconds), each scan fading into the next; again to pause |
-| `<` `>` | play backward or forward |
-| `[` `]` | slower or faster (60× to 4800×; 1200× plays two hours in six seconds) |
-| `,` `.` | step back or forward one scan; `.` past the latest goes back to now |
-| `R` | hide or show the radar |
-
-A **timeline** sits under the map (after Cesium's): tick labels over a bar, the radar's two
-hours shaded, real time marked ╂ and the clock's time as the needle ●. Click or drag on it
-to go to that time (at or past now goes back to live); the wheel zooms it about the
-pointer, shift+wheel (or a sideways swipe) pans it. With `--alerts`, the selected alert's
-period is shaded too.
-
-The status line shows the scan's time in this computer's time zone (☂ 17:40 EST · 20 min ago; ▶ playing, ⏸ paused; `--utc` for UTC). It
-looks for new scans every 5 minutes. RainViewer serves detail to zoom 7; closer in, the
-radar is the zoom 7 image enlarged.
-
-**Being a good client.** RainViewer's free API is for personal, educational and small
-community projects, allows 100 requests a minute per address and asks clients to cache.
-mapterm asks for the scan list every 5 minutes, uses 512-pixel tiles (a quarter of the
-requests), loads only the scan on screen unless playing (then the rest, a few at a time),
-keeps them in memory, and holds itself to 60 tile requests a minute. Its terms ask for the
-credit "Weather data by RainViewer" with a link, which mapterm shows while the radar is on.
-
-**How it works.** The map has a clock (`mapterm::clock`, after Cesium's): live, it's real
-time; playing, it loops over the scans. The radar is a time layer
-(`mapterm::timelayer::TimeRaster`): a transparent image layer per scan, the one for the
-clock's time shown, the next loaded ahead, and the one before kept up until a new one's
-tiles are in, so it never flashes blank. Playing, each scan fades into the next through two
-blends made from both (kitty can't draw an image half transparent, so a blend is a new
-image); the last doesn't fade into the first. Aircraft, ships and satellites stay live whatever
-the clock says.
-
-## Weather alerts (US)
-
-```
-mapterm --alerts --radar --at here -z 6
-```
-
-The National Weather Service's warnings, watches and advisories (api.weather.gov, public
-domain, no key) as areas outlined and faintly filled by severity (where the terminal shows
-images, image tiles drawn by mapterm with smooth outlines, moved like imagery; braille
-elsewhere): purple extreme, red
-severe, orange moderate, yellow minor. Click one for its text: what it is, until when, who
-issued it, the area, the headline, description and what to do. The status line counts the
-alerts in force (⚠ 431).
-
-Thunderstorm, tornado and flood warnings come with their own outline and show at once. Most
-alerts (small craft, gale, wind, winter weather...) name forecast or marine zones instead,
-and the NWS gives a zone's outline one zone a request: mapterm asks for them one a second,
-the most severe alerts' first, and keeps them for 90 days, so the first time there are a lot
-of alerts the areas fill in over some minutes (⚠ 431 (areas 340/1459)), and after that
-almost all come from the cache. The list itself is asked for every 5 minutes with its ETag,
-so an unchanged list is a tiny reply.
-
-Each alert is shown only while it's in force (from its onset to its end, like a Cesium
-entity's availability): live, that's now; with `--radar` paused or playing, the radar's
-time. The NWS lists only alerts still active, so ones that ended within the radar's two
-hours don't come back.
-
 ## Plugins
 
 ```
@@ -341,6 +224,7 @@ mapterm --plugin closures --at 39.2,-76.8 -z 8  # road closures and work zones, 
 mapterm --plugin census:income --at 38.9,-77 -z 9 # areas shaded by a measure; C for the next
 mapterm --plugin fires --at 40,-112 -z 4    # US wildfires and their perimeters
 mapterm --plugin tfrs --at 38.9,-77.03 -z 8 # FAA flight restrictions
+mapterm --plugin alerts --at 39,-90 -z 4    # US weather alerts
 mapterm --plugin outages --at 39.6,-76.6 -z 7   # power outages, Pennsylvania and Maryland
 mapterm --plugin floods --at 38.8,-77.3 -z 9    # river and creek levels
 mapterm --plugin towers --at 38.9,-77.03 -z 10  # antenna structures registered with the FCC
@@ -361,6 +245,39 @@ gets it:
 ```
 mapterm --plugin census --plugin-key CENSUS_API_KEY 'pass census/key'
 ```
+
+## The clock and timeline
+
+mapterm has a clock, after Cesium's: live, it's real time. Plugins with pictures of the map at
+different times (weather radar, weather satellites, image history) and with things in force
+from a time to a time (weather alerts) follow it; aircraft, ships and satellites stay live
+whatever it says.
+
+```
+mapterm --plugin radar --at here -z 6           # rain and snow, the last two hours
+mapterm --plugin radar --plugin alerts          # with the alerts in force then
+mapterm --plugin sky                            # the weather satellite over the view
+mapterm --plugin scenes --at 38.9,-77 -z 11     # each satellite image of this spot, last year
+```
+
+| Key | Does |
+| --- | --- |
+| `space` | play the pictures in a loop, each fading into the next; again to pause |
+| `<` `>` | play backward or forward |
+| `[` `]` | slower or faster |
+| `,` `.` | step back or forward one picture; `.` past the latest goes back to now |
+| `R` | hide or show the pictures |
+
+A **timeline** sits under the map: tick labels over a bar, the pictures' times marked or
+shaded, real time marked ╂ and the clock's time as the needle ●. Click or drag on it to go to
+that time (at or past now goes back to live); the wheel zooms it about the pointer, shift+wheel
+(or a sideways swipe) pans it. A weather alert picked has its period shaded. Times are in this
+computer's time zone (`--utc` for UTC).
+
+With radar or alerts the map switches to `mapterm-weather` (unless you give `--style`, a source
+or `--light`; `M` cycles styles): greys only, so theirs is the only color on it. Where the
+terminal shows images, pictures go under the roads and labels; elsewhere they're cell colors.
+Until a picture's tiles are in, the one before stays up, so it never flashes blank.
 
 ## Directions
 

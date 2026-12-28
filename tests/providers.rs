@@ -11,33 +11,6 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
     RT.block_on(f)
 }
 
-/// Seconds since 1970.
-fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
-
-#[test]
-#[ignore = "nightly provider check"]
-fn nws_weather_alerts() {
-    block_on(async {
-        let (a, etag) = mapterm::nws::active(None).await.expect("NWS alerts").expect("an answer");
-        // Somewhere in the US there's always an alert.
-        assert!(!a.is_empty(), "no alerts at all");
-        assert!(a.iter().any(|a| !a.zones.is_empty() || a.geometry.is_some()), "no areas");
-        assert!(etag.is_some(), "no ETag");
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
-fn rainviewer_radar() {
-    block_on(async {
-        let s = mapterm::rainviewer::frames().await.expect("RainViewer index");
-        assert!(s.past.len() >= 6, "only {} scans", s.past.len());
-        assert!((s.generated as f64) > now() - 3600.0, "the index is over an hour old");
-    });
-}
-
 #[test]
 #[ignore = "nightly provider check"]
 fn celestrak_orbits() {

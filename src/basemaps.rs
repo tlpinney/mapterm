@@ -149,10 +149,6 @@ pub const LIVE: &[Live] = &[
     Live { key: "satellites", label: "satellites", detail: "orbits from CelesTrak" },
     Live { key: "balloons", label: "weather balloons", detail: "radiosondes, SondeHub" },
     Live { key: "mapillary", label: "street view", detail: "Mapillary photos: where, and click for one" },
-    Live { key: "radar", label: "radar", detail: "rain and snow · R" },
-    Live { key: "sky", label: "weather satellites", detail: "GOES, Himawari or VIIRS pictures (NASA)" },
-    Live { key: "scenes", label: "image history", detail: "Sentinel-2 and Landsat images of this spot, by date" },
-    Live { key: "alerts", label: "weather alerts", detail: "NWS warnings and watches" },
 ];
 
 /// The index in [`LIVE`] of the layer called `key`.
@@ -504,15 +500,15 @@ mod tests {
 
     #[test]
     fn layers_picker() {
-        let radar = live_index("radar").unwrap();
-        let alerts = live_index("alerts").unwrap();
-        let mut s = Switcher::layers(&[radar, alerts], vec!["parcels".into()], Vec::new());
-        assert_eq!(s.rows[0], Row::Live(radar), "live layers first");
+        let ships = live_index("ships").unwrap();
+        let balloons = live_index("balloons").unwrap();
+        let mut s = Switcher::layers(&[ships, balloons], vec!["parcels".into()], Vec::new());
+        assert_eq!(s.rows[0], Row::Live(ships), "live layers first");
         assert!(s.rows.contains(&Row::Data(0)) && s.rows.contains(&Row::Legends) && s.rows.contains(&Row::Overlay(0)));
         assert!(!s.rows.iter().any(|r| matches!(r, Row::Base(_))));
-        s.query = "weather al".into();
+        s.query = "weather b".into();
         s.refilter(&[]);
-        assert_eq!(s.row(), Some(Row::Live(alerts)));
+        assert_eq!(s.row(), Some(Row::Live(balloons)));
         s.query = "hillsh".into();
         s.refilter(&[]);
         assert_eq!(s.row(), Some(Row::Overlay(0)));
@@ -536,9 +532,9 @@ mod tests {
 
     #[test]
     fn sources_picker() {
-        let alerts = live_index("alerts").unwrap();
-        let mut s = Switcher::sources(&[alerts], vec!["parcels".into()]);
-        assert_eq!(s.rows, vec![Row::Live(alerts), Row::Data(0)]);
+        let balloons = live_index("balloons").unwrap();
+        let mut s = Switcher::sources(&[balloons], vec!["parcels".into()]);
+        assert_eq!(s.rows, vec![Row::Live(balloons), Row::Data(0)]);
         s.query = "parc".into();
         s.refilter(&[]);
         assert_eq!(s.row(), Some(Row::Data(0)));

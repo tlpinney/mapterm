@@ -20,8 +20,10 @@ All notable changes to mapterm are listed here. The format follows
   drawn, as MapLibre style layers (`style` in `--describe`), and over which basemap
   (`basemap`). They're in `L` and `D` with the other layers. There are plugins
   for earthquakes, US wildfires, FAA flight restrictions, road closures, power outages, river
-  levels, the US census, antenna structures and NASA's balloons (`quakes`, `fires`, `tfrs`,
-  `closures`, `outages`, `floods`, `census`, `towers`, `nasa-balloons`). Those without `serve` work as
+  levels, the US census, antenna structures, NASA's balloons, weather radar, US weather
+  alerts, weather satellites and each satellite image of a spot over the last year (`quakes`,
+  `fires`, `tfrs`, `closures`, `outages`, `floods`, `census`, `towers`, `nasa-balloons`,
+  `radar`, `alerts`, `sky`, `scenes`). Those without `serve` work as
   before. `mapterm::plugin`.
 
 - Plugins start from `L`: those installed (programs called `mapterm-NAME` on the PATH) are
@@ -36,6 +38,10 @@ All notable changes to mapterm are listed here. The format follows
   same thing (`C`: the census map's measures), and say which roads are closed, for `--route`
   to avoid. `--plugin-key NAME 'CMD'` gives a plugin that asks for it a key from your password
   manager.
+
+- Plugins can bring pictures of the map at different times, which mapterm loads, fades and
+  plays on its clock, marked on the timeline (`mapterm::frames`), and features in force only
+  from a time to a time.
 
 - Plugins go through the proxy mapterm does (`--proxy`, `MAPTERM_PROXY`): it's passed to them.
 
@@ -72,22 +78,6 @@ All notable changes to mapterm are listed here. The format follows
   the PATH, or a path) as the mapterm-plugins protocol has it: `--describe` for its title,
   credit and refresh interval, then the layer it prints, again each interval, drawn like
   `--geojson`. The plugin keeps its own cache; its stderr goes to the log.
-
-- Image history (`--scenes [optical|sentinel2|landsat|sentinel1|all]`, or "image history"
-  in `L`): every Sentinel-2 and Landsat image (or Sentinel-1 radar image) of the view's
-  center over the last year, each by itself with its date, found in Microsoft Planetary
-  Computer's catalogue (free, no key) and shown from zoom 8. The timeline marks when each
-  was taken (bright when clear, dim when cloudy), `,` and `.` step from one to the next,
-  and it opens on the newest clear one; images cloudier than `--scenes-cloud` (60%) are
-  left out. It searches again when the view moves on. The timeline's marks are new:
-  the weather satellites' pictures get them too. `mapterm::scenes`.
-
-- Weather satellites' pictures (`--sky [goes-east|goes-west|himawari|viirs]`, or "weather
-  satellites" in `L`) from NASA GIBS (public domain, no key): GOES-East, GOES-West or
-  Himawari every 10 minutes for the last three hours, VIIRS true color daily for the last
-  two weeks; the one over the view unless named. They follow the clock like the radar: the
-  timeline marks when each picture was taken, `,` and `.` step between them, space and
-  `<` `>` play. `mapterm::gibs`.
 
 - Street-level photos (`--streetview`) from Mapillary (CC BY-SA 4.0): click the map where
   nothing else is and the panel shows the nearest photo within 50 m (as an image where the
@@ -150,7 +140,7 @@ All notable changes to mapterm are listed here. The format follows
   `Timeline::badge`.
 
 - Live layers start from `L` while the viewer runs: aircraft (adsb.lol), weather balloons,
-  weather alerts, radar, satellites and ships (with an aisstream.io key)
+  satellites and ships (with an aisstream.io key)
   are listed even when not started (○), and enter starts one as its option would
   have at launch, in its usual place among the layers. Sessions saved afterwards start it
   too. In the pickers, space types a space once something is typed (as in fzf).
@@ -168,7 +158,7 @@ All notable changes to mapterm are listed here. The format follows
     be switched while the viewer runs; `m`/`M` step through the list, `'` flips back to the
     one before.
   - `L`, what's over it, each on or off: the live layers running (aircraft, ships,
-    satellites, balloons, radar, alerts),
+    satellites, balloons),
     plugins, imagery overlays (hillshade drawn as shading, Esri roads and places,
     NASA GIBS's daily picture half transparent), data layers, labels, the vector map over
     imagery, legends (`L` used to toggle the legends alone). Off takes a layer off the map,
@@ -199,6 +189,10 @@ All notable changes to mapterm are listed here. The format follows
   follows the credits at the bottom of the map, and the `?` key list ends with it in full
   (also in `--help`, the README and the live layers guide).
 ### Removed
+
+- `--radar` and `--alerts` (`mapterm::rainviewer`, `mapterm::nws`): weather radar and US
+  weather alerts are plugins now, `--plugin radar` and `--plugin alerts`, and the same on the
+  timeline.
 
 - `--outages` and `mapterm::outages`: power outages are a plugin now, `--plugin outages`
   (Pennsylvania and Maryland). The nationwide county outages from ODIN are gone: its server

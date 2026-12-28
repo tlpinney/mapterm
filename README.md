@@ -34,8 +34,8 @@ https://github.com/user-attachments/assets/8bf59b7f-3156-4820-aeeb-2b138fc5bc2b
   the map, with clustering for large point sets.
 - **Live layers:** aircraft from free ADS-B feeds, ships from AIS and weather balloons from
   SondeHub, gliding between reports with trails; satellites placed from their orbits;
-  weather radar you can play back over the last two hours and US weather alerts;
-  and your own location. More as plugins: earthquakes, US wildfires, FAA flight
+  and your own location. More as plugins: weather radar you can
+  play back, US weather alerts, weather satellites, earthquakes, US wildfires, FAA flight
   restrictions, road closures, the US census, power outages, river levels, antenna structures, NASA's balloons.
 - **Search and inspect:** find a place and fly there; point at anything to see its
   features and properties, and copy them as JSON.
@@ -104,7 +104,7 @@ More examples and every option: `mapterm --help`, and the guides below.
 ## Controls
 
 They follow the MapLibre GL / Mapbox GL defaults. **`?`** shows them all over the map,
-with the keys for whatever layers are on (radar, alerts, live aircraft and satellites):
+with the keys for whatever layers are on (live aircraft and satellites, pictures over time):
 
 - **Scroll / two-finger swipe up and down:** zoom toward the cursor
 - **Drag:** pan, and a fling keeps gliding (inertia)
@@ -153,7 +153,7 @@ out for a run:
 - [Your data and inspecting the map](docs/data-layers.md): GeoJSON, CSV, GPX, KML,
   FlatGeobuf, Shapefiles, GeoParquet, and `i` inspect
 - [Imagery](docs/imagery.md): satellite and aerial layers, keys and limits
-- [Live layers](docs/live-layers.md): your location, weather radar (`--radar`) and alerts (`--alerts`), aircraft (`--adsb`), ships
+- [Live layers](docs/live-layers.md): your location, aircraft (`--adsb`), ships
   (`--ais`), weather balloons (`--sondes`), satellites (`--sats`), data
   plugins (`--plugin`),
   directions (`--route`)

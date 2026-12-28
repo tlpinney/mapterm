@@ -79,15 +79,6 @@ pub fn live_desc(key: &str) -> Option<Desc> {
         "satellites" => ("satellites", "CelesTrak orbital elements; SatNOGS for radios", TimeKind::Computed, "Orbits: CelesTrak"),
         "balloons" => ("weather balloons", "SondeHub radiosondes, streamed", TimeKind::Tracks, "Radiosondes: SondeHub"),
         "mapillary" => ("street view", "Mapillary coverage tiles (with your token)", TimeKind::Timeless, crate::mapillary::CREDIT),
-        "radar" => ("radar", "RainViewer scans, the last two hours", TimeKind::Frames, crate::rainviewer::CREDIT),
-        "scenes" => (
-            "image history",
-            "Planetary Computer: each Sentinel-2 and Landsat image of the view's center, the last year",
-            TimeKind::Frames,
-            "Copernicus Sentinel data, USGS Landsat, via Microsoft Planetary Computer",
-        ),
-        "sky" => ("weather satellites", "NASA GIBS: GOES and Himawari every 10 minutes, VIIRS daily", TimeKind::Frames, crate::gibs::CREDIT),
-        "alerts" => ("weather alerts", "NWS api.weather.gov", TimeKind::Intervals, crate::nws::CREDIT),
         _ => return None,
     };
     Some(Desc { key: key.into(), title: title.into(), origin: origin.into(), time, live: true, latency: None, credit: credit.into() })
