@@ -19,6 +19,10 @@ A user name and password go in the URL, percent-encoded where needed:
 `socks5h://user:p%40ss@host:1080`. mapterm never prints the password; messages show it
 as `***`. Without a port, SOCKS means 1080 and HTTP 80.
 
+Plugins are programs of their own: mapterm passes them the proxy (as `MAPTERM_PROXY`, and the
+usual `ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY`). Those in mapterm-plugins use it or fail, as
+mapterm does; for one from elsewhere, ask its author.
+
 Local addresses (`localhost`, `127.0.0.1`, `::1`) always go direct, so local tile servers
 and files keep working.
 
@@ -35,5 +39,4 @@ your own address can't.
 mapterm::proxy::set("socks5h://127.0.0.1:1080")?; // before the first request
 ```
 
-or set `MAPTERM_PROXY`. `mapterm::source::http_client()` and `mapterm::ws::connect` then
-use it.
+or set `MAPTERM_PROXY`. `mapterm::source::http_client()` then uses it.

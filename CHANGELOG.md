@@ -8,34 +8,72 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Changed
 
+- Aircraft, ships, satellites, weather balloons (with their launch sites and receiving
+  stations) and street view are plugins now, like every other dataset: `--plugin aircraft`,
+  `ships`, `satellites`, `sondes`, `streetview`, from mapterm-plugins. The old options
+  (`--adsb`, `--ais`, `--sats`, `--sondes`, `--streetview` and theirs) say which to use, and
+  sessions saved with them still open. Keys go by `--plugin-key ADSB_LOL_KEY 'CMD'`
+  (`AISSTREAM_API_KEY`, `MAPILLARY_TOKEN`) and settings by the new `--plugin-set`:
+  `ADSB_FEED`, `ADSB_RADIUS`, `SATELLITES_GROUPS`, `SATELLITES_COUNTRY`, `SATELLITES_COLOR`.
+  `C` instead of `o` steps through the satellites' colors. `--snapshot` no longer shows
+  aircraft. From the library, the modules `adsb`, `ais`, `satellites`, `satnogs`, `sondehub`,
+  `upperair`, `mapillary` and `ws` are gone, and `basemaps::LIVE`, `sources::Desc` and
+  `sources::TimeKind`; `Session::live_off` is `plugins_off`.
+
 - `m` turns the mouse off and on (off, the terminal selects text and scrolls; the status
   line says so); the next base map moved to `M` (`'` goes back, `b` lists them).
 
 ### Added
+
+- Plugins that stay running (`serve` in the plugin protocol): mapterm starts
+  `mapterm-NAME serve` once and they talk in JSON lines. mapterm says what area is in view
+  and which feature is clicked; the plugin sends its layer when it changes, a legend, a
+  status line and the panel for the feature clicked. Plugins can also say how they're
+  drawn, as MapLibre style layers (`style` in `--describe`), and over which basemap
+  (`basemap`). They're in `L` and `D` with the other layers. There are plugins
+  for earthquakes, US wildfires, FAA flight restrictions, road closures, power outages, river
+  levels, the US census, antenna structures, NASA's balloons, weather radar, US weather
+  alerts, weather satellites and each satellite image of a spot over the last year (`quakes`,
+  `fires`, `tfrs`, `closures`, `outages`, `floods`, `census`, `towers`, `nasa-balloons`,
+  `radar`, `alerts`, `sky`, `scenes`). Those without `serve` work as
+  before. `mapterm::plugin`.
+
+- Plugins start from `L`: those installed (programs called `mapterm-NAME` on the PATH) are
+  listed even when not running, and enter starts one, as `--plugin` would. Listing them runs
+  nothing. Sessions saved afterwards start it too.
+
+- A plugin layer can say its polygons are shaded `areas`: smooth images where the terminal
+  shows them, under every layer's points, each feature with its own color and opacity; a
+  click inside one picks the smallest there.
+
+- Plugins can answer a click on any spot (the census tract there), step through looks at the
+  same thing (`C`: the census map's measures), and say which roads are closed, for `--route`
+  to avoid. `--plugin-key NAME 'CMD'` gives a plugin that asks for it a key from your password
+  manager.
+
+- Plugins can bring pictures of the map at different times, which mapterm loads, fades and
+  plays on its clock, marked on the timeline (`mapterm::frames`), and features in force only
+  from a time to a time.
+
+- Plugins can have things that move (`mapterm::moving`): a plugin says where each was, or will
+  be, and when, and mapterm glides them, draws their trails (or thousands of them as dots, to
+  the pixel), follows the one selected (`f`), steps through them (`tab`) and finds them by name
+  (`p`), with choices of the plugin's own to narrow them down.
+
+- A plugin's panel can have a picture, keys of its own, and lines that fly the map somewhere
+  when clicked; a plugin can draw from vector tiles, with smooth lines where the terminal shows
+  images, take the map along with what's selected, and ask where you are.
+
+- `--plugin-set NAME VALUE` gives a plugin a setting. Sessions remember which plugins were
+  turned off.
+
+- Plugins go through the proxy mapterm does (`--proxy`, `MAPTERM_PROXY`): it's passed to them.
 
 - Settings: your default options in `~/.config/mapterm/config` (or
   `$XDG_CONFIG_HOME/mapterm/config`), written as you'd type them with `#` comments, before a
   session's and the command line's, which win (`--no-config` skips it). `--overlay
   all|names|none` sets what's drawn over imagery to start with, and `--labels` undoes a
   default `--no-labels`. `mapterm::settings`.
-
-- A census map (`--census-map [MEASURE]`, or "census map" in `L`): counties, then census
-  tracts from zoom 8 (each state's as it comes into view), shaded in seven quantile
-  classes by population density, household income, median age, rent, home value,
-  poverty, degrees, working from home or population, with a legend; `C` changes the
-  measure. From the Census Bureau's bulk files (ACS 2020-2024 tables and the 2024
-  cartographic boundaries), no key: each downloaded once and kept (a table's county and
-  tract rows, about 2 MB). Clicking an area gives its profile, as `--census`.
-  From zoom 12, density, income, poverty and population go down to block groups, from
-  Source Cooperative's ACS 2020-2024 block groups (cboettig/census, PMTiles, streamed and
-  kept in the tile cache), colored in the tracts' classes.
-- US census data where the map is clicked (`--census`, or "census" in `L`): the tract, town,
-  county and state there (the Census Geocoder) and the tract's outline (TIGERweb), and with
-  a free Census API key (`--census-key-cmd`, else `CENSUS_API_KEY`) a profile of the people
-  and homes there beside the county's and state's from the ACS 5-year estimates:
-  population, density, age, income, poverty, degrees, ownership, rent, home value, working
-  from home, commute and born abroad. Public domain; outlines kept 90 days, profiles 30.
-  `mapterm::census`.
 
 - Plugin layers that say they're one at a time (`one_at_a_time` in `--describe`) start
   empty: `F` picks one to show (the features sharing its `group`), or all, or none. Where
@@ -65,22 +103,6 @@ All notable changes to mapterm are listed here. The format follows
   credit and refresh interval, then the layer it prints, again each interval, drawn like
   `--geojson`. The plugin keeps its own cache; its stderr goes to the log.
 
-- Image history (`--scenes [optical|sentinel2|landsat|sentinel1|all]`, or "image history"
-  in `L`): every Sentinel-2 and Landsat image (or Sentinel-1 radar image) of the view's
-  center over the last year, each by itself with its date, found in Microsoft Planetary
-  Computer's catalogue (free, no key) and shown from zoom 8. The timeline marks when each
-  was taken (bright when clear, dim when cloudy), `,` and `.` step from one to the next,
-  and it opens on the newest clear one; images cloudier than `--scenes-cloud` (60%) are
-  left out. It searches again when the view moves on. The timeline's marks are new:
-  the weather satellites' pictures get them too. `mapterm::scenes`.
-
-- Weather satellites' pictures (`--sky [goes-east|goes-west|himawari|viirs]`, or "weather
-  satellites" in `L`) from NASA GIBS (public domain, no key): GOES-East, GOES-West or
-  Himawari every 10 minutes for the last three hours, VIIRS true color daily for the last
-  two weeks; the one over the view unless named. They follow the clock like the radar: the
-  timeline marks when each picture was taken, `,` and `.` step between them, space and
-  `<` `>` play. `mapterm::gibs`.
-
 - Street-level photos (`--streetview`) from Mapillary (CC BY-SA 4.0): click the map where
   nothing else is and the panel shows the nearest photo within 50 m (as an image where the
   terminal shows them), when and which way it was taken, who took it and its Mapillary page;
@@ -95,11 +117,6 @@ All notable changes to mapterm are listed here. The format follows
   look for photos. Where the terminal shows images, the sequence lines are smooth
   image lines (drawn from the same cached vector tiles), the braille ones hidden.
   `mapterm::mapillary`.
-
-- Antenna structures (`--towers`, or from `L`): the towers and other structures registered
-  with the FCC (US, public domain), 142,000 constructed ones, as Ψ with their height from
-  zoom 8; inspect for the structure type, owner and registration. The FCC's weekly file
-  (~38 MB) is kept for a week. `mapterm::towers`, with a small zip reader.
 
 - Weather balloon launch sites (with `--sondes`): NOAA's upper-air stations still
   launching (~800 worldwide, from the IGRA station list, public domain, cached 30 days) as
@@ -130,12 +147,6 @@ All notable changes to mapterm are listed here. The format follows
   their radio is, often their home. From zoom 9 the area itself is drawn, faintly, the
   station somewhere inside. A cache from an earlier version is replaced on load.
 
-- NASA's scientific balloons (`--nasa-balloons`, or from `L`): the flights of NASA's
-  balloon facility (CSBF) from its campaign and flight pages (no key): ◓ with the payload's
-  name and its track so far, for flights heard in the last 3 days; `--nasa-balloons all`
-  adds past flights where they came down, dimmed, with their tracks. Pages of recent flights
-  are read every 2 minutes, tracks every 10, the campaigns hourly. `mapterm::csbf`.
-
 - Weather balloon receiving stations (`--sondes`): the amateur stations that hear the
   balloons, from the reports themselves (each says which station heard it, where the station
   is, its antenna and the signal strength). ⌂ on the map, green while hearing a balloon,
@@ -153,9 +164,8 @@ All notable changes to mapterm are listed here. The format follows
   `Timeline::badge`.
 
 - Live layers start from `L` while the viewer runs: aircraft (adsb.lol), weather balloons,
-  weather alerts, earthquakes, wildfires, river levels, flight restrictions, road closures,
-  and traffic speeds, radar, satellites, ships (with an aisstream.io key) and power
-  outages are listed even when not started (○), and enter starts one as its option would
+  satellites and ships (with an aisstream.io key)
+  are listed even when not started (○), and enter starts one as its option would
   have at launch, in its usual place among the layers. Sessions saved afterwards start it
   too. In the pickers, space types a space once something is typed (as in fzf).
 
@@ -172,8 +182,8 @@ All notable changes to mapterm are listed here. The format follows
     be switched while the viewer runs; `m`/`M` step through the list, `'` flips back to the
     one before.
   - `L`, what's over it, each on or off: the live layers running (aircraft, ships,
-    satellites, balloons, radar, alerts, quakes, fires, river levels, outages, TFRs,
-    closures, traffic), imagery overlays (hillshade drawn as shading, Esri roads and places,
+    satellites, balloons),
+    plugins, imagery overlays (hillshade drawn as shading, Esri roads and places,
     NASA GIBS's daily picture half transparent), data layers, labels, the vector map over
     imagery, legends (`L` used to toggle the legends alone). Off takes a layer off the map,
     its legend and the status line; its data keeps coming.
@@ -189,16 +199,12 @@ All notable changes to mapterm are listed here. The format follows
   sessions picker. Opening one that needs other layers starts mapterm again with them.
   `--sessions` lists them. `mapterm::sessions`.
 
-- Traffic speeds (`--traffic`): Maryland CHART's speed sensors, a dot per sensor colored by
-  its slowest direction, speeds labeled from zoom 10. With a route, each choice shows its
-  time with traffic beside the free-flow time. `mapterm::traffic`.
-
 - Route choices: up to three routes (Valhalla's `alternates`), the others drawn dim, the panel
   listing each one's time, distance and main road; `1`–`3` picks one.
 
 - Directions: `--route FROM TO` (each end `here`, `LAT,LON` or a place), or `d` after a `/`
   search, draws the route, its distance and time on the status line, and the turns in a
-  panel (`Esc` hides it, `x` clears it); `--route-mode car|bike|walk`. With `--closures` the
+  panel (`Esc` hides it, `x` clears it); `--route-mode car|bike|walk`. With `--plugin closures` the
   route avoids the closed roads near the trip. From Valhalla over OpenStreetMap: FOSSGIS's
   public server (fair use: only when asked, at most once a second, `X-Client-Id: mapterm`)
   or your own (`--router`, `MAPTERM_ROUTER`). `mapterm::route`.
@@ -206,24 +212,21 @@ All notable changes to mapterm are listed here. The format follows
 - A disclaimer: with a live or hazard layer on, "Not for navigation or emergencies (? more)"
   follows the credits at the bottom of the map, and the `?` key list ends with it in full
   (also in `--help`, the README and the live layers guide).
-- Virginia in `--closures` with your own VDOT SmarterRoads token (`--vdot-key-cmd` or
-  `VDOT_SMARTERROADS_TOKEN`): VDOT's WZDx work zones and its road closures (VaTraffic
-  events: type, location, direction, jurisdiction, lanes, times, the 511 text). The token goes only
-  to that feed, URL-encoded, and is taken out of any error message.
-
-- Road closures as image tiles where the terminal shows images: smooth lines as wide as a
-  road (wider for closed roads), the selected one highlighted; braille elsewhere. The shared
-  area renderer (`mapterm::areas::Shape::lines`) now draws open lines too, and
-  `areas::tile_source_to` takes a max zoom.
-
 ### Removed
 
-- ODIN, the nationwide county power outages in `--outages` (and `mapterm::odin`): its
-  server (odin.ornl.gov) has answered every request with 404 since about 2026-12-12.
-  `--outages` now has Pennsylvania and Maryland only. Nationwide outage data is to come back
-  as a plugin.
+- `--radar` and `--alerts` (`mapterm::rainviewer`, `mapterm::nws`): weather radar and US
+  weather alerts are plugins now, `--plugin radar` and `--plugin alerts`, and the same on the
+  timeline.
+
+- `--outages` and `mapterm::outages`: power outages are a plugin now, `--plugin outages`
+  (Pennsylvania and Maryland). The nationwide county outages from ODIN are gone: its server
+  (odin.ornl.gov) has answered every request with 404 since about 2026-12-12.
 
 ### Fixed
+
+- Shaded areas (alerts and the rest) shown as images could keep a tile
+  drawn from the data before last, leaving an area out until the next change: a tile whose
+  areas changed while it was drawn is now drawn again.
 
 - GeoParquet in any lon/lat coordinate system reads (NAD83, as the Census Bureau's files on
   Planetary Computer are), not only WGS84; projected ones are still refused. A layer from a
@@ -231,38 +234,20 @@ All notable changes to mapterm are listed here. The format follows
 
 - Layers turned off in `L` no longer catch clicks (an outage area, a restriction, a quake...
   under the pointer was still picked).
-- Weather balloon receiving stations and NASA balloons no longer disappear with the map's
+- Weather balloon receiving stations no longer disappear with the map's
   names (`n`) or the overlay over imagery (`v`); like the other live layers, they stay.
 
 - A flaky tile-cache test: its scratch folder is named by process id, and a folder left by
   an earlier run with the same id could hold stale data; it's cleared first now.
 
-- `--closures` renders the roads: unless another map is asked for, Esri's Dark Gray Canvas
+- `--plugin closures` renders the roads: unless another map is asked for, Esri's Dark Gray Canvas
   goes underneath and the vector map starts on labels only. The live overlay layers
   (closures, gauges, fires, quakes) stay up whatever `v` shows, like aircraft and ships.
 
-- `mapterm-roads`, a basemap for looking at roads and the default with `--closures`: every
+- `mapterm-roads`, a basemap for looking at roads and the default with `--plugin closures`: every
   road drawn and named in greys and cool whites by class over dim land and water, with
   county lines, and no warm colors (those are the closures'). `--style mapterm-roads` and
   the `m` cycle pick it too.
-
-- Road closures: `--closures` draws closures and work zones from Maryland's road closure
-  system (counties and cities: construction, accidents, parades, special events; planned
-  ones a week ahead), Montgomery County, Prince William County, Fairfax County, and the
-  WZDx work-zone feeds of MDOT SHA, DelDOT and NJDOT, as lines or points colored by impact.
-  Click one for its road, reason, times and source. Every 5 minutes. `mapterm::closures`.
-
-- River and creek levels: `--floods` draws every NOAA National Water Prediction Service
-  gauge in view (from zoom 8; public, no key) in its NWS flood category, with ↑ where the
-  forecast is worse. Click one for its stage and flow, flood stages, the last three days and
-  the forecast as a small chart, and record crests. Gauges around the view, again when it
-  leaves that area and every 10 minutes. `mapterm::floods`.
-- Flight restrictions: `--tfrs` draws the FAA's temporary flight restrictions (tfr.faa.gov,
-  no key) colored by kind (VIP, security, hazards, space, events), over the standing
-  restricted airspace from the FAA's ArcGIS layers: special flight rules areas (DC SFRA and
-  FRZ), prohibited areas, and stadiums' 3 NM event circles. Click one for its NOTAM: each
-  area's rule, floor and ceiling, and when it's in force. TFRs every 5 minutes; standing
-  airspace kept a week. `mapterm::tfrs`.
 
 - Overture Maps themes by name: `--geojson overture-addresses`, `overture-buildings` and
   `overture-places` find the latest release in Overture's STAC catalog and load as the map
@@ -274,19 +259,6 @@ All notable changes to mapterm are listed here. The format follows
   or a feature by name, with common street abbreviations taken as the same
   (`mapterm::geocode::search_features`). They're listed first, and still found when the
   geocoder can't be reached.
-- Wildfires: `--fires` draws the US's current wildland fire incidents from NIFC's WFIGS
-  service (public, no key) as points (✹ wildfires colored by containment, ◇ prescribed
-  burns), with the perimeters of those still burning as areas. Click one for its size,
-  containment, behavior, cause, dates and people assigned. Both layers every 5 minutes with
-  their ETags. `mapterm::fires`.
-
-- Earthquakes: `--quakes [hour|day|week|month]` draws earthquakes worldwide from the USGS
-  real-time feeds (public domain, no key; all magnitudes for the past hour or day, M2.5+ for
-  the week, M4.5+ for the month), sized by magnitude and colored by age as on USGS's map,
-  with the larger ones' magnitudes. Click one for its magnitude, place, time, depth, felt
-  reports, PAGER alert, tsunami flag, status and USGS page. Asked for once a minute with
-  `If-Modified-Since`. `mapterm::quakes`.
-
 ## [0.6.0] - 2026-11-26
 
 Power outages: customers without power by county across the US from ODIN, and by town and

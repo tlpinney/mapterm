@@ -1,108 +1,9 @@
-//! Data sources: where the viewer's features come from, how they relate to time, and how
-//! they're doing. A source is anything that brings features (a live feed, a data file), as
+//! How the data sources are doing. A source is anything that brings features (a plugin), as
 //! opposed to a base map or an imagery overlay.
 //!
-//! Each has a fixed [`Desc`] (what it is, where from, its [`TimeKind`], its credit) and a
-//! running [`Status`] that the viewer updates as data arrives or fails: when it last updated,
-//! how many features came, the last error, and how often it updates (learned from the gaps
-//! between updates, so a feed that backs off after errors shows it).
-
-/// How a source's features relate to time, after VisIt's and ParaView's time-varying data.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimeKind {
-    /// The same at any time (most data files).
-    Timeless,
-    /// Things that happened at a moment (earthquakes, a CSV of events).
-    Instants,
-    /// Things in effect for a span (alerts, flight restrictions, closures, outages).
-    Intervals,
-    /// Positions sampled over time, interpolated between samples (aircraft, ships, balloons,
-    /// GPX tracks).
-    Tracks,
-    /// Worked out for any time (satellites from their orbital elements).
-    Computed,
-    /// Images, one per time (radar scans).
-    Frames,
-}
-
-impl TimeKind {
-    /// A mark for it in lists.
-    pub fn mark(self) -> &'static str {
-        match self {
-            TimeKind::Timeless => "·",
-            TimeKind::Instants => "◷",
-            TimeKind::Intervals => "▭",
-            TimeKind::Tracks => "↝",
-            TimeKind::Computed => "∿",
-            TimeKind::Frames => "▦",
-        }
-    }
-
-    /// Its name.
-    pub fn label(self) -> &'static str {
-        match self {
-            TimeKind::Timeless => "timeless",
-            TimeKind::Instants => "events",
-            TimeKind::Intervals => "in effect for a time",
-            TimeKind::Tracks => "tracks",
-            TimeKind::Computed => "computed",
-            TimeKind::Frames => "frames",
-        }
-    }
-}
-
-/// What a source is, fixed.
-#[derive(Clone, Debug)]
-pub struct Desc {
-    /// Its key (the live layers' keys in [`crate::basemaps::LIVE`]; a data layer's id).
-    pub key: String,
-    /// Its name.
-    pub title: String,
-    /// Where it comes from: a service, a URL, a file.
-    pub origin: String,
-    /// How it relates to time.
-    pub time: TimeKind,
-    /// It updates by itself (a live feed), as opposed to being read once.
-    pub live: bool,
-    /// How far behind the present it's drawn, in seconds (tracks are drawn a little in the
-    /// past to interpolate between reports rather than guess past the last).
-    pub latency: Option<f64>,
-    /// Its credit.
-    pub credit: String,
-}
-
-/// The live layers' descriptions (by [`crate::basemaps::LIVE`] key): name, where from, time.
-pub fn live_desc(key: &str) -> Option<Desc> {
-    let (title, origin, time, credit) = match key {
-        "aircraft" => ("aircraft", "ADS-B feed (adsb.lol by default), for the area in view", TimeKind::Tracks, "ADS-B feed"),
-        "ships" => ("ships", "aisstream.io (AIS), streamed", TimeKind::Tracks, "AIS: aisstream.io"),
-        "satellites" => ("satellites", "CelesTrak orbital elements; SatNOGS for radios", TimeKind::Computed, "Orbits: CelesTrak"),
-        "balloons" => ("weather balloons", "SondeHub radiosondes, streamed", TimeKind::Tracks, "Radiosondes: SondeHub"),
-        "census-map" => ("census map", "ACS 5-year bulk tables and boundary files, kept once downloaded", TimeKind::Timeless, crate::census::CREDIT),
-        "census" => ("census", "Census Geocoder, TIGERweb, ACS 5-year (the profile with your key)", TimeKind::Timeless, crate::census::CREDIT),
-        "mapillary" => ("street view", "Mapillary coverage tiles (with your token)", TimeKind::Timeless, crate::mapillary::CREDIT),
-        "towers" => ("antenna structures", "FCC Antenna Structure Registration, weekly file", TimeKind::Timeless, crate::towers::CREDIT),
-        "nasa" => ("NASA balloons", "NASA CSBF flight pages and tracks (csbf.nasa.gov)", TimeKind::Tracks, crate::csbf::CREDIT),
-        "radar" => ("radar", "RainViewer scans, the last two hours", TimeKind::Frames, crate::rainviewer::CREDIT),
-        "scenes" => (
-            "image history",
-            "Planetary Computer: each Sentinel-2 and Landsat image of the view's center, the last year",
-            TimeKind::Frames,
-            "Copernicus Sentinel data, USGS Landsat, via Microsoft Planetary Computer",
-        ),
-        "sky" => ("weather satellites", "NASA GIBS: GOES and Himawari every 10 minutes, VIIRS daily", TimeKind::Frames, crate::gibs::CREDIT),
-        "alerts" => ("weather alerts", "NWS api.weather.gov", TimeKind::Intervals, crate::nws::CREDIT),
-        "quakes" => ("earthquakes", "USGS earthquake feeds", TimeKind::Instants, crate::quakes::CREDIT),
-        "fires" => ("wildfires", "NIFC WFIGS incidents and perimeters", TimeKind::Instants, crate::fires::CREDIT),
-        "gauges" => ("river levels", "NOAA NWPS gauges", TimeKind::Timeless, crate::floods::CREDIT),
-        "outages" => ("power outages", "utilities' outage maps, PA and MD", TimeKind::Intervals, "Outages: utilities, PA and MD"),
-        "tfrs" => ("flight restrictions", "FAA tfr.faa.gov and standing areas", TimeKind::Intervals, crate::tfrs::CREDIT),
-        "closures" => ("road closures", "state and county closure feeds, WZDx", TimeKind::Intervals, crate::closures::CREDIT),
-        "traffic" => ("traffic speeds", "MDOT SHA CHART speed sensors", TimeKind::Timeless, crate::traffic::CREDIT),
-        _ => return None,
-    };
-    Some(Desc { key: key.into(), title: title.into(), origin: origin.into(), time, live: true, latency: None, credit: credit.into() })
-}
+//! Each has a running [`Status`] that the viewer updates as data arrives or fails: when it last
+//! updated, how many features came, the last error, and how often it updates (learned from the
+//! gaps between updates, so a feed that backs off after errors shows it).
 
 /// How a source is doing, as the viewer sees it.
 #[derive(Clone, Debug, Default)]
@@ -237,15 +138,6 @@ pub fn span(s: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn every_live_layer_is_described() {
-        for l in crate::basemaps::LIVE {
-            let d = live_desc(l.key).unwrap_or_else(|| panic!("{} has no description", l.key));
-            assert!(d.live && !d.credit.is_empty() && !d.origin.is_empty());
-        }
-        assert!(live_desc("nope").is_none());
-    }
 
     #[test]
     fn status_learns_how_often_and_goes_late() {

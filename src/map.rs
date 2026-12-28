@@ -205,6 +205,8 @@ impl Loaded {
 enum LoadedTile {
     Vector(Vec<store::Feature>),
     Raster(Option<RasterTile>),
+    /// One drawn here, from this version of what its source draws.
+    Drawn(u64, Option<RasterTile>),
 }
 
 impl TileRequest {
@@ -215,8 +217,21 @@ impl TileRequest {
 
     /// Fetch and decode the tile (decoding runs on a blocking thread).
     pub async fn load(&self) -> Result<Loaded> {
+        // Before it's drawn: what changes meanwhile makes it out of date.
+        let version = match &self.fetch {
+            Fetch::Raster(src) => src.render.as_ref().map(|r| r.version()),
+            Fetch::Vector(_) => None,
+        };
+        let loaded = self.load_tile().await?;
+        Ok(Loaded(match (version, loaded) {
+            (Some(v), LoadedTile::Raster(t)) => LoadedTile::Drawn(v, t),
+            (_, t) => t,
+        }))
+    }
+
+    async fn load_tile(&self) -> Result<LoadedTile> {
         let (z, x, y) = self.id;
-        Ok(Loaded(match &self.fetch {
+        Ok(match &self.fetch {
             Fetch::Vector(src) => match src.tile(z, x, y).await? {
                 Some(b) => LoadedTile::Vector(tokio::task::spawn_blocking(move || store::decode_features(&b)).await??),
                 None => LoadedTile::Vector(Vec::new()),
@@ -236,7 +251,7 @@ impl TileRequest {
                 }
                 None => LoadedTile::Raster(None),
             },
-        }))
+        })
     }
 }
 
@@ -1279,6 +1294,11 @@ impl Map {
         self.prefetch = ids;
     }
 
+    /// What [`Map::set_prefetch`] last asked for.
+    pub fn prefetch(&self) -> &[String] {
+        &self.prefetch
+    }
+
     /// The tiles raster source `id` would draw this view with.
     pub fn raster_view_tiles(&self, id: &str, cam: &Camera, area: Rect) -> Vec<TileId> {
         let Some(MapSource::Raster(r)) = self.source(id) else { return Vec::new() };
@@ -1486,6 +1506,16 @@ impl Map {
         let is_raster = matches!(self.source(source), Some(MapSource::Raster(_)));
         let key = (source.to_string(), id);
         let (tile, err) = match loaded {
+            Ok(Loaded(LoadedTile::Drawn(v, t))) => {
+                self.failed.remove(&key);
+                // Drawn from data replaced since: left out, so it's asked for again.
+                if let Some(MapSource::Raster(r)) = self.source(source)
+                    && r.src.render.as_ref().is_some_and(|r| r.version() != v)
+                {
+                    return Ok(());
+                }
+                (LoadedTile::Raster(t), None)
+            }
             Ok(Loaded(t)) => {
                 self.failed.remove(&key);
                 (t, None)
@@ -1510,7 +1540,7 @@ impl Map {
         };
         match tile {
             LoadedTile::Vector(features) => self.insert_features(source, id, features)?,
-            LoadedTile::Raster(t) => match self.sources.iter_mut().find(|(s, _)| s == source) {
+            LoadedTile::Raster(t) | LoadedTile::Drawn(_, t) => match self.sources.iter_mut().find(|(s, _)| s == source) {
                 Some((_, MapSource::Raster(r))) => {
                     r.tiles.insert(id, t);
                     // This tile, and the ones whose right, bottom or corner it borders, may now
@@ -2912,6 +2942,33 @@ mod tests {
     fn solid_tile(r: u8, g: u8, b: u8) -> RasterTile {
         let rgba = image::RgbaImage::from_pixel(256, 256, image::Rgba([r, g, b, 255]));
         RasterTile { bleed: 0, id: 4242 + r as u32, png: vec![1, 2, 3], rgba }
+    }
+
+    #[tokio::test]
+    async fn areas_changed_while_a_tile_is_drawn() {
+        let square = |rgb| {
+            let mut s = crate::areas::Shape::new(rgb, false);
+            s.fill = 255;
+            s.add(&json!({"type": "Polygon", "coordinates": [[[-90, -60], [90, -60], [90, 60], [-90, 60], [-90, -60]]]}));
+            s
+        };
+        let tiles = Arc::new(crate::areas::AreaTiles::default());
+        let mut map = Map::new();
+        map.add_source("areas", MapSource::raster(crate::areas::tile_source(tiles.clone(), "areas", "").unwrap())).unwrap();
+        map.add_layer(StyleLayer::raster("areas", "areas")).unwrap();
+        let (cam, area) = (Camera::new(0.0, 0.0, 0.0), Rect::new(0, 0, 40, 20));
+        let req = map.tile_requests(&cam, area).remove(0);
+        tiles.set(vec![square((255, 0, 0))]);
+        let old = req.load().await;
+        // New areas, and the tiles cleared, before the one being drawn is done.
+        tiles.set(vec![square((0, 0, 255))]);
+        map.put_raster_tile("areas", None, true);
+        map.insert_loaded("areas", req.id, old).unwrap();
+        assert!(map.raster_tile("areas", req.id).is_none(), "drawn from the old areas: not kept");
+        let req = map.tile_requests(&cam, area).remove(0);
+        map.insert_loaded("areas", req.id, req.load().await).unwrap();
+        assert_eq!(map.raster_tile("areas", req.id).unwrap().rgba.get_pixel(256, 256).0, [0, 0, 255, 255]);
+        assert!(map.tile_requests(&cam, area).is_empty());
     }
 
     #[test]

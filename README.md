@@ -32,14 +32,10 @@ https://github.com/user-attachments/assets/8bf59b7f-3156-4820-aeeb-2b138fc5bc2b
   cell colors anywhere else.
 - **Your data:** GeoJSON, CSV, GPX, KML, FlatGeobuf, Shapefiles and GeoParquet, from a file or a URL, drawn over
   the map, with clustering for large point sets.
-- **Live layers:** aircraft from free ADS-B feeds, ships from AIS and weather balloons from
-  SondeHub, gliding between reports with trails; satellites placed from their orbits;
-  weather radar you can play back over the last two hours and US weather alerts;
-  earthquakes worldwide from USGS; US wildfires and their perimeters (NIFC); river and
-  creek levels with flood stages (NOAA); FAA flight restrictions (TFRs, the DC SFRA,
-  prohibited areas); county road closures and work zones (MD, VA, DE, NJ); power outages
-  by county, town and ZIP code in Pennsylvania and Maryland;
-  and your own location.
+- **Live layers,** as plugins from mapterm-plugins: aircraft, ships and weather balloons
+  gliding between reports with trails, satellites placed from their orbits, street-level photos, weather radar you can play back, US weather alerts, weather
+  satellites, earthquakes, US wildfires, FAA flight restrictions, road closures, the US census,
+  power outages, river levels, antenna structures, NASA's balloons. Or write your own.
 - **Search and inspect:** find a place and fly there; point at anything to see its
   features and properties, and copy them as JSON.
 - **Scriptable:** `--snapshot` prints a frame as text, ANSI or HTML, and `--pick` prints
@@ -85,10 +81,8 @@ To use the library in your own app: `cargo add mapterm`.
 mapterm                                                # OpenFreeMap planet, no key needed
 mapterm --at 38.8895,-77.0353 -z 13                    # start somewhere (lat,lon) at zoom 13
 mapterm --at here                                      # start where you are
-mapterm --adsb --at 38.85,-77.04 -z 10                 # live aircraft over DC
-mapterm --ais --at 38.98,-76.45 -z 10                  # live ships on the Chesapeake
-mapterm --sondes --at 43.3,-77.6 -z 7                  # weather balloons, from amateur radio
-mapterm --sats --at here -z 3                          # every active satellite, and when they pass
+mapterm --plugin aircraft --at 38.85,-77.04 -z 10      # live aircraft over DC (with mapterm-plugins)
+mapterm --plugin satellites --at here -z 3             # every active satellite, and when they pass
 mapterm https://build.protomaps.com/20261031.pmtiles   # Protomaps planet over HTTP range requests
 mapterm dc.pmtiles --at 38.8899,-77.0091 -z 13          # a local PMTiles file, offline
 mapterm city.mbtiles                                   # or an MBTiles file
@@ -107,7 +101,7 @@ More examples and every option: `mapterm --help`, and the guides below.
 ## Controls
 
 They follow the MapLibre GL / Mapbox GL defaults. **`?`** shows them all over the map,
-with the keys for whatever layers are on (radar, alerts, live aircraft and satellites):
+with the keys for whatever layers are on (things that move, pictures over time):
 
 - **Scroll / two-finger swipe up and down:** zoom toward the cursor
 - **Drag:** pan, and a fling keeps gliding (inertia)
@@ -156,11 +150,8 @@ out for a run:
 - [Your data and inspecting the map](docs/data-layers.md): GeoJSON, CSV, GPX, KML,
   FlatGeobuf, Shapefiles, GeoParquet, and `i` inspect
 - [Imagery](docs/imagery.md): satellite and aerial layers, keys and limits
-- [Live layers](docs/live-layers.md): your location, weather radar (`--radar`) and alerts (`--alerts`), aircraft (`--adsb`), ships
-  (`--ais`), weather balloons (`--sondes`), satellites (`--sats`), earthquakes
-  (`--quakes`), wildfires (`--fires`), river levels (`--floods`), flight restrictions
-  (`--tfrs`), road closures (`--closures`), directions (`--route`), traffic speeds (`--traffic`), power outages
-  (`--outages`)
+- [Live layers](docs/live-layers.md): your location, plugins (`--plugin`) for aircraft,
+  ships, satellites, weather and more, directions (`--route`)
 - [Use it in your own app](docs/library.md): the library API
 - [Network and proxies](docs/network.md): `--proxy` (SOCKS5 or HTTP) for everything
   mapterm fetches
@@ -184,7 +175,7 @@ More in [docs/library.md](docs/library.md) and on [docs.rs](https://docs.rs/mapt
 ## Disclaimer
 
 mapterm shows maps and live data from other people's services as they publish them:
-aircraft, ships, satellites, weather radar and alerts, power outages, earthquakes, wildfires,
+aircraft, ships, satellites, weather radar and alerts, power outages, wildfires,
 river levels, flight restrictions and road closures. That data can be late, incomplete or
 wrong, and a service can change or stop. mapterm is not for navigation, flight planning or
 emergencies; follow official sources and local authorities. While a live layer is on, the

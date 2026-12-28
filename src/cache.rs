@@ -30,8 +30,7 @@ pub struct Cache {
 }
 
 /// The cache names, in report order.
-pub const NAMES: [&str; 13] =
-    ["tiles", "imagery", "geoparquet", "docs", "buildings", "stac", "orbits", "radio", "zones", "radar", "outages", "stations", "old"];
+pub const NAMES: [&str; 8] = ["tiles", "imagery", "geoparquet", "docs", "buildings", "stac", "frames", "old"];
 
 /// A folder earlier versions kept a source's tiles in: named by [`crate::source::hash`], 16
 /// hex digits.
@@ -58,13 +57,8 @@ pub fn caches_in(root: &Path) -> Vec<Cache> {
                 "docs" => ("styles and TileJSON, so a known map opens fast and offline", "re-checked after a day".to_string()),
                 "buildings" => ("Microsoft building tiles, split into pieces", size(crate::msbuildings::cache_limit())),
                 "stac" => ("STAC collection indexes (which file covers where)", "re-read after 7 days".to_string()),
-                "orbits" => ("satellite orbits from CelesTrak (--sats), a file per group", "re-read after 2 hours".to_string()),
-                "radio" => ("satellite transmitters from the SatNOGS DB (--sats)", "re-read after a day".to_string()),
-                "zones" => ("weather alert zone outlines from the NWS (--alerts)", "kept 90 days".to_string()),
-                "radar" => ("weather radar scans from RainViewer (--radar)", "scans over 3 hours old go".to_string()),
-                "outages" => ("power outage outlines from the states (--outages)", "re-read after 30 days".to_string()),
-                "stations" => ("weather balloon receiving stations heard (--sondes)", "each kept 30 days from its last upload".to_string()),
-                _ => ("left by earlier versions (a file per tile), no longer read", "none: clear it".to_string()),
+                "frames" => ("plugins' pictures at different times (radar scans)", "each kept as long as its plugin says".to_string()),
+                _ => ("left by earlier versions, no longer read", "none: clear it".to_string()),
             };
             Cache { name, about, paths, bytes, files, limit }
         })
@@ -110,22 +104,24 @@ fn paths_of(root: &Path, name: &str) -> Vec<PathBuf> {
             .collect(),
         "buildings" => dir("msbuildings"),
         "stac" => dir("stac"),
-        "orbits" => dir("celestrak"),
-        "radio" => dir("satnogs"),
-        "zones" => dir("nws"),
-        "radar" => entries(root)
+        "frames" => entries(root)
             .into_iter()
-            .filter(|p| p.is_file() && is_db(p, "sqlite") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rainviewer.")))
+            .filter(|p| p.is_file() && is_db(p, "sqlite") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("frames.")))
             .collect(),
-        "outages" => dir("outages"),
-        "stations" => dir("sondehub"),
         // Earlier versions: a folder per source (named by its hash) at the top and under
-        // raster/, and the old geoparquet/ folder. Nothing else: other folders may not be
-        // mapterm's.
+        // raster/, the old geoparquet/ folder, and those of layers that are plugins now.
+        // Nothing else: other folders may not be mapterm's.
         _ => {
-            let top = entries(root).into_iter().filter(|p| is_old_folder(p));
+            let radar = |p: &PathBuf| is_db(p, "sqlite") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rainviewer."));
+            let top = entries(root).into_iter().filter(|p| is_old_folder(p) || radar(p));
             let raster = entries(&root.join("raster")).into_iter().filter(|p| is_old_folder(p));
-            top.chain(raster).chain(dir("geoparquet")).collect()
+            top.chain(raster)
+                .chain(
+                    ["geoparquet", "outages", "fcc", "tfrs", "census", "nws", "celestrak", "satnogs", "sondehub", "igra", "mapillary"]
+                        .into_iter()
+                        .flat_map(dir),
+                )
+                .collect()
         }
     }
 }
@@ -215,8 +211,9 @@ mod tests {
         w("raster/0b3e7421d1d5927d/1/2/3.img", 20);
         w("satnogs/transmitters.json", 4);
         w("nws/zones/forecast_VAZ092.json", 5);
-        w("rainviewer.sqlite", 6);
-        w("rainviewer.sqlite-wal", 1);
+        w("frames.sqlite", 6);
+        w("frames.sqlite-wal", 1);
+        w("rainviewer.sqlite", 2);
         w("outages/counties.geojson", 8);
         // Not mapterm's: never listed or cleared.
         w("plugins/someone-elses/data.json", 9);
@@ -224,14 +221,14 @@ mod tests {
         let by = |n: &str| c.iter().find(|x| x.name == n).unwrap().clone();
         assert_eq!((by("tiles").bytes, by("tiles").files), (150, 2));
         assert_eq!((by("imagery").bytes, by("geoparquet").bytes, by("stac").bytes, by("buildings").bytes, by("docs").bytes), (400, 10, 7, 0, 3));
-        assert_eq!((by("old").bytes, by("old").files), (50, 2), "the file-per-tile folders of earlier versions");
-        assert_eq!((by("radio").bytes, by("zones").bytes, by("radar").bytes, by("radar").files, by("outages").bytes), (4, 5, 7, 2, 8));
-        assert_eq!(clear_in(&root, "old").unwrap(), 50);
+        assert_eq!((by("old").bytes, by("old").files), (69, 6), "the folders of earlier versions");
+        assert_eq!((by("frames").bytes, by("frames").files), (7, 2));
+        assert_eq!(clear_in(&root, "old").unwrap(), 69);
         assert!(root.join("1e77e06f15af9955.mbtiles").exists() && root.join("raster/abc.mbtiles").exists(), "only the old folders went");
         assert!(!caches_in(&root).iter().any(|c| c.name == "old"), "nothing old left: not listed");
         assert_eq!(clear_in(&root, "tiles").unwrap(), 150);
         assert!(clear_in(&root, "nope").is_err());
-        assert_eq!(clear_in(&root, "all").unwrap(), 444);
+        assert_eq!(clear_in(&root, "all").unwrap(), 427);
         let left: Vec<_> = entries(&root).into_iter().filter(|p| p.is_file()).collect();
         assert!(left.is_empty(), "{left:?}");
         assert!(root.join("plugins/someone-elses/data.json").exists(), "another program's folder is left alone");

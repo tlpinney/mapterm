@@ -85,6 +85,12 @@ pub struct RasterSource {
 pub trait TileRender: Send + Sync {
     /// The tile's PNG, `size` pixels square.
     fn render(&self, z: u8, x: u32, y: u32, size: u32) -> Option<Vec<u8>>;
+
+    /// Which version of what it draws this is: a tile begun before it changed is out of date
+    /// when it's done, and is drawn again.
+    fn version(&self) -> u64 {
+        0
+    }
 }
 
 /// Somewhere to keep a source's tiles (see [`RasterSource::store`]). An empty tile means the

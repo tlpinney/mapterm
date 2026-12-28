@@ -20,6 +20,7 @@ use std::io::Write;
 use mapterm::{
     Camera, Controller, KittyState, Map, MapSource, Markers, Overlay, RasterMode, Source, StyleLayer, TileId, Viewport,
     map::Loaded,
+    plugin::{FromPlugin, ToPlugin},
     smooth,
     source::OPENFREEMAP,
     spec::Kind,
@@ -29,7 +30,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 const USAGE: &str = "mapterm -- a map in your terminal
 
-usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--quakes [PERIOD]] [--fires] [--floods] [--tfrs] [--closures] [--traffic] [--route FROM TO] [--radar] [--alerts] [--outages] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
+usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--plugin NAME[:LAYER]] [--route FROM TO] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
 
   SOURCE        .pmtiles file or URL, .mbtiles file, XYZ template with {z}/{x}/{y}, or
                 TileJSON URL, drawn with mapterm's terminal style (default: OpenFreeMap planet)
@@ -46,8 +47,11 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 a path), as in mapterm-plugins. mapterm asks it --describe for its title,
                 credit and refresh interval, then runs it each interval and draws the
                 GeoJSON it prints (LAYER, else its first) like --geojson, points named by
-                their `name` property. The plugin keeps its own cache. Repeatable; its
-                stderr goes to the log (MAPTERM_LOG)
+                their `name` property; one that answers `serve` stays running, and can
+                bring its own look, legend and panels. In L and D with the other layers.
+                The plugin keeps its own cache. Repeatable; its stderr goes to the log
+                (MAPTERM_LOG). Aircraft: --plugin aircraft; ships, satellites, sondes,
+                quakes, radar, alerts and the rest the same way
   --geojson     a data file or URL drawn as a layer over the map: GeoJSON, CSV with
                 lat/lon (or WKT) columns, GPX, KML, FlatGeobuf, a Shapefile (.shp, with
                 its .dbf, .prj and .cpg) or GeoParquet (repeatable; each gets its own color;
@@ -61,7 +65,7 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 Overture Maps' latest release of each (addresses show house numbers; / finds
                 addresses and streets among those loaded)
   --cache       show mapterm's disk caches (tiles, imagery, geoparquet, docs, buildings,
-                stac, orbits, radio, zones, radar, outages, and old files from earlier
+                stac, orbits, radio, frames, and old files from earlier
                 versions): how big, and their limits; then exit
   --cache-clear NAME|all  empty one cache, or all of them, then exit
   --tile-cache SIZE, --imagery-cache SIZE  disk for map tiles and for imagery (default
@@ -88,153 +92,27 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 open NAME
   --sessions    list the saved sessions and recent runs, then exit (kept in
                 ~/.config/mapterm/sessions, or $XDG_CONFIG_HOME/mapterm/sessions)
-  --adsb [FEED]  live aircraft over the map, from a free ADS-B feed: lol (adsb.lol, the
-                default), fi (adsb.fi), or a URL with {lat}, {lon} and {nm}. Polled for the
-                area in view (adsb.lol every 30 s, 12 s with a key; others every 10 s);
-                between polls planes move along their tracks.
-                Arrows point along the track, colored by altitude; i inspects one
-  --sats [GROUPS]
-                satellites, placed from CelesTrak's orbital elements (no key): ◇ (◆ the
-                ISS) colored by orbit height, with names; click or Tab for altitude, speed,
-                period, its ground track and, with --at here, its next pass over you.
-                GROUPS is CelesTrak's, comma-separated (default active: every active
-                satellite, ~17,000 with Starlink's ~11,000 unlabelled; or a smaller group:
-                visual, stations, starlink, resource, amateur, weather, gnss, ...).
-                p finds one by name or operator. The panel lists its radio transmitters
-                (frequency, mode) from the SatNOGS DB, kept a day; p radio, fm, lora...
-                filters to the satellites with one active.
-                Elements are cached for 2 hours, as CelesTrak asks
-  --sats-color orbit|country|mission
-                color satellites by orbit class (default: LEO, MEO, GEO, GSO, HEO), by
-                owner (the six with the most in a color each, Starlink on its own), or by
-                mission (communications, Earth observation, radar/SAR, weather,
-                navigation, science, ...); o cycles through them while it runs
-  --sats-country CODE[,CODE]
-                only the satellites of these owners: SATCAT codes (US, PRC, CIS, JPN, UK,
-                ESA, ...) or names (china, russia, japan); also from the p finder
-  --ais          live ships from aisstream.io's free AIS stream (a free key from
-                aisstream.io: AISSTREAM_API_KEY or --ais-key-cmd). Arrows along the
-                course colored by kind (cargo, tanker, passenger, fishing, pleasure, tug);
-                streamed for the area in view from zoom 7; click or Tab for details
-  --scenes [optical|sentinel2|landsat|sentinel1|all]
-                image history: every Sentinel-2 and Landsat image (optical, the default) or
-                Sentinel-1 radar image of the view's center over the last year, each by
-                itself, from Microsoft Planetary Computer (free, no key), from zoom 8. The
-                timeline marks when each was taken (bright: clear, dim: cloudy); , and .
-                step from one to the next, starting at the newest clear one. It looks
-                again when the view moves on
-  --scenes-cloud PERCENT
-                the cloudiest image --scenes keeps (default 60; 100 keeps them all)
-  --sky [goes-east|goes-west|himawari|viirs]
-                weather satellites' pictures over the map from NASA GIBS (public domain,
-                no key): GOES-East, GOES-West or Himawari every 10 minutes for the last
-                three hours, or VIIRS true color daily for the last two weeks; the one over
-                the view unless named. The timeline marks when each was taken; , and .
-                step between them, space plays
-  --radar       weather radar over the map: rain and snow worldwide from RainViewer (no
-                key), the last two hours in 10-minute scans, with a timeline under the
-                map: click or drag it to go to a time, wheel to zoom it. space plays the
-                two hours in a loop (again to pause), < and > play backward or forward,
-                [ and ] slower or faster, , and . step a scan (. past the last goes back
-                to now), R hides or shows it. Detail stops at zoom 7
-  --alerts      US weather alerts from the National Weather Service (no key): warnings,
-                watches and advisories as areas colored by severity; click one for its
-                text. Areas that name forecast zones fill in as their outlines arrive
-                (one a second, kept 90 days). With --radar, the alerts in force at the
-                radar's time
-  --outages     power outages by county from the states that publish a feed:
-                Pennsylvania (PEMA / PennDOT) and Maryland (MDEM), with municipalities
-                or ZIP codes from zoom 9. Shaded by the share of customers out, or by
-                how many where that isn't given; click one for its numbers.
-                Asked for every 5 minutes; no key
-  --quakes [PERIOD]
-                earthquakes worldwide from USGS (no key): PERIOD is hour, day (the
-                default) or all magnitudes, week (M2.5+) or month (M4.5+). The symbol
-                grows with the magnitude; red the past hour, orange the past day, yellow
-                the past week. Click one for its magnitude, depth, time, felt reports,
-                PAGER alert and USGS page. Asked for once a minute
-  --fires       US wildfires from NIFC's WFIGS service (no key): current incidents, ✹
-                colored by containment (◇ prescribed burns), and the perimeters of those
-                still burning; click one for its size, containment, cause and dates.
-                Asked for every 5 minutes
-  --floods      river and creek levels from NOAA's National Water Prediction Service (no
-                key): every gauge in view from zoom 8, ◆ colored by NWS flood category
-                (green none, yellow action, orange minor, red moderate, purple major), ↑
-                when the forecast is worse. Click one for its stage, flood stages, record
-                crests and the stage over the last days with the forecast. Every 10 minutes
-  --tfrs        flight restrictions from the FAA (no key): temporary flight restrictions
-                (VIP, security, hazards, space launches, air shows and sports) colored by
-                kind, the DC SFRA and FRZ, prohibited areas, and stadiums' 3 NM event
-                circles; click one for its areas, floors and ceilings, times and NOTAM
-  --closures    road closures and work zones (no key): Maryland's county and city closures
-                (construction, accidents, parades, special events; planned ones a week
-                ahead), Montgomery County, Prince William County, Fairfax County, and
-                MD, DE and NJ work zones; red closed, orange restricted, amber lanes,
-                purple planned. Click one for its road, reason, times and source
-  --traffic     traffic speeds: Maryland's CHART speed sensors (no key, each minute),
-                a dot per sensor in its slowest direction's color, speeds from zoom 10.
-                With a route, its time with traffic beside the free-flow time
   --route FROM TO
                 directions, each end `here`, LAT,LON or a place to search for: the
                 route drawn on the map, its distance and time (no traffic) on the status
                 line, and the turn-by-turn steps in a panel (esc hides it, x clears the
                 route). Up to three routes, each with its time: the others dim, 1-3
-                picks one. With --closures, it avoids the closed roads. From Valhalla over
-                OpenStreetMap: FOSSGIS's public server, asked only when you ask, or
+                picks one. It avoids roads a plugin says are closed (--plugin closures).
+                From Valhalla over OpenStreetMap: FOSSGIS's public server, asked only when you ask, or
                 yours with --router URL (also MAPTERM_ROUTER). Or press d after a /
                 search: directions there from your location (else the map's center)
   --route-mode car|bike|walk
                 how you're going (default car)
-  --utc         show times (radar, timeline, satellite passes, alerts) in UTC instead of
+  --utc         show times (timeline, satellite passes, plugins' times) in UTC instead of
                 this computer's time zone
-  --sondes      live weather balloons (radiosondes) from SondeHub, tracked by amateur
-                radio receivers (no key): ▲ climbing, ▼ falling, colored by altitude, with
-                their flight as a trail; click or Tab for readings, frequency and the
-                predicted landing
-  --towers      antenna structures registered with the FCC (US; no key): Ψ with their height,
-                from zoom 8; inspect (i) for the structure type, owner and registration.
-                The FCC's weekly file (~38 MB) is kept for a week
-  --census      US census data where the map is clicked: the tract (a few thousand
-                people), town, county and state there, the tract's outline, and a profile
-                of the people and homes there beside the county's and the state's
-                (population, density, age, income, poverty, degrees, ownership, rent,
-                home value, working from home, commute, born abroad) from the American
-                Community Survey 5-year estimates. Public domain; the place and outline
-                need no key, the profile a free Census API key
-                (api.census.gov/data/key_signup.html): --census-key-cmd 'pass census/key',
-                else CENSUS_API_KEY
-  --census-map [density|income|age|rent|home-value|poverty|degree|wfh|population]
-                counties (zoomed out) and census tracts (from zoom 8) shaded by a measure
-                from the ACS 5-year estimates (2020-2024), with a legend; C changes the
-                measure. From the Census Bureau's bulk files, no key: each table and
-                boundary file is downloaded once and kept in ~/.cache/mapterm/census.
-                Clicking an area gives its profile, as --census
-  --streetview  street-level photos from Mapillary (CC BY-SA 4.0): click the map where
-                nothing else is and the panel shows the nearest photo (an image where the
-                terminal shows them), when and which way it was taken, who took it and its
-                page; tab steps through the others nearby. Needs your Mapillary client token
-                (register an app at mapillary.com/dashboard/developers):
-                --mapillary-key-cmd 'pass mapillary/token', else MAPILLARY_TOKEN
-  --nasa-balloons [all]
-                NASA's scientific balloons from its balloon facility (CSBF, no key): ◓ with
-                the payload's name and its track so far, for flights heard in the last 3
-                days; `all` adds past flights where they came down, dimmed, with their tracks
-  --vdot-key-cmd CMD
-                print your VDOT SmarterRoads token with a command (else
-                VDOT_SMARTERROADS_TOKEN): --closures adds Virginia's work zones. Free
-                registration at smarterroads.vdot.virginia.gov; subscribe to the WZDx
-                dataset, and its Details page shows your token. Your own: VDOT's
-                agreement doesn't allow sharing it
-  --ais-key-cmd CMD
-                print the aisstream.io API key with a command (else AISSTREAM_API_KEY)
-  --adsb-key-cmd CMD
-                print an adsb.lol API key with a command (else ADSB_LOL_KEY). Without
-                one adsb.lol allows 500 requests a day per address (--adsb asks every
-                30 s); a free feeder key allows 7,200 (every 12 s)
-  --adsb-radius NM
-                the largest circle --adsb asks the feed for (default 60 nm); below zoom 7
-                it asks for nothing, and after errors it waits 30 s to 5 min
-  --proxy URL   send everything mapterm fetches through a proxy: socks5h://HOST:PORT
+  --plugin-key NAME CMD
+                a command that prints a key a plugin reads from the environment variable
+                NAME (else its value, if it's set): --plugin-key CENSUS_API_KEY
+                'pass census/key'. Only a plugin that asks for that key gets it
+  --plugin-set NAME VALUE
+                a setting a plugin reads from the environment variable NAME:
+                --plugin-set ADSB_RADIUS 100. Its --describe lists its settings and keys
+  --proxy URL   send everything mapterm and its plugins fetch through a proxy: socks5h://HOST:PORT
                 (SOCKS5, host names looked up by the proxy), socks5://, or http://;
                 user:pass@ in the URL when it asks. Also MAPTERM_PROXY. Local addresses
                 go direct
@@ -299,14 +177,12 @@ pickers, in the middle of the map, fzf-style (typing filters, matched letters li
       first; up/down or ctrl-n/p choose; esc closes):
   b   the base map, one of the map styles or imagery (satellite and aerial photos; keyed
       providers once their key is set): space picks it, enter picks it and closes
-  L   what's over it, each on or off (enter or space): the live layers (○ not started yet:
-      enter starts it, as its option would at launch: aircraft from adsb.lol, balloons,
-      alerts, quakes, fires, river levels, TFRs, closures, traffic), imagery
-      overlays (hillshade, Esri roads and places, NASA's daily picture), data layers,
-      labels, the vector map over imagery, legends
-  D   the data sources (live feeds and data files): how many features, when each last
-      updated and how often, errors, how it relates to time (events, tracks drawn a little
-      behind, frames...), where it's from and its credit
+  L   what's over it, each on or off (enter or space): imagery overlays (hillshade, Esri
+      roads and places, NASA's daily picture), data layers, the plugins installed (○ not
+      started yet: enter starts it), labels, the vector map over imagery, legends
+  D   the data sources (plugins and data files): how many features, when each last updated
+      and how often, errors, how far behind what moves is drawn, where it's from and its
+      credit
   B   places you saved: enter flies there; the first row saves the spot (the pointer's,
       else the center) under what's typed; ctrl-d twice forgets one. Saved places come
       first in / search too
@@ -351,77 +227,22 @@ struct Args {
     raster_attribution: Option<String>,
     raster_key_cmd: Option<String>,
     mapbox_token_cmd: Option<String>,
-    /// --adsb: the live aircraft feed (lol, fi or a URL template).
-    adsb: Option<String>,
-    /// --sats-color: color satellites by orbit, owner or mission.
-    sats_color: SatColor,
-    /// --sats-country: owner codes or names to show satellites of.
-    sats_country: Vec<String>,
-    /// --sats: CelesTrak groups to show.
-    sats: Option<Vec<String>>,
-    /// --ais: live ships from aisstream.io.
-    ais: bool,
     /// --plugin: data plugins (`mapterm-NAME`, optionally `:LAYER`) drawn as live layers.
     plugins: Vec<String>,
-    /// --radar: weather radar from RainViewer.
-    radar: bool,
-    /// --sky [NAME]: weather satellites' pictures from NASA GIBS (None inside: the one over
-    /// the view).
-    sky: Option<Option<mapterm::gibs::Sky>>,
-    /// --scenes [SET]: each satellite image of the view's center over the last year.
-    scenes: Option<Vec<mapterm::scenes::Mission>>,
-    /// --scenes-cloud: the cloudiest image kept, percent.
-    scenes_cloud: f64,
-    /// --sondes: live weather balloons from SondeHub.
-    sondes: bool,
-    /// --nasa-balloons: NASA's scientific balloons; `all`: past flights too.
-    nasa: Option<bool>,
-    /// --towers: the FCC's registered antenna structures.
-    towers: bool,
-    /// --census: the US Census Bureau's profile of the tract where the map is clicked.
-    census: bool,
-    /// --census-key-cmd: prints the Census Data API key.
-    census_key_cmd: Option<String>,
-    /// --census-map [MEASURE]: counties and tracts shaded by a measure (its index).
-    census_map: Option<usize>,
     /// --overlay: what's drawn over imagery (0 roads and names, 1 names, 2 nothing).
     overlay: Option<u8>,
-    /// --streetview: Mapillary's street-level photos where the map is clicked.
-    streetview: bool,
-    /// --mapillary-key-cmd: prints the Mapillary token.
-    mapillary_key_cmd: Option<String>,
-    /// --alerts: US weather alerts from the NWS.
-    alerts: bool,
-    /// --floods: river and creek gauges from NOAA NWPS.
-    floods: bool,
-    /// --tfrs: FAA flight restrictions.
-    tfrs: bool,
-    /// --closures: road closures and work zones.
-    closures: bool,
-    /// --traffic: traffic speeds.
-    traffic: bool,
     /// --route FROM TO: directions.
     route: Option<(String, String)>,
     /// --route-mode: car, bike or walk.
     route_mode: mapterm::route::Mode,
     /// --router: a Valhalla server of your own.
     router: Option<String>,
-    /// --fires: US wildfires from NIFC.
-    fires: bool,
-    /// --quakes: earthquakes from USGS, for this period.
-    quakes: Option<mapterm::quakes::Period>,
-    /// --outages: power outages (Pennsylvania, Maryland).
-    outages: bool,
     /// --utc: show times in UTC rather than the computer's time zone.
     utc: bool,
-    /// --ais-key-cmd: prints the aisstream.io API key.
-    ais_key_cmd: Option<String>,
-    /// --vdot-key-cmd: prints the VDOT SmarterRoads token.
-    vdot_key_cmd: Option<String>,
-    /// --adsb-key-cmd: prints the adsb.lol API key.
-    adsb_key_cmd: Option<String>,
-    /// --adsb-radius: the largest circle asked for, nautical miles.
-    adsb_radius: f64,
+    /// --plugin-key NAME CMD: commands that print the keys plugins read from NAME.
+    plugin_keys: Vec<(String, String)>,
+    /// --plugin-set NAME VALUE: settings plugins read from NAME.
+    plugin_sets: Vec<(String, String)>,
     /// --at here: start where you are.
     at_here: bool,
     /// --location-cmd: prints LAT LON [ACCURACY_M].
@@ -469,41 +290,14 @@ fn args() -> Result<Args> {
         raster_attribution: None,
         raster_key_cmd: None,
         mapbox_token_cmd: None,
-        adsb: None,
-        adsb_radius: ADSB_RADIUS,
-        adsb_key_cmd: None,
-        ais: false,
-        radar: false,
         plugins: Vec::new(),
-        sky: None,
-        scenes: None,
-        scenes_cloud: 60.0,
-        sondes: false,
-        nasa: None,
-        towers: false,
-        streetview: false,
         overlay: None,
-        census: false,
-        census_key_cmd: None,
-        census_map: None,
-        mapillary_key_cmd: None,
-        alerts: false,
-        outages: false,
-        quakes: None,
-        fires: false,
-        floods: false,
-        tfrs: false,
-        closures: false,
-        traffic: false,
         route: None,
         route_mode: mapterm::route::Mode::Car,
         router: None,
         utc: false,
-        sats: None,
-        sats_country: Vec::new(),
-        sats_color: SatColor::Orbit,
-        ais_key_cmd: None,
-        vdot_key_cmd: None,
+        plugin_keys: Vec::new(),
+        plugin_sets: Vec::new(),
         at_here: false,
         location_cmd: None,
         raster_headers: Vec::new(),
@@ -665,48 +459,41 @@ fn args() -> Result<Args> {
                 }
                 a.bbox = Some([w, s, e, nn]);
             }
-            "--adsb" => {
-                // The feed is optional: take the next argument only if it names one.
-                let feed = it.next_if(|n| ["lol", "fi", "adsb.lol", "adsb.fi"].contains(&n.as_str()) || n.contains("{lat}"));
-                a.adsb = Some(feed.unwrap_or_default());
-            }
             "--version" | "-V" => {
                 println!("mapterm {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            "--ais" => a.ais = true,
-            "--sondes" | "--balloons" => a.sondes = true,
-            "--nasa-balloons" => a.nasa = Some(it.next_if(|n| n == "all").is_some()),
-            "--towers" => a.towers = true,
-            "--streetview" | "--mapillary" => a.streetview = true,
-            "--census" => a.census = true,
-            "--census-map" => {
-                // The measure is optional: take the next argument only if it names one.
-                let m = it.next_if(|n| mapterm::census::map_measure(n).is_some());
-                a.census_map = Some(m.and_then(|n| mapterm::census::map_measure(&n)).unwrap_or(0));
-                a.census = true;
+            "--adsb" => bail!("aircraft are a plugin now: --plugin aircraft (or aircraft:fi), from mapterm-plugins"),
+            "--adsb-radius" => bail!("now --plugin-set ADSB_RADIUS NM"),
+            "--adsb-key-cmd" => bail!("now --plugin-key ADSB_LOL_KEY 'CMD'"),
+            "--ais" => bail!("ships are a plugin now: --plugin ships, from mapterm-plugins"),
+            "--ais-key-cmd" => bail!("now --plugin-key AISSTREAM_API_KEY 'CMD'"),
+            "--sats" | "--satellites" => {
+                bail!("satellites are a plugin now: --plugin satellites (or satellites:stations, visual, starlink...), from mapterm-plugins")
             }
-            "--census-key-cmd" => a.census_key_cmd = Some(it.next().context("--census-key-cmd CMD")?),
-            "--mapillary-key-cmd" => a.mapillary_key_cmd = Some(it.next().context("--mapillary-key-cmd CMD")?),
-            "--radar" => a.radar = true,
+            "--sats-color" => bail!("now --plugin-set SATELLITES_COLOR orbit|country|mission"),
+            "--sats-country" => bail!("now --plugin-set SATELLITES_COUNTRY CODE[,CODE]"),
+            "--sondes" | "--balloons" => bail!("weather balloons are a plugin now: --plugin sondes, from mapterm-plugins"),
+            "--streetview" | "--mapillary" => bail!("street view is a plugin now: --plugin streetview, from mapterm-plugins"),
+            "--mapillary-key-cmd" => bail!("now --plugin-key MAPILLARY_TOKEN 'CMD'"),
+            "--nasa-balloons" => bail!("NASA's balloons are a plugin now: --plugin nasa-balloons (or nasa-balloons:all), from mapterm-plugins"),
+            "--towers" => bail!("antenna structures are a plugin now: --plugin towers, from mapterm-plugins"),
+            "--census" => bail!("the census is a plugin now: --plugin census:places, from mapterm-plugins"),
+            "--census-map" => bail!("the census map is a plugin now: --plugin census (or census:income, age, rent...), from mapterm-plugins"),
+            "--census-key-cmd" => bail!("now --plugin-key CENSUS_API_KEY 'CMD'"),
+            "--radar" => bail!("weather radar is a plugin now: --plugin radar, from mapterm-plugins"),
+            "--alerts" => bail!("weather alerts are a plugin now: --plugin alerts, from mapterm-plugins"),
+            "--sky" => bail!("weather satellites are a plugin now: --plugin sky (or sky:goes-east, goes-west, himawari, viirs), from mapterm-plugins"),
             "--scenes" | "--image-history" => {
-                // Which satellites is optional: take the next argument only if it names a set.
-                let name = it.next_if(|n| mapterm::scenes::named(n).is_some());
-                a.scenes = Some(name.and_then(|n| mapterm::scenes::named(&n)).unwrap_or(mapterm::scenes::named("optical").expect("a set")).to_vec());
+                bail!("image history is a plugin now: --plugin scenes (or scenes:sentinel2, landsat, sentinel1, all), from mapterm-plugins")
             }
-            "--scenes-cloud" => a.scenes_cloud = it.next().context("--scenes-cloud PERCENT")?.parse().context("--scenes-cloud PERCENT")?,
-            "--sky" => {
-                // The satellite is optional: take the next argument only if it names one.
-                let name = it.next_if(|n| mapterm::gibs::Sky::named(n).is_some());
-                a.sky = Some(name.map(|n| mapterm::gibs::Sky::named(&n).expect("checked")));
-            }
-            "--alerts" => a.alerts = true,
-            "--outages" => a.outages = true,
-            "--fires" | "--wildfires" => a.fires = true,
-            "--floods" | "--rivers" | "--gauges" => a.floods = true,
-            "--tfrs" | "--tfr" | "--restrictions" => a.tfrs = true,
-            "--closures" | "--roads" | "--workzones" => a.closures = true,
-            "--traffic" | "--speeds" => a.traffic = true,
+            "--scenes-cloud" => bail!("image history is a plugin now: set SCENES_CLOUD=PERCENT for it"),
+            "--outages" => bail!("power outages are a plugin now: --plugin outages, from mapterm-plugins"),
+            "--fires" | "--wildfires" => bail!("wildfires are a plugin now: --plugin fires, from mapterm-plugins"),
+            "--floods" | "--rivers" | "--gauges" => bail!("river levels are a plugin now: --plugin floods, from mapterm-plugins"),
+            "--tfrs" | "--tfr" | "--restrictions" => bail!("flight restrictions are a plugin now: --plugin tfrs, from mapterm-plugins"),
+            "--closures" | "--roads" | "--workzones" => bail!("road closures are a plugin now: --plugin closures, from mapterm-plugins"),
+            "--traffic" | "--speeds" => bail!("the Maryland traffic speeds are gone from mapterm"),
             "--route" | "--directions" => {
                 let from = it.next().context("--route FROM TO")?;
                 let to = it.next().context("--route FROM TO")?;
@@ -717,53 +504,24 @@ fn args() -> Result<Args> {
                 a.route_mode = mapterm::route::Mode::parse(&m).with_context(|| format!("--route-mode {m}: car, bike or walk"))?;
             }
             "--router" => a.router = Some(it.next().context("--router URL")?),
-            "--quakes" | "--earthquakes" => {
-                // The period is optional: take the next argument only if it's one.
-                let p = it.next_if(|n| mapterm::quakes::Period::parse(n).is_some());
-                a.quakes = Some(p.as_deref().and_then(mapterm::quakes::Period::parse).unwrap_or_default());
-            }
+            "--quakes" | "--earthquakes" => bail!("earthquakes are a plugin now: --plugin quakes (or quakes:hour, week, month), from mapterm-plugins"),
             "--utc" => a.utc = true,
-            "--sats" | "--satellites" => {
-                // The groups are optional: take the next argument only if it's a list of
-                // group names (not a file, URL or option).
-                let groups = it.next_if(|n| {
-                    n.starts_with(|c: char| c.is_ascii_alphanumeric())
-                        && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == ',')
-                });
-                let groups: Vec<String> = groups.as_deref().unwrap_or("active").split(',').filter(|g| !g.is_empty()).map(str::to_string).collect();
-                // CelesTrak asks: the Active list already holds Starlink.
-                if groups.iter().any(|g| g == "active") && groups.iter().any(|g| g == "starlink") {
-                    bail!("--sats: active already includes starlink (CelesTrak asks not to download both)");
-                }
-                a.sats = Some(groups);
-            }
-            "--sats-color" => {
-                a.sats_color = match it.next().context("--sats-color orbit|country|mission")?.as_str() {
-                    "orbit" => SatColor::Orbit,
-                    "country" | "owner" => SatColor::Country,
-                    "mission" | "purpose" => SatColor::Mission,
-                    other => bail!("--sats-color is orbit, country or mission, not {other:?}"),
-                };
-            }
-            "--sats-country" => {
-                let v = it.next().context("--sats-country CODE[,CODE] (PRC, US, JPN, or a name: china)")?;
-                for w in v.split(',').filter(|w| !w.trim().is_empty()) {
-                    let code = mapterm::satellites::owner_code_for(w).with_context(|| format!("--sats-country: no owner called {w:?}"))?;
-                    a.sats_country.push(code.to_string());
-                }
-                a.sats.get_or_insert_with(|| vec!["active".to_string()]);
-            }
             "--proxy" => mapterm::proxy::set(&it.next().context("--proxy URL (socks5h://127.0.0.1:1080)")?)?,
-            "--ais-key-cmd" => a.ais_key_cmd = Some(it.next().context("--ais-key-cmd CMD")?),
-            "--vdot-key-cmd" => a.vdot_key_cmd = Some(it.next().context("--vdot-key-cmd CMD")?),
-            "--adsb-key-cmd" => a.adsb_key_cmd = Some(it.next().context("--adsb-key-cmd CMD")?),
-            "--adsb-radius" => {
-                let nm: f64 = it.next().context("--adsb-radius NM")?.parse().context("--adsb-radius NM")?;
-                if !(1.0..=250.0).contains(&nm) {
-                    bail!("--adsb-radius is 1 to 250 nautical miles");
+            "--plugin-key" => {
+                let name = it.next().context("--plugin-key NAME 'CMD'")?;
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+                    bail!("--plugin-key {name:?}: the name of the variable the plugin reads, such as CENSUS_API_KEY, then a command that prints the key");
                 }
-                a.adsb_radius = nm;
+                a.plugin_keys.push((name, it.next().context("--plugin-key NAME 'CMD'")?));
             }
+            "--plugin-set" => {
+                let name = it.next().context("--plugin-set NAME VALUE")?;
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+                    bail!("--plugin-set {name:?}: the name of the setting as its plugin gives it, such as ADSB_RADIUS, then its value");
+                }
+                a.plugin_sets.push((name, it.next().context("--plugin-set NAME VALUE")?));
+            }
+            "--vdot-key-cmd" => bail!("now --plugin-key VDOT_SMARTERROADS_TOKEN 'CMD'"),
             "--location-cmd" => a.location_cmd = Some(it.next().context("--location-cmd CMD")?),
             "--raster-key-cmd" => a.raster_key_cmd = Some(it.next().context("--raster-key-cmd CMD")?),
             "--mapbox-token-cmd" => a.mapbox_token_cmd = Some(it.next().context("--mapbox-token-cmd CMD")?),
@@ -856,48 +614,6 @@ async fn load_basemap(spec: &str, source: &str, dark: bool, cam: Camera) -> Resu
     }
 }
 
-/// The map sources of a live layer (mapterm::basemaps::LIVE's keys): its style layers are
-/// the ones drawing from them.
-fn live_sources(key: &str) -> &'static [&'static str] {
-    match key {
-        "aircraft" => &[AIRCRAFT, TRAILS],
-        "ships" => &[SHIPS],
-        "satellites" => &[SATS],
-        "balloons" => &[BALLOONS, STATIONS, STATION_LINKS, STATION_AREAS, STATION_LINK_TILES, LAUNCH_SITES],
-        "nasa" => &[NASA, NASA_TRACKS],
-        "towers" => &[TOWERS],
-        "mapillary" => &[MLY, MLY_TILES],
-        "census" => &[CENSUS],
-        "census-map" => &[CMAP, CMAP_TILES, CMAP_BG],
-        "alerts" => &[ALERTS, ALERT_TILES],
-        "quakes" => &[QUAKES],
-        "fires" => &[FIRES, FIRE_AREAS, FIRE_TILES],
-        "gauges" => &[GAUGES],
-        "outages" => &[OUTAGES, OUTAGE_TILES],
-        "tfrs" => &[TFRS, TFR_TILES],
-        "closures" => &[CLOSURES, CLOSURE_TILES],
-        "traffic" => &[TRAFFIC],
-        _ => &[],
-    }
-}
-
-/// The images a live layer draws outside the map's layers (trails, satellite dots).
-fn live_images(key: &str) -> &'static [u32] {
-    match key {
-        "aircraft" => &[TRAIL_IMAGE],
-        "ships" => &[SHIP_TRAIL_IMAGE],
-        "satellites" => &[SAT_IMAGE, PATH_IMAGE],
-        "balloons" => &[BALLOON_TRAIL_IMAGE],
-        _ => &[],
-    }
-}
-
-/// Take a live layer's style layers off the map, to put back with [`show_live`]: them, and
-/// the layer they were under.
-fn hide_live(map: &mut Map, key: &str) -> (Vec<StyleLayer>, Option<String>) {
-    hide_sources(map, live_sources(key))
-}
-
 /// Take the style layers drawing from `sources` off the map, to put back with [`show_live`]:
 /// them, and the layer they were under.
 fn hide_sources(map: &mut Map, sources: &[&str]) -> (Vec<StyleLayer>, Option<String>) {
@@ -912,7 +628,16 @@ fn hide_sources(map: &mut Map, sources: &[&str]) -> (Vec<StyleLayer>, Option<Str
     (taken, before)
 }
 
-/// Put back a live layer's style layers that [`hide_live`] took.
+/// Plugin `i` has more to draw: if it's turned off, that's hidden with the rest.
+fn hide_again(map: &mut Map, i: usize, off: &mut std::collections::HashMap<String, (Vec<StyleLayer>, Option<String>)>) -> Result<()> {
+    if let Some(saved) = off.remove(&format!("plugin-{i}")) {
+        show_live(map, saved)?;
+        off.insert(format!("plugin-{i}"), hide_sources(map, &plugin_sources(i).each_ref().map(String::as_str)));
+    }
+    Ok(())
+}
+
+/// Put back the style layers that [`hide_sources`] took.
 fn show_live(map: &mut Map, (layers, before): (Vec<StyleLayer>, Option<String>)) -> Result<()> {
     let before = before.filter(|b| map.layer_ids().contains(&b.as_str()));
     map.add_layers(layers, before.as_deref())
@@ -1078,155 +803,6 @@ fn beside_panel(target: Camera, map: Rect, panel: Rect) -> Camera {
     Camera::new(target.lon + (lon1 - lon0), target.lat, target.zoom)
 }
 
-/// The street-level photo panel: the photo (where the terminal shows images, placed later in
-/// the rect returned), then when and which way it was taken, by whom, its page and the
-/// credit. `dims`: the image's size once it's in. Returns where the image goes (empty when it
-/// can't be shown).
-#[allow(clippy::too_many_arguments)]
-fn draw_photo(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    photos: &[mapterm::mapillary::Photo],
-    at: usize,
-    dims: Option<(u32, u32)>,
-    loading: bool,
-    images: bool,
-    cell_px: (f64, f64),
-    now: f64,
-) -> Rect {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" street view ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let Some(p) = photos.get(at) else { return Rect::default() };
-    // The image box: the panel's width and the height a 4:3 photo needs there (at most half
-    // the panel), the same whatever the photo, so the text under it never moves; the photo
-    // fits inside it, its shape kept, centered.
-    let width = inner.width.saturating_sub(1);
-    let rows = if images { ((width as f64 * cell_px.0 * 0.75) / cell_px.1).round().clamp(3.0, (inner.height / 2).max(3) as f64) as u16 } else { 0 };
-    let boxed = Rect { x: inner.x, y: inner.y, width, height: rows.min(inner.height) };
-    let image = match dims {
-        Some((w, h)) if w > 0 && h > 0 && boxed.width > 0 && boxed.height > 0 => {
-            let (bw, bh) = (boxed.width as f64 * cell_px.0, boxed.height as f64 * cell_px.1);
-            let scale = (bw / w as f64).min(bh / h as f64);
-            let cols = ((w as f64 * scale / cell_px.0).round() as u16).clamp(1, boxed.width);
-            let rws = ((h as f64 * scale / cell_px.1).round() as u16).clamp(1, boxed.height);
-            Rect { x: boxed.x + (boxed.width - cols) / 2, y: boxed.y + (boxed.height - rws) / 2, width: cols, height: rws }
-        }
-        _ => boxed,
-    };
-    let mut l: Vec<Line> = vec![Line::default(); boxed.height as usize];
-    if images
-        && dims.is_none()
-        && let Some(first) = l.first_mut()
-    {
-        *first = Line::from(Span::styled(" loading the photo…", dim));
-    }
-    let key = |k: &str| Span::styled(format!(" {k:<10}"), dim);
-    let what = if p.pano { "360° panorama".to_string() } else { "photo".to_string() };
-    l.push(Line::from(vec![
-        Span::styled(format!(" {what}"), TStyle::new().fg(Color::Rgb(0x05, 0xcb, 0x63)).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {} of {} within {} m", at + 1, photos.len(), mapterm::mapillary::RADIUS), dim),
-        Span::styled(if loading { "  ⟳ loading" } else { "" }, TStyle::new().fg(Color::Yellow)),
-    ]));
-    if p.taken > 0.0 {
-        let date = mapterm::clock::Zone::Local.hhmm_zone(p.taken);
-        l.push(Line::from(vec![key("taken"), Span::raw(mapterm::sessions::ago(p.taken, now)), Span::styled(format!("  {date}"), dim)]));
-    }
-    if let (Some(h), false) = (p.heading, p.pano) {
-        l.push(Line::from(vec![key("looking"), Span::raw(format!("{} ({h:.0}°)", mapterm::mapillary::compass8(h)))]));
-    }
-    if let Some(c) = &p.creator {
-        l.push(Line::from(vec![key("by"), Span::raw(c.clone())]));
-    }
-    l.push(Line::from(vec![key("open"), Span::styled(p.page(), TStyle::new().fg(Color::Rgb(127, 178, 255)))]));
-    if !images {
-        l.push(Line::from(Span::styled(" (this terminal doesn't show images: open the page)", dim)));
-    }
-    l.push(Line::default());
-    let credit =
-        p.creator.as_deref().map(|c| format!(" {} · by {c}", mapterm::mapillary::CREDIT)).unwrap_or_else(|| format!(" {}", mapterm::mapillary::CREDIT));
-    l.push(Line::from(Span::styled(credit, dim)));
-    let more = if photos.len() > 1 { "tab next · " } else { "" };
-    l.push(Line::from(Span::styled(format!(" {more}esc close"), dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-    if images && dims.is_some() { image } else { Rect::default() }
-}
-
-/// The launch site balloon `b` went up from: the nearest to where it was first heard, if that
-/// was low and near one.
-fn launch_site<'a>(sites: &'a [mapterm::upperair::Site], b: &mapterm::sondehub::Balloon) -> Option<&'a mapterm::upperair::Site> {
-    let first = b.path.samples().next()?;
-    mapterm::upperair::launched_from(sites, first.lon, first.lat, first.alt.unwrap_or(f64::MAX))
-}
-
-/// `STERLING/WASHINGTON DULLES INT` as `Sterling/Washington Dulles Int`.
-fn title_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut start = true;
-    for c in s.chars() {
-        if start {
-            out.extend(c.to_uppercase());
-        } else {
-            out.extend(c.to_lowercase());
-        }
-        start = !c.is_alphanumeric();
-    }
-    out
-}
-
-/// A weather balloon launch site's panel: what it is, when it launches, and the balloons
-/// followed that went up from it (`launched`: serial, altitude now).
-fn draw_site(f: &mut ratatui::Frame, area: Rect, s: &mapterm::upperair::Site, launched: &[(String, f64)], now: f64) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" balloon launch site ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let key = |k: &str| Span::styled(format!(" {k:<13}"), dim);
-    let state = s.state.as_deref().map(|st| format!(", {st}")).unwrap_or_default();
-    let mut l = vec![
-        Line::from(Span::styled(format!(" ⊙ {}{state}", title_case(&s.name)), TStyle::new().fg(Color::Rgb(0x7e, 0xe7, 0x87)).add_modifier(Modifier::BOLD))),
-        Line::default(),
-        Line::from(vec![key("station"), Span::raw(format!("WMO {}", s.wmo)), Span::styled(format!("  IGRA {}", s.id), dim)]),
-        Line::from(vec![key("elevation"), Span::raw(format!("{:.0} m", s.elevation))]),
-        Line::from(vec![key("position"), Span::raw(format!("{:.4}, {:.4}", s.lat, s.lon))]),
-        Line::from(vec![
-            key("launching"),
-            Span::raw(format!("since {}", s.years.0)),
-            Span::styled(format!("  {} soundings on record", thousands(s.soundings as usize)), dim),
-        ]),
-        Line::default(),
-    ];
-    // Most sites launch for 00 and 12 UTC, about an hour before.
-    let next = mapterm::upperair::next_launch(now);
-    l.push(Line::from(vec![
-        key("launches"),
-        Span::raw(format!("usually for {} and {}", hhmm(next), hhmm(next + 43_200.0))),
-        Span::styled("  (00 and 12 UTC)", dim),
-    ]));
-    let to_go = next - 3600.0 - now;
-    let when = if to_go > 0.0 { format!("in about {}", mapterm::sources::span(to_go)) } else { "about now".into() };
-    l.push(Line::from(vec![key("next"), Span::raw(when), Span::styled("  (balloons go up about an hour early)", dim)]));
-    l.push(Line::default());
-    if launched.is_empty() {
-        l.push(Line::from(Span::styled(" no balloon from here is being followed", dim)));
-    } else {
-        l.push(Line::from(Span::styled(" its balloons being followed", dim)));
-        for (serial, alt) in launched {
-            l.push(Line::from(vec![key(""), Span::raw(format!("▲ {serial}")), Span::styled(format!("  {:.1} km up", alt / 1000.0), dim)]));
-        }
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" NOAA NCEI IGRA · esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
 /// A receiving station's line in the balloon panel: its screen row, where it is, its callsign.
 struct StationRow {
     row: u16,
@@ -1317,129 +893,22 @@ fn is_imagery(id: &str) -> bool {
     id == RASTER || id.strip_prefix(RASTER).is_some_and(|r| r.starts_with('-'))
 }
 const OVERLAYS: &str = "mapterm-overlays";
-/// The --adsb source and layer.
-const AIRCRAFT: &str = "aircraft";
-/// The largest circle --adsb asks for by default, nautical miles (the feeds take 250).
-const ADSB_RADIUS: f64 = 60.0;
-/// Below this zoom --adsb asks for nothing: a region's worth of aircraft every 5 s is more
-/// than a free feed should carry for one viewer.
-const ADSB_MIN_ZOOM: f64 = 7.0;
-/// Seconds of trail behind each aircraft.
-const ADSB_TRAIL: f64 = 90.0;
-/// The --adsb trails' source and layer.
-const TRAILS: &str = "aircraft-trails";
-/// One trail image to draw: whether its layer is on, its paths and colors, the time and
-/// seconds of trail, its kitty image id and z, and whether it's up.
-type TrailSet<'a> = (bool, Vec<(&'a mapterm::timeseries::SampledPosition, (u8, u8, u8))>, f64, f64, u32, i32, &'a mut bool);
 
-/// The kitty image id of the --adsb trail image (far from the tile ids).
-const TRAIL_IMAGE: u32 = 4_000_000_002;
-/// The --ais source and layer, and its trail image.
-const SHIPS: &str = "ships";
-/// The --sondes source and layer, and its trail image.
-const BALLOONS: &str = "balloons";
-/// The stations receiving the balloons, and the lines from the selected balloon to them.
-const STATIONS: &str = "balloon-stations";
-/// NASA's scientific balloons (--nasa-balloons) and their tracks.
-const NASA: &str = "nasa-balloons";
-/// The FCC's registered antenna structures (--towers).
-const TOWERS: &str = "fcc-towers";
-/// Towers are drawn from this zoom (142,000 of them).
-const TOWERS_MIN_ZOOM: f64 = 8.0;
-/// The census tract clicked (with --census): its outline.
-const CENSUS: &str = "census-tract";
-/// The census map (--census-map): areas shaded by a measure, and their image tiles.
-const CMAP: &str = "census-map";
-const CMAP_TILES: &str = "census-map-tiles";
-/// The census map's block groups (vector tiles), close in.
-const CMAP_BG: &str = "census-map-bg";
-/// Where Mapillary has street-level photos (with --streetview).
-const MLY: &str = "mapillary-coverage";
-/// Its sequence lines as image tiles, where the terminal shows images.
-const MLY_TILES: &str = "mapillary-coverage-tiles";
-const NASA_TRACKS: &str = "nasa-tracks";
-const STATION_LINKS: &str = "balloon-links";
-/// The stations' areas (where each is, somewhere inside).
-const STATION_AREAS: &str = "balloon-station-areas";
-/// The lines to the stations as image tiles, where the terminal shows images.
-const STATION_LINK_TILES: &str = "balloon-link-tiles";
-/// Where weather balloons are launched (NOAA's upper-air stations).
-const LAUNCH_SITES: &str = "balloon-launch-sites";
-/// Their color: violet, apart from the stations' green and the predicted path's blue.
-const STATION_LINK_RGB: (u8, u8, u8) = (0xc0, 0x84, 0xfc);
-const QUAKES: &str = "quakes";
-const FIRES: &str = "fires";
-const GAUGES: &str = "gauges";
-const CLOSURES: &str = "closures";
 const ROUTE: &str = "route";
-const TRAFFIC: &str = "traffic";
 /// The route as an image tile layer (where the terminal shows images).
 const ROUTE_TILES: &str = "route-tiles";
-/// The closures' lines as image tiles drawn here (where the terminal shows images).
-const CLOSURE_TILES: &str = "closure-tiles";
-const FIRE_AREAS: &str = "fire-areas";
-const TFRS: &str = "tfrs";
-/// The flight restrictions' style layers (braille, where the terminal doesn't show images).
-const TFR_LAYERS: [&str; 2] = ["tfrs-line", "tfrs-selected"];
-/// The flight restrictions as image tiles drawn here (where it does).
-const TFR_TILES: &str = "tfr-tiles";
-/// The fire perimeters' style layers (braille, where the terminal doesn't show images).
-const FIRE_LAYERS: [&str; 3] = ["fire-areas-fill", "fire-areas-line", "fire-areas-selected"];
-/// The fire perimeters as image tiles drawn here (where it does).
-const FIRE_TILES: &str = "fire-tiles";
-const BALLOON_TRAIL_IMAGE: u32 = 4_000_000_004;
-/// --sondes draws balloons this many seconds in the past (they report about once a second).
-const SONDE_DELAY: f64 = 5.0;
-/// The weather balloons' credit.
-const SONDE_CREDIT: &str = "SondeHub (CC BY-SA 2.0)";
-/// Seconds of trail behind each balloon: the flight so far.
-const SONDE_TRAIL: f64 = 4.0 * 3600.0;
-const SHIP_TRAIL_IMAGE: u32 = 4_000_000_003;
-/// The kitty image of paths: the selected satellite's ground track (over the trails).
-const PATH_IMAGE: u32 = 4_000_000_005;
-/// The kitty image of satellite dots and their names.
-const SAT_IMAGE: u32 = 4_000_000_006;
-/// A walk-mode step done: what the walk knows now, and the photo it led to (with the way
-/// you then face), or None for nowhere that way.
-type WalkDone = (mapterm::mapillary::Walk, Result<Option<(mapterm::mapillary::Photo, f64)>>);
 
-/// A street-level photo's image as it comes: its id, and its size and RGBA pixels.
-type PhotoImage = (String, Result<(u32, u32, Vec<u8>)>);
-/// The kitty image of the street-level photo shown in the panel.
-const PHOTO_IMAGE: u32 = 4_000_000_007;
-/// The alert areas' style layers (braille, where the terminal doesn't show images).
-const ALERT_LAYERS: [&str; 3] = ["alerts-fill", "alerts-line", "alerts-selected"];
-/// The alert areas as image tiles drawn here (where it does).
-const ALERT_TILES: &str = "alert-tiles";
-/// The outage areas' style layers (braille, where the terminal doesn't show images).
-const OUTAGE_LAYERS: [&str; 3] = ["outages-fill", "outages-line", "outages-selected"];
-/// The outage areas as image tiles drawn here (where it does).
-const OUTAGE_TILES: &str = "outage-tiles";
-/// --ais draws ships this many seconds in the past (ships under way report every 2 to 10 s;
-/// small boats every 30 s, which past the last fix move along their course).
-const AIS_DELAY: f64 = 10.0;
-/// Seconds of trail behind each ship.
-const AIS_TRAIL: f64 = 600.0;
-/// Below this zoom --ais streams nothing.
-const AIS_MIN_ZOOM: f64 = 7.0;
+/// The picture in a plugin's panel as it comes: its file, and its size and RGBA pixels.
+type Picture = (String, Result<(u32, u32, Vec<u8>)>);
+/// The kitty image of the picture shown in a plugin's panel.
+const PICTURE_IMAGE: u32 = 4_000_000_007;
 /// Something live the finder can go to.
 #[derive(Clone, Debug, PartialEq)]
 enum Target {
-    /// A satellite owner (SATCAT code), or None: all satellites again.
-    Country(Option<String>),
-    /// Satellite missions (one, or imaging: Earth observation and radar together).
-    Missions(Vec<mapterm::satellites::Mission>),
-    /// A satellite operator (Planet, Vantor...).
-    Operator(&'static str),
-    /// Satellites with an active downlink: any (""), or in this mode.
-    Radio(String),
-    /// Satellites you can transmit to: an active uplink (repeaters, transponders).
-    Uplink,
-    /// Satellites with a voice or a data channel.
-    Usage(mapterm::satnogs::Use),
-    Sat(u64),
-    Ship(u32),
-    Plane(String),
+    /// A plugin's moving thing: which plugin and its id.
+    Thing(usize, String),
+    /// Something a plugin offers: which plugin and the choice's id.
+    Choice(usize, String),
 }
 
 /// One finder result: what it is, its name, and a word or two about it.
@@ -1456,185 +925,32 @@ struct Finder {
     hits: Vec<Hit>,
 }
 
-/// Everything live matching `query` fzf-style, best first (the first 200).
-fn find(
-    query: &str,
-    sats: &[mapterm::satellites::Sat],
-    hidden: &[mapterm::satellites::Sat],
-    filter: &SatFilter,
-    aircraft: &mapterm::adsb::Tracks,
-    fleet: &mapterm::ais::Fleet,
-) -> Vec<Hit> {
+/// What of the plugins' matches `query` fzf-style, best first (the first 200).
+fn find(query: &str, plugins: &[(&mapterm::moving::Moving, &[mapterm::plugin::Choice])]) -> Vec<Hit> {
     let mut v: Vec<(i32, Hit)> = Vec::new();
-    // Countries first: the owners among the satellites, with how many each has.
-    let mut owners: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for s in sats.iter().chain(hidden) {
-        if let Some(c) = &s.catalog {
-            *owners.entry(c.owner.as_str()).or_insert(0) += 1;
-        }
-    }
-    if filter.on() && mapterm::fuzzy::score(query, "show all satellites every country mission operator").is_some() {
-        v.push((
-            10_000,
-            Hit { target: Target::Country(None), name: "Show all satellites".into(), detail: format!("{} satellites", sats.len() + hidden.len()) },
-        ));
-    }
-    // Missions too, with how many each has: "sar", "weather", "comms".
-    if !query.trim().is_empty() {
-        let mut by: std::collections::HashMap<mapterm::satellites::Mission, usize> = std::collections::HashMap::new();
-        for s in sats.iter().chain(hidden) {
-            *by.entry(s.mission()).or_insert(0) += 1;
-        }
-        for (m, n) in &by {
-            if let Some(sc) = mapterm::fuzzy::score(query, &format!("{} {}", m.label(), mission_words(*m))) {
-                v.push((sc + 40, Hit { target: Target::Missions(vec![*m]), name: m.label().to_string(), detail: format!("mission · {n} satellites") }));
+    for (p, (moving, choices)) in plugins.iter().enumerate() {
+        v.extend(moving.find(query).into_iter().map(|(sc, id, name, detail)| (sc, Hit { target: Target::Thing(p, id), name, detail })));
+        for c in choices.iter().filter(|c| c.first || !query.trim().is_empty()) {
+            let by_name = [c.name.clone()];
+            let words = if c.words.is_empty() { &by_name[..] } else { &c.words };
+            if let Some(sc) = words.iter().filter_map(|w| mapterm::fuzzy::score(query, w)).max() {
+                v.push((sc + c.boost, Hit { target: Target::Choice(p, c.id.clone()), name: c.name.clone(), detail: c.detail.clone() }));
             }
-        }
-        // Imaging: optical and radar together.
-        use mapterm::satellites::Mission::{EarthObservation, Radar};
-        if let Some(sc) = mapterm::fuzzy::score(query, "imaging imagery images earth observation eo sar") {
-            let n = by.get(&EarthObservation).unwrap_or(&0) + by.get(&Radar).unwrap_or(&0);
-            v.push((
-                sc + 45,
-                Hit {
-                    target: Target::Missions(vec![EarthObservation, Radar]),
-                    name: "imaging (Earth observation + SAR)".into(),
-                    detail: format!("mission · {n} satellites"),
-                },
-            ));
-        }
-        // Operators, with how many each has: "planet", "vantor", "digitalglobe".
-        let mut ops: std::collections::HashMap<&'static str, usize> = std::collections::HashMap::new();
-        for s in sats.iter().chain(hidden) {
-            if let Some(op) = s.operator() {
-                *ops.entry(op).or_insert(0) += 1;
-            }
-        }
-        for (op, n) in &ops {
-            if let Some(sc) = mapterm::fuzzy::score(query, op) {
-                let name = op.split(" (").next().unwrap_or(op);
-                v.push((sc + 42, Hit { target: Target::Operator(op), name: name.to_string(), detail: format!("operator · {n} satellites") }));
-            }
-        }
-        // Radio, from the SatNOGS DB: any active downlink, or one mode ("fm", "lora").
-        let mut modes: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        let (mut any, mut up, mut voice, mut data) = (0, 0, 0, 0);
-        for s in sats.iter().chain(hidden) {
-            let mut seen: Vec<&str> = Vec::new();
-            for t in s.radio.iter().filter(|t| t.active && t.downlink_low.is_some()) {
-                if let Some(m) = t.mode.as_deref()
-                    && !seen.contains(&m)
-                {
-                    seen.push(m);
-                    *modes.entry(m).or_insert(0) += 1;
-                }
-            }
-            any += usize::from(s.radio.iter().any(|t| t.active && t.downlink_low.is_some()));
-            up += usize::from(s.radio.iter().any(two_way));
-            let live = |u| s.radio.iter().any(|t| t.active && t.downlink_low.is_some() && t.usage() == Some(u));
-            voice += usize::from(live(mapterm::satnogs::Use::Voice));
-            data += usize::from(live(mapterm::satnogs::Use::Data));
-        }
-        for (u, n, words, name) in [
-            (mapterm::satnogs::Use::Voice, voice, "voice fm ssb phone repeater", "voice (FM, SSB)"),
-            (mapterm::satnogs::Use::Data, data, "data packet aprs telemetry digital", "data (packet, telemetry)"),
-        ] {
-            if n > 0
-                && let Some(sc) = mapterm::fuzzy::score(query, words)
-            {
-                v.push((sc + 44, Hit { target: Target::Usage(u), name: name.into(), detail: format!("SatNOGS · {n} satellites") }));
-            }
-        }
-        if up > 0
-            && let Some(sc) = mapterm::fuzzy::score(query, "uplink repeater transponder transceiver two-way")
-        {
-            v.push((
-                sc + 44,
-                Hit { target: Target::Uplink, name: "with an uplink (repeaters, transponders)".into(), detail: format!("SatNOGS · {up} satellites") },
-            ));
-        }
-        if any > 0
-            && let Some(sc) = mapterm::fuzzy::score(query, "radio transmitters frequencies downlink satnogs")
-        {
-            v.push((
-                sc + 38,
-                Hit { target: Target::Radio(String::new()), name: "with radio (an active downlink)".into(), detail: format!("SatNOGS · {any} satellites") },
-            ));
-        }
-        let q = query.trim().to_lowercase();
-        let q = q.strip_prefix("radio").unwrap_or(&q).trim();
-        if q.len() >= 2 {
-            for (m, n) in &modes {
-                if m.to_lowercase().starts_with(q) {
-                    let exact = if m.eq_ignore_ascii_case(q) { 20 } else { 0 };
-                    v.push((
-                        150 + exact + (*n as f64).log10() as i32,
-                        Hit { target: Target::Radio(m.to_string()), name: format!("radio: {m}"), detail: format!("SatNOGS · {n} satellites") },
-                    ));
-                }
-            }
-        }
-    }
-    if !query.trim().is_empty() {
-        let q = query.trim().to_lowercase();
-        for (code, n) in &owners {
-            let name = mapterm::satellites::owner_name(code).unwrap_or(code);
-            let text = format!("{name} {code} {}", mapterm::satellites::owner_aliases(code));
-            if let Some(sc) = mapterm::fuzzy::score(query, &text) {
-                // The country the word is (china: PRC) beats one whose name merely starts
-                // with it (China/Brazil); then the one with more satellites.
-                let exact = if code.eq_ignore_ascii_case(&q) || mapterm::satellites::owner_says(code, name, &q) { 60 } else { 0 };
-                let size = (*n as f64).log10().round() as i32;
-                v.push((
-                    sc + 40 + exact + size,
-                    Hit { target: Target::Country(Some(code.to_string())), name: name.to_string(), detail: format!("country · {n} satellites") },
-                ));
-            }
-        }
-    }
-    for s in sats.iter().chain(hidden) {
-        // The operator matches too (so "digitalglobe" finds WorldView and Legion), scored a
-        // little below a name match.
-        let text = format!("{} {} {}", s.name, s.norad, s.intl.as_deref().unwrap_or(""));
-        let by_name = mapterm::fuzzy::score(query, &text);
-        let by_operator = s.operator().and_then(|op| mapterm::fuzzy::score(query, op)).map(|sc| sc - 8);
-        let by_country = s
-            .catalog
-            .as_ref()
-            .and_then(|c| {
-                mapterm::fuzzy::score(
-                    query,
-                    &format!("{} {}", mapterm::satellites::owner_name(&c.owner).unwrap_or(""), mapterm::satellites::owner_aliases(&c.owner)),
-                )
-            })
-            .map(|sc| sc - 12);
-        let by_mission = mapterm::fuzzy::score(query, s.mission().label()).map(|sc| sc - 12);
-        if let Some(sc) = by_name.max(by_operator).max(by_country).max(by_mission) {
-            let detail = match s.operator() {
-                Some(op) => format!("{} · {}", op.split(" (").next().unwrap_or(op), s.norad),
-                None => format!("satellite · {}", s.norad),
-            };
-            v.push((sc, Hit { target: Target::Sat(s.norad), name: s.name.clone(), detail }));
-        }
-    }
-    for a in aircraft.all() {
-        let name = a.flight.clone().or_else(|| a.registration.clone()).unwrap_or_else(|| a.hex.to_uppercase());
-        let text = format!("{name} {} {} {}", a.registration.as_deref().unwrap_or(""), a.hex, a.type_code.as_deref().unwrap_or(""));
-        if let Some(sc) = mapterm::fuzzy::score(query, &text) {
-            v.push((sc, Hit { target: Target::Plane(a.hex.clone()), name, detail: format!("aircraft · {}", a.type_code.as_deref().unwrap_or("?")) }));
-        }
-    }
-    for s in fleet.all() {
-        let text = format!("{} {}", s.label(), s.details.mmsi);
-        if let Some(sc) = mapterm::fuzzy::score(query, &text) {
-            v.push((
-                sc,
-                Hit { target: Target::Ship(s.details.mmsi), name: s.label(), detail: format!("ship · {}", mapterm::ais::category(s.details.ship_type)) },
-            ));
         }
     }
     v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     v.into_iter().take(200).map(|(_, h)| h).collect()
+}
+
+/// What each plugin gives the finder (nothing, for those turned off).
+fn offers<'a, T>(
+    moving: &'a [mapterm::moving::Moving],
+    choices: &'a [Vec<mapterm::plugin::Choice>],
+    off: &std::collections::HashMap<String, T>,
+) -> Vec<(&'a mapterm::moving::Moving, &'a [mapterm::plugin::Choice])> {
+    static NONE: std::sync::LazyLock<mapterm::moving::Moving> = std::sync::LazyLock::new(Default::default);
+    let on = |p: usize| !off.contains_key(&format!("plugin-{p}"));
+    moving.iter().zip(choices).enumerate().map(|(p, (m, c))| if on(p) { (m, c.as_slice()) } else { (&*NONE, &[][..]) }).collect()
 }
 
 /// What's running, for which parts of the key list to show.
@@ -1642,9 +958,7 @@ fn find(
 struct HelpOn {
     radar: bool,
     alerts: bool,
-    outages: bool,
     live: bool,
-    sats: bool,
 }
 
 /// The key list: sections of (keys, what they do), those that apply.
@@ -1663,18 +977,17 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("B", "places: fly to one, or save this spot"),
                 ("F", "features: fly to a named feature of the data and plugin layers"),
                 ("m", "mouse on or off (off: the terminal selects text and scrolls)"),
-                ("C", "the census map's next measure"),
+                ("C", "a plugin's next look at the same thing (the census map's measures)"),
                 ("1 2", "tabs: the map, a plugin's view of the picked feature (telemetry)"),
                 ("{ }", "the previous or next one, in a one-at-a-time layer (flights)"),
                 ("T", "how a plugin layer is drawn: its variants, then two side by side (tracks)"),
-                ("w", "walk mode, from a street-level photo (WASD, Q/E)"),
             ],
         ),
         (
             "look",
             vec![
                 ("b", "base map: one style or imagery"),
-                ("L", "layers: live, imagery overlays, data, legends"),
+                ("L", "layers: imagery overlays, data, plugins, legends"),
                 ("K", "legends on or off"),
                 ("D", "data sources: updated when, errors, time"),
                 ("M", "next base map (' the one before, b all of them)"),
@@ -1696,32 +1009,29 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
             ],
         ),
     ];
-    if on.live || on.alerts || on.outages {
-        let areas = on.alerts || on.outages;
+    if on.live || on.alerts {
+        let areas = on.alerts;
         let click = match (on.live, areas) {
-            (true, true) => ("click · Tab", "select (aircraft, ship, satellite; or click an area)"),
-            (true, false) => ("click · Tab", "select (aircraft, ship, satellite)"),
+            (true, true) => ("click · Tab", "select (what moves; or click an area)"),
+            (true, false) => ("click · Tab", "select what moves (aircraft, a ship)"),
             _ => ("click", "an area's details"),
         };
         let mut v = vec![click, ("Esc", "close the panel")];
         if on.live {
             v.insert(1, ("f", "follow the selected one"));
-            v.insert(2, ("p", "finder: names, countries, missions..."));
-        }
-        if on.sats {
-            v.push(("o", "satellites by orbit, country or mission"));
+            v.insert(2, ("p", "finder: names, and what plugins offer"));
         }
         s.push(("live", v));
     }
     if on.radar {
         s.push((
-            "radar and time",
+            "pictures and time",
             vec![
-                ("space", "play the last two hours, or pause"),
+                ("space", "play the pictures (radar, satellites), or pause"),
                 ("< >", "play backward or forward"),
                 ("[ ]", "slower or faster"),
-                (", .", "a scan back or on (. past the last: now)"),
-                ("R", "radar on or off"),
+                (", .", "a picture back or on (. past the last: now)"),
+                ("R", "the pictures on or off"),
                 ("timeline", "click or drag: go to a time; wheel: zoom"),
             ],
         ));
@@ -1795,15 +1105,25 @@ fn draw_help(f: &mut ratatui::Frame, area: Rect, on: HelpOn) {
     }
 }
 
-/// Whether the timeline shows: with radar that has scans (and isn't hidden), or alerts.
-fn timeline_on(layers: [&Option<mapterm::timelayer::TimeRaster>; 3], alerts: bool) -> bool {
-    alerts || layers.iter().any(|t| t.as_ref().is_some_and(|r| !r.is_off() && !r.frames().is_empty()))
+/// A plugin's pictures at different times: their layer, what the plugin said of them, and its
+/// request limit.
+struct Pictures {
+    raster: mapterm::timelayer::TimeRaster,
+    frames: mapterm::frames::Frames,
+    bucket: Bucket,
 }
 
-/// The time layer the playback keys step through: the first of `layers` (radar, image
-/// history, weather satellites) that's on and has frames.
-fn time_driver(layers: [&Option<mapterm::timelayer::TimeRaster>; 3]) -> Option<&mapterm::timelayer::TimeRaster> {
-    layers.into_iter().find_map(|t| t.as_ref().filter(|r| !r.is_off() && !r.frames().is_empty()))
+/// The pictures the playback keys step through: the first plugin's that are on and there.
+fn time_driver(plugins: &[Option<Pictures>]) -> Option<&mapterm::timelayer::TimeRaster> {
+    plugins.iter().flatten().map(|p| &p.raster).find(|r| !r.is_off() && !r.frames().is_empty())
+}
+
+/// The lowest layer drawn over pictures of the map at a time: plugins' own layers, the
+/// route, what moves (None: nothing is).
+fn over_pictures(map: &Map) -> Option<String> {
+    let first = under(map, &[ROUTE, ROUTE_TILES]);
+    let over = |id: &str| id.starts_with("plugin-") && !id.contains("-frames@");
+    map.layer_ids().into_iter().find(|id| first.as_deref() == Some(*id) || over(id)).map(str::to_string)
 }
 
 /// mapterm's mark, as on mapterm.com: "mt" in braille (⠍⠞) and the name, "map" amber and
@@ -1844,7 +1164,7 @@ fn credit_spans(line: &str, dim: TStyle) -> Vec<Span<'static>> {
 }
 
 /// The full disclaimer, at the end of the ? key list.
-const DISCLAIMER_FULL: &str = "mapterm shows other people's data as they publish it. Live layers (aircraft, ships, weather, alerts, outages, quakes, fires, river levels, flight restrictions, road closures, traffic) can be late, incomplete or wrong, and a service can change or stop. Not for navigation, flight planning or emergencies: follow official sources and local authorities.";
+const DISCLAIMER_FULL: &str = "mapterm shows other people's data as they publish it. Live layers (aircraft, ships, weather, alerts, outages, quakes, fires, river levels, flight restrictions, road closures) can be late, incomplete or wrong, and a service can change or stop. Not for navigation, flight planning or emergencies: follow official sources and local authorities.";
 
 /// The credits as lines `width` wide: each line starts with a space, credits are joined
 /// with " · " and broken between credits, and only a credit wider than a whole line is
@@ -1882,44 +1202,6 @@ fn credit_lines(items: &[String], width: usize) -> Vec<String> {
     lines
 }
 
-/// How satellites are colored (o cycles through them).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SatColor {
-    Orbit,
-    Country,
-    Mission,
-}
-
-/// Other words for a mission, for the finder.
-fn mission_words(m: mapterm::satellites::Mission) -> &'static str {
-    use mapterm::satellites::Mission::*;
-    match m {
-        Communications => "comms telecom internet broadband",
-        EarthObservation => "eo imaging optical earth observation",
-        Radar => "sar synthetic aperture radar",
-        Weather => "meteorology met",
-        Navigation => "gps gnss positioning",
-        Science => "research geodesy",
-        Technology => "engineering demo",
-        Amateur => "ham radio education cubesat",
-        Military => "defense defence",
-        SpaceStation => "iss tiangong css",
-        CrewCargo => "crew cargo capsule spacecraft soyuz progress dragon shenzhou tianzhou cygnus",
-        Other => "unknown",
-    }
-}
-
-/// The satellites' coloring (by orbit, owner or mission) and its legend.
-fn recolor(sats: &[mapterm::satellites::Sat], how: SatColor) -> (mapterm::satellites::Coloring, Option<mapterm::legend::Legend>) {
-    let c = match how {
-        SatColor::Orbit => mapterm::satellites::Coloring::Orbit,
-        SatColor::Country => mapterm::satellites::Coloring::by_country(sats),
-        SatColor::Mission => mapterm::satellites::Coloring::Mission,
-    };
-    let l = (!sats.is_empty()).then(|| c.legend(sats));
-    (c, l)
-}
-
 /// Clear an image (`w` pixels wide, drawn over `area` in cells of `cell_px` pixels) where
 /// `holes` (cell rectangles, such as the legends) are, since images under the text would
 /// otherwise show through the boxes drawn there.
@@ -1934,105 +1216,6 @@ fn punch(rgba: &mut [u8], w: u32, area: Rect, holes: &[Rect], cell_px: (f64, f64
             let row = (y * w) as usize * 4;
             rgba[row + x0 as usize * 4..row + x1 as usize * 4].fill(0);
         }
-    }
-}
-
-/// Which satellites to show: owners, missions and an operator (each empty for any), from
-/// the finder or --sats-country.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct SatFilter {
-    countries: Vec<String>,
-    missions: Vec<mapterm::satellites::Mission>,
-    operator: Option<&'static str>,
-    /// An active downlink: any (""), or in this mode.
-    radio: Option<String>,
-    /// An active uplink as well: something to transmit to.
-    uplink: bool,
-    /// Voice or data.
-    usage: Option<mapterm::satnogs::Use>,
-}
-
-/// A transmitter you can talk through: active, with an uplink and a downlink.
-fn two_way(t: &mapterm::satnogs::Transmitter) -> bool {
-    t.active && t.uplink_low.is_some() && t.downlink_low.is_some()
-}
-
-impl SatFilter {
-    /// Whether it leaves any out.
-    fn on(&self) -> bool {
-        !self.countries.is_empty() || !self.missions.is_empty() || self.operator.is_some() || self.radio.is_some() || self.uplink || self.usage.is_some()
-    }
-
-    /// Whether any of the radio conditions is on.
-    fn radio_on(&self) -> bool {
-        self.radio.is_some() || self.uplink || self.usage.is_some()
-    }
-
-    /// Whether one transmitter meets every radio condition (so "uplink" with "voice" is a
-    /// voice channel you can transmit on, not an uplink and a voice channel apart).
-    fn radio_keeps(&self, t: &mapterm::satnogs::Transmitter) -> bool {
-        t.active
-            && t.downlink_low.is_some()
-            && self.radio.as_deref().is_none_or(|m| m.is_empty() || t.mode.as_deref() == Some(m))
-            && (!self.uplink || two_way(t))
-            && self.usage.is_none_or(|u| t.usage() == Some(u))
-    }
-
-    /// Whether `s` is shown.
-    fn keeps(&self, s: &mapterm::satellites::Sat) -> bool {
-        (self.countries.is_empty() || s.catalog.as_ref().is_some_and(|c| self.countries.contains(&c.owner)))
-            && (self.missions.is_empty() || self.missions.contains(&s.mission()))
-            && self.operator.is_none_or(|op| s.operator() == Some(op))
-            && (!self.radio_on() || s.radio.iter().any(|t| self.radio_keeps(t)))
-    }
-
-    /// What it shows, for the status line: " · China · imaging", or nothing.
-    fn describe(&self) -> String {
-        let mut out = String::new();
-        match self.countries.as_slice() {
-            [] => {}
-            [one] => out += &format!(" · {}", country_short(one)),
-            many => out += &format!(" · {} countries", many.len()),
-        }
-        match self.missions.as_slice() {
-            [] => {}
-            [one] => out += &format!(" · {}", one.label()),
-            _ => out += " · imaging",
-        }
-        if let Some(op) = self.operator {
-            out += &format!(" · {}", op.split(" (").next().unwrap_or(op));
-        }
-        match self.radio.as_deref() {
-            None => {}
-            Some("") => out += " · radio",
-            Some(m) => out += &format!(" · radio {m}"),
-        }
-        if let Some(u) = self.usage {
-            out += &format!(" · {}", u.label());
-        }
-        if self.uplink {
-            out += " · uplink";
-        }
-        out
-    }
-}
-
-/// Keep `sats` to those `filter` shows, the rest in `hidden`.
-fn filter_sats(sats: &mut Vec<mapterm::satellites::Sat>, hidden: &mut Vec<mapterm::satellites::Sat>, filter: &SatFilter) {
-    sats.append(hidden);
-    if !filter.on() {
-        return;
-    }
-    let (keep, rest): (Vec<_>, Vec<_>) = std::mem::take(sats).into_iter().partition(|s| filter.keeps(s));
-    *sats = keep;
-    *hidden = rest;
-}
-
-/// A short name for an owner code, for the status line (`PRC`: China).
-fn country_short(code: &str) -> String {
-    match mapterm::satellites::owner_aliases(code).split(' ').next().filter(|a| !a.is_empty()) {
-        Some(alias) if code != "SKOR" && code != "NKOR" => alias.to_string(),
-        _ => mapterm::satellites::owner_name(code).unwrap_or(code).to_string(),
     }
 }
 
@@ -2084,8 +1267,8 @@ fn draw_switcher(
     labels: bool,
     vector: u8,
     overlays: &[(bool, bool)],
-    live_state: &dyn Fn(usize) -> (&'static str, Option<&'static str>),
     data_on: &dyn Fn(usize) -> bool,
+    plugins_from: usize,
     legends: bool,
     source: &dyn Fn(mapterm::basemaps::Row) -> Option<(String, String)>,
 ) -> (Rect, Vec<(u16, mapterm::basemaps::Row)>) {
@@ -2105,8 +1288,8 @@ fn draw_switcher(
         let name = match row {
             Row::Base(i) if list[*i].base.is_imagery() => "imagery",
             Row::Base(_) => "maps",
-            Row::Live(_) => "live layers",
-            Row::Data(_) => "data",
+            Row::Data(i) if *i < plugins_from => "data",
+            Row::Data(_) | Row::Plugin(_) => "plugins",
             Row::Labels | Row::Vector | Row::Legends => "map",
             Row::Session(_) | Row::SaveAs | Row::Place(_) | Row::Feature(_) => "",
             Row::Overlay(_) => "imagery overlays",
@@ -2158,13 +1341,9 @@ fn draw_switcher(
             Row::SaveAs => ("＋", sw.text(Row::SaveAs, list).0, if sw.kind == Picker::Places { "B" } else { "S" }.to_string()),
             Row::Place(i) => ("⚑", sw.sessions[*i].0.clone(), sw.sessions[*i].1.clone()),
             Row::Feature(i) => ("◆", sw.sessions[*i].0.clone(), sw.sessions[*i].1.clone()),
-            Row::Data(i) => (if data_on(*i) { "☑" } else { "☐" }, sw.data[*i].clone(), "data layer".to_string()),
+            Row::Data(i) => (if data_on(*i) { "☑" } else { "☐" }, sw.data[*i].clone(), if *i < plugins_from { "data layer" } else { "plugin" }.to_string()),
+            Row::Plugin(i) => ("○", sw.plugins[*i].0.clone(), "not started · enter starts it".to_string()),
             Row::Legends => (if legends { "☑" } else { "☐" }, "legends".to_string(), "keys to the colors".to_string()),
-            Row::Live(i) => {
-                let l = &mapterm::basemaps::LIVE[*i];
-                let (mark, note) = live_state(*i);
-                (mark, l.label.to_string(), note.unwrap_or(l.detail).to_string())
-            }
         };
         // A data source: its status on the line, and where it's from under it.
         let (detail, origin) = match (sw.kind, source(*row)) {
@@ -2255,11 +1434,6 @@ fn draw_switcher(
     (rect, hits)
 }
 
-/// The --sats source and layer.
-const SATS: &str = "satellites";
-const ALERTS: &str = "alerts";
-const OUTAGES: &str = "outages";
-
 /// `HH:MM` (UTC) of a Unix time.
 /// The time zone times are shown in: this computer's, or UTC with --utc.
 static ZONE: std::sync::OnceLock<mapterm::clock::Zone> = std::sync::OnceLock::new();
@@ -2276,13 +1450,6 @@ fn hhmm(t: f64) -> String {
 /// Seconds since the Unix epoch, the clock aircraft fixes are kept on.
 fn unix_now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
-
-/// The circle around the view: its center and the distance to a corner, in nautical miles.
-fn view_circle(cam: &Camera, area: Rect) -> (f64, f64, f64) {
-    let vp = Viewport::new(cam, area);
-    let corner = vp.cell_to_lonlat(0, 0);
-    (cam.lon, cam.lat, mapterm::adsb::distance_nm((cam.lon, cam.lat), corner).max(1.0))
 }
 
 /// Debug log for troubleshooting (MAPTERM_LOG=path); a no-op unless set.
@@ -2364,322 +1531,6 @@ fn fmt_len(km: f64) -> String {
     if km < 1.0 { format!("{:.0} m", km * 1000.0) } else { format!("{km:.2} km") }
 }
 
-/// The inspector panel: the features under the clicked spot, then the selected one's details.
-/// Returns the screen rows of the list entries, so clicks can select them.
-/// The --ais panel for the selected ship: who it is and where it's going, live.
-/// The --sats panel for the selected satellite: its orbit, and when it next passes over you.
-#[allow(clippy::too_many_arguments)]
-fn draw_sat(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    (s, fix): (&mapterm::satellites::Sat, mapterm::satellites::Fix),
-    elements_age: f64,
-    pass: Option<Option<mapterm::satellites::Pass>>,
-    now: f64,
-    follow: bool,
-    me: Option<&mapterm::locate::Fix>,
-) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" satellite ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let key = |k: &str| Span::styled(format!(" {k:<13}"), dim);
-    let class = s.orbit_class();
-    let (r, g, b) = class.rgb();
-    let mut l = vec![Line::from(Span::styled(format!(" {} {}", s.glyph(), s.name), TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)))];
-    l.push(Line::default());
-    l.push(Line::from(vec![key("altitude"), Span::raw(format!("{:.0} km", fix.alt_km))]));
-    l.push(Line::from(vec![key("speed"), Span::raw(format!("{:.2} km/s", fix.speed)), Span::styled(format!("  {:.0} km/h", fix.speed * 3600.0), dim)]));
-    l.push(Line::from(vec![key("orbit"), Span::styled(class.short(), TStyle::new().fg(Color::Rgb(r, g, b))), Span::raw(format!(" · {}", class.long()))]));
-    let (perigee, apogee) = s.perigee_apogee();
-    let between = if (apogee - perigee).abs() < 20.0 { format!("{:.0} km", (perigee + apogee) / 2.0) } else { format!("{perigee:.0} to {apogee:.0} km") };
-    l.push(Line::from(vec![key("height"), Span::raw(between), Span::styled("  perigee to apogee", dim)]));
-    l.push(Line::from(vec![key("period"), Span::raw(format!("{:.1} min", s.period_min())), Span::styled(format!("  {:.1}° inclined", s.inclination), dim)]));
-    l.push(Line::from(vec![key("position"), Span::raw(format!("{:.3}, {:.3}", fix.lat, fix.lon))]));
-    l.push(Line::from(vec![key("mission"), Span::raw(s.mission().label())]));
-    if let Some(op) = s.operator() {
-        l.push(Line::from(vec![key("operator"), Span::raw(op)]));
-    }
-    if let Some(c) = &s.catalog {
-        let name = mapterm::satellites::owner_name(&c.owner).unwrap_or("?");
-        l.push(Line::from(vec![key("country"), Span::raw(name.to_string()), Span::styled(format!("  {}", c.owner), dim)]));
-        if let Some(d) = &c.launched {
-            l.push(Line::from(vec![key("launched"), Span::raw(d.clone())]));
-        }
-    }
-    l.push(Line::from(vec![key("NORAD"), Span::raw(s.norad.to_string())]));
-    if let Some(i) = &s.intl {
-        l.push(Line::from(vec![key("launched as"), Span::raw(i.clone())]));
-    }
-    l.push(Line::from(vec![key("elements"), Span::raw(format!("{:.0} min old", elements_age / 60.0))]));
-    if let Some(me) = me {
-        l.push(Line::default());
-        let (az, el) = mapterm::satellites::look((me.lon, me.lat, 0.0), &fix);
-        if el > 0.0 {
-            l.push(Line::from(vec![key("in your sky"), Span::styled(format!("{el:.0}° up, toward {az:03.0}°"), TStyle::new().fg(Color::Green))]));
-        }
-        match pass {
-            Some(Some(p)) => {
-                let mins = |t: f64| ((t - now) / 60.0).max(0.0);
-                let when = if p.rise <= now { "now".to_string() } else { format!("{}, in {:.0} min", hhmm(p.rise), mins(p.rise)) };
-                l.push(Line::from(vec![key("next pass"), Span::raw(when)]));
-                l.push(Line::from(vec![key("highest"), Span::raw(format!("{:.0}° at {}", p.max_elevation, hhmm(p.peak)))]));
-                l.push(Line::from(vec![key("sets"), Span::raw(hhmm(p.set))]));
-            }
-            Some(None) => l.push(Line::from(vec![key("next pass"), Span::styled("none over 10° in 24 h", dim)])),
-            None => {}
-        }
-    }
-    if !s.radio.is_empty() {
-        l.push(Line::default());
-        l.push(Line::from(vec![key("radio"), Span::styled("SatNOGS DB", dim)]));
-        let active: Vec<&mapterm::satnogs::Transmitter> = s.radio.iter().filter(|t| t.active).collect();
-        let inactive = s.radio.len() - active.len();
-        // As many as fit above the footer, three at least.
-        let room = (inner.height as usize).saturating_sub(l.len() + 3).max(3);
-        let width = inner.width as usize;
-        for t in active.iter().take(room) {
-            let (arrow, freq) = match (t.downlink(), t.uplink()) {
-                (Some(d), _) => ("↓", d),
-                (None, Some(u)) => ("↑", u),
-                (None, None) => (" ", "?".to_string()),
-            };
-            let mode = t.mode.clone().unwrap_or_default();
-            let head = format!(" {arrow} {freq:<9} {mode:<5} ");
-            let mut what = t.description.clone();
-            if t.downlink().is_some()
-                && let Some(up) = t.uplink()
-            {
-                what = format!("{what} · up {up}");
-            }
-            let left = width.saturating_sub(head.chars().count() + usize::from(t.frequency_violation) * 2);
-            if what.chars().count() > left {
-                what = what.chars().take(left.saturating_sub(1)).collect::<String>() + "…";
-            }
-            let mut spans =
-                vec![Span::raw(format!(" {arrow} {freq:<9} ")), Span::styled(format!("{mode:<5} "), TStyle::new().fg(Color::Cyan)), Span::styled(what, dim)];
-            if t.frequency_violation {
-                spans.push(Span::styled(" ⚠", TStyle::new().fg(Color::Yellow)));
-            }
-            l.push(Line::from(spans));
-        }
-        let more = active.len().saturating_sub(room);
-        let mut rest = Vec::new();
-        if active.is_empty() {
-            rest.push("none active".to_string());
-        }
-        if more > 0 {
-            rest.push(format!("{more} more"));
-        }
-        if inactive > 0 {
-            rest.push(format!("{inactive} inactive"));
-        }
-        if !rest.is_empty() {
-            l.push(Line::from(Span::styled(format!("   {}", rest.join(" · ")), dim)));
-        }
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(format!(" f {} · esc close", if follow { "stop following" } else { "follow" }), dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
-fn draw_alert(f: &mut ratatui::Frame, area: Rect, al: &mapterm::nws::Alert) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" weather alert ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (r, g, b) = al.severity.rgb();
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let mut l = vec![Line::from(Span::styled(format!(" {}", al.event), TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)))];
-    l.push(Line::default());
-    l.push(Line::from(vec![key("severity"), Span::styled(al.severity.label(), TStyle::new().fg(Color::Rgb(r, g, b)))]));
-    if let Some(to) = al.to {
-        // In the zone times are shown in, with the day when it's not today.
-        let (off, _) = zone().at(to);
-        let day = |t: f64| ((t + zone().at(t).0 as f64) / 86400.0).floor();
-        let when = if day(to) == day(unix_now()) {
-            hhmm(to)
-        } else {
-            let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(((to + off as f64) / 86400.0).floor() as i64).rem_euclid(7) as usize];
-            format!("{wd} {}", hhmm(to))
-        };
-        l.push(Line::from(vec![key("until"), Span::raw(when)]));
-    } else if let Some(u) = &al.until {
-        l.push(Line::from(vec![key("until"), Span::raw(u.clone())]));
-    }
-    if !al.sender.is_empty() {
-        l.push(Line::from(vec![key("from"), Span::raw(al.sender.clone())]));
-    }
-    l.push(Line::from(vec![key("area"), Span::raw(al.area.clone())]));
-    let para = |l: &mut Vec<Line>, text: &str, st: TStyle| {
-        l.push(Line::default());
-        // NWS text is hard-wrapped at 69 columns: rejoin lines within a paragraph.
-        for p in text.split("\n\n") {
-            l.push(Line::from(Span::styled(format!(" {}", p.split_whitespace().collect::<Vec<_>>().join(" ")), st)));
-        }
-    };
-    if let Some(h) = &al.headline {
-        para(&mut l, h, TStyle::new().add_modifier(Modifier::BOLD));
-    }
-    if !al.description.is_empty() {
-        para(&mut l, &al.description, TStyle::new());
-    }
-    if let Some(i) = &al.instruction {
-        para(&mut l, i, TStyle::new().fg(Color::Yellow));
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
-/// What the --floods requests send.
-enum GaugeMsg {
-    /// The gauges around the view.
-    Gauges(std::result::Result<Vec<mapterm::floods::Gauge>, String>),
-    /// A gauge's details and stage series.
-    Detail(String, std::result::Result<mapterm::floods::Detail, String>),
-}
-
-/// The --floods panel for the selected gauge: its stage, flood stages, the stage over the
-/// last three days with the forecast, and record crests.
-fn draw_gauge(f: &mut ratatui::Frame, area: Rect, g: &mapterm::floods::Gauge, d: Option<&mapterm::floods::Detail>) {
-    use mapterm::floods::Category;
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" river gauge ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let rgb = |c: Category| {
-        let (r, gr, b) = c.rgb();
-        Color::Rgb(r, gr, b)
-    };
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let units = if g.units.is_empty() { "ft" } else { g.units.as_str() };
-    let mut l = vec![Line::from(Span::styled(format!(" {}", g.name), TStyle::new().fg(rgb(g.worst())).add_modifier(Modifier::BOLD)))];
-    l.push(Line::from(Span::styled(format!(" {} · NWS", g.lid), dim)));
-    l.push(Line::default());
-    match g.stage {
-        Some(st) => {
-            let when = g.time.map(|t| format!(" · {}", day_hhmm(t))).unwrap_or_default();
-            l.push(Line::from(vec![key("stage"), Span::raw(format!("{st:.2} {units}{when}"))]));
-        }
-        None => l.push(Line::from(vec![key("stage"), Span::styled("no current reading", dim)])),
-    }
-    if let Some(q) = g.flow {
-        l.push(Line::from(vec![key("flow"), Span::raw(format!("{} cfs", thousands(q.round() as usize)))]));
-    }
-    l.push(Line::from(vec![key("now"), Span::styled(g.category.label(), TStyle::new().fg(rgb(g.category)))]));
-    if let Some(fc) = g.forecast {
-        let at = g.forecast_stage.map(|s| format!(" ({s:.1} {units})")).unwrap_or_default();
-        l.push(Line::from(vec![key("forecast"), Span::styled(format!("{}{at}", fc.label()), TStyle::new().fg(rgb(fc)))]));
-    }
-    match d {
-        None => {
-            l.push(Line::default());
-            l.push(Line::from(Span::styled(" loading flood stages…", dim)));
-        }
-        Some(d) => {
-            if !d.stages.is_empty() {
-                l.push(Line::default());
-                for (c, s) in d.stages.iter().rev() {
-                    let here = g.stage.is_some_and(|st| st >= *s);
-                    l.push(Line::from(vec![
-                        key(match c {
-                            Category::Major => "major",
-                            Category::Moderate => "moderate",
-                            Category::Minor => "minor",
-                            _ => "action",
-                        }),
-                        Span::styled(format!("{s} {units}{}", if here { "  ◀ at or above" } else { "" }), TStyle::new().fg(rgb(*c))),
-                    ]));
-                }
-            }
-            let width = (inner.width as usize).saturating_sub(2).min(60);
-            let (line, start, (lo, hi)) = mapterm::floods::sparkline(&d.observed, &d.forecast, unix_now() - 3.0 * 86400.0, width);
-            if !line.is_empty() {
-                l.push(Line::default());
-                let chars: Vec<char> = line.chars().collect();
-                let cut = start.unwrap_or(chars.len()).min(chars.len());
-                l.push(Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled(chars[..cut].iter().collect::<String>(), TStyle::new().fg(Color::Rgb(0x4f, 0xa3, 0xff))),
-                    Span::styled(chars[cut..].iter().collect::<String>(), TStyle::new().fg(Color::Rgb(0xc8, 0x4d, 0xe8))),
-                ]));
-                let fc = if start.is_some() { " · forecast in purple" } else { "" };
-                l.push(Line::from(Span::styled(format!(" last 3 days, {lo:.1}–{hi:.1} {units}{fc}"), dim)));
-            }
-            if !d.crests.is_empty() {
-                l.push(Line::default());
-                l.push(Line::from(Span::styled(" record crests", dim)));
-                for (s, t) in &d.crests {
-                    let year = 1970 + (t / 31_556_952.0).floor() as i64;
-                    l.push(Line::from(Span::raw(format!("   {s:.2} {units} · {year}"))));
-                }
-            }
-            if !d.attribution.is_empty() {
-                l.push(Line::default());
-                l.push(Line::from(Span::styled(format!(" Data: {}; NOAA NWPS.", d.attribution.join(", ")), dim)));
-            }
-        }
-    }
-    l.push(Line::from(Span::styled(" Floods: follow your local NWS office. esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
-/// The --closures panel for the selected closure.
-fn draw_closure(f: &mut ratatui::Frame, area: Rect, c: &mapterm::closures::Closure) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let now = unix_now();
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(if c.planned(now) { " planned road closure " } else { " road closure " });
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (r, g, b) = mapterm::closures::rgb(c, now);
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let title = if c.road.is_empty() { c.event.clone() } else { c.road.clone() };
-    let mut l = vec![Line::from(Span::styled(format!(" {title}"), TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)))];
-    if !c.at.is_empty() {
-        l.push(Line::from(Span::raw(format!(" {}", c.at))));
-    }
-    l.push(Line::default());
-    l.push(Line::from(vec![key("closure"), Span::styled(c.impact.label(), TStyle::new().fg(Color::Rgb(r, g, b)))]));
-    if !c.event.is_empty() {
-        l.push(Line::from(vec![key("why"), Span::raw(c.event.clone())]));
-    }
-    if !c.direction.is_empty() {
-        l.push(Line::from(vec![key("direction"), Span::raw(c.direction.clone())]));
-    }
-    let when = match (c.start, c.end) {
-        (Some(s), Some(e)) => format!("{} to {}", day_hhmm(s), day_hhmm(e)),
-        (Some(s), None) => format!("since {}", day_hhmm(s)),
-        (None, Some(e)) => format!("until {}", day_hhmm(e)),
-        (None, None) => String::new(),
-    };
-    if !when.is_empty() {
-        l.push(Line::from(vec![key("when"), Span::raw(when)]));
-    }
-    if !c.jurisdiction.is_empty() {
-        l.push(Line::from(vec![key("where"), Span::raw(c.jurisdiction.clone())]));
-    }
-    if !c.text.is_empty() {
-        l.push(Line::default());
-        l.push(Line::from(Span::raw(format!(" {}", c.text))));
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(format!(" From {}. esc close", c.source), dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
 /// A route end: `here` (your location), `LAT,LON`, or a place to search for.
 async fn route_end(spec: &str, geo: &mapterm::geocode::Geocoder, location_cmd: Option<String>) -> std::result::Result<(f64, f64), String> {
     if spec.eq_ignore_ascii_case("here") {
@@ -2701,7 +1552,7 @@ async fn route_end(spec: &str, geo: &mapterm::geocode::Geocoder, location_cmd: O
 }
 
 /// The directions panel: the trip, then each step with its distance.
-fn draw_route(f: &mut ratatui::Frame, area: Rect, routes: &[mapterm::route::Route], pick: usize, traffic: &[Option<mapterm::traffic::Estimate>]) {
+fn draw_route(f: &mut ratatui::Frame, area: Rect, routes: &[mapterm::route::Route], pick: usize) {
     let Some(r) = routes.get(pick) else { return };
     use ratatui::style::Modifier;
     use ratatui::widgets::{Borders, Wrap};
@@ -2715,31 +1566,13 @@ fn draw_route(f: &mut ratatui::Frame, area: Rect, routes: &[mapterm::route::Rout
         format!(" {} {} · {}", r.mode.verb(), mapterm::route::distance(r.miles), mapterm::route::duration(r.seconds)),
         cyan.add_modifier(Modifier::BOLD),
     ))];
-    let with = |i: usize| traffic.get(i).cloned().flatten();
-    match with(pick) {
-        Some(e) => {
-            let late = (e.seconds - r.seconds) / 60.0;
-            let st = TStyle::new().fg(if late >= 5.0 {
-                Color::Rgb(0xf9, 0x73, 0x16)
-            } else if late >= 1.0 {
-                Color::Rgb(0xea, 0xb3, 0x08)
-            } else {
-                Color::Rgb(0x22, 0xc5, 0x5e)
-            });
-            l.push(Line::from(vec![
-                Span::styled(format!(" {} with traffic", mapterm::route::duration(e.seconds)), st.add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" · {} sensor{} on the way", e.sensors, if e.sensors == 1 { "" } else { "s" }), dim),
-            ]));
-        }
-        None => l.push(Line::from(Span::styled(" estimated, without traffic", dim))),
-    }
+    l.push(Line::from(Span::styled(" estimated, without traffic", dim)));
     // The choices: each one's time, miles and main road; the picked one bright.
     if routes.len() > 1 {
         l.push(Line::default());
         for (i, o) in routes.iter().enumerate() {
             let via = o.via().map(|v| format!("  via {v}")).unwrap_or_default();
-            let t = with(i).map(|e| format!(" → {}", mapterm::route::duration(e.seconds))).unwrap_or_default();
-            let text = format!(" {} {:>9}{t} · {}{via}", i + 1, mapterm::route::duration(o.seconds), mapterm::route::distance(o.miles));
+            let text = format!(" {} {:>9} · {}{via}", i + 1, mapterm::route::duration(o.seconds), mapterm::route::distance(o.miles));
             let st = if i == pick { cyan.add_modifier(Modifier::BOLD | Modifier::REVERSED) } else { TStyle::new().fg(Color::Gray) };
             l.push(Line::from(Span::styled(text, st)));
         }
@@ -2761,561 +1594,18 @@ fn draw_route(f: &mut ratatui::Frame, area: Rect, routes: &[mapterm::route::Rout
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
-/// What the --tfrs tasks send.
-enum TfrMsg {
-    /// The current TFRs.
-    Live(Vec<mapterm::tfrs::Restriction>),
-    /// The standing airspace.
-    Standing(Vec<mapterm::tfrs::Restriction>),
-    /// A TFR's NOTAM.
-    Notam(String, std::result::Result<mapterm::tfrs::Notam, String>),
-    /// Why a request failed.
-    Error(String),
-}
-
-/// The --tfrs panel for the selected restriction.
-fn draw_tfr(f: &mut ratatui::Frame, area: Rect, r: &mapterm::tfrs::Restriction, n: Option<&mapterm::tfrs::Notam>) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block =
-        Block::new().borders(Borders::LEFT).border_style(dim).title(if r.kind.is_tfr() { " flight restriction (TFR) " } else { " restricted airspace " });
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (red, g, b) = r.kind.rgb();
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let mut l = vec![Line::from(Span::styled(format!(" {}", r.title), TStyle::new().fg(Color::Rgb(red, g, b)).add_modifier(Modifier::BOLD)))];
-    l.push(Line::from(vec![key("kind"), Span::styled(r.kind.label(), TStyle::new().fg(Color::Rgb(red, g, b)))]));
-    if let Some(id) = &r.notam {
-        l.push(Line::from(vec![key("NOTAM"), Span::raw(format!("FDC {id}"))]));
-    }
-    if let Some(v) = &r.vertical {
-        l.push(Line::from(vec![key("altitude"), Span::raw(v.clone())]));
-    }
-    if r.kind.is_tfr() {
-        match n {
-            None => l.push(Line::from(Span::styled(" loading the NOTAM…", dim))),
-            Some(n) => {
-                if !n.name.is_empty() {
-                    l.push(Line::from(vec![key("name"), Span::raw(n.name.clone())]));
-                }
-                if !n.place.is_empty() {
-                    l.push(Line::from(vec![key("where"), Span::raw(n.place.clone())]));
-                }
-                for a in &n.areas {
-                    l.push(Line::default());
-                    let rule = if a.rule.is_empty() { String::new() } else { format!(" · 14 CFR {}", a.rule) };
-                    l.push(Line::from(Span::styled(
-                        format!(" {}{rule}", if a.name.is_empty() { "area" } else { &a.name }),
-                        TStyle::new().add_modifier(Modifier::BOLD),
-                    )));
-                    l.push(Line::from(vec![key("altitude"), Span::raw(a.vertical.clone())]));
-                    let now = unix_now();
-                    let when = match (a.from, a.to) {
-                        (Some(s), Some(e)) => {
-                            let state = if now < s {
-                                "coming"
-                            } else if now <= e {
-                                "in force"
-                            } else {
-                                "ended"
-                            };
-                            format!("{} to {} · {state}", day_hhmm(s), day_hhmm(e))
-                        }
-                        (Some(s), None) => format!("from {}", day_hhmm(s)),
-                        _ => "until further notice".into(),
-                    };
-                    l.push(Line::from(vec![key("when"), Span::raw(when)]));
-                }
-                if !n.text.is_empty() {
-                    l.push(Line::default());
-                    l.push(Line::from(Span::styled(format!(" {}", n.text), dim)));
-                }
-            }
-        }
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" Not for navigation: check NOTAMs before flying. esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
-/// What the --fires task sends.
-enum FireMsg {
-    /// The current incidents.
-    Incidents(Vec<mapterm::fires::Fire>),
-    /// The current perimeters, by incident.
-    Perimeters(std::collections::HashMap<String, serde_json::Value>),
-    /// Why a request failed.
-    Error(String),
-}
-
-/// The --fires panel for the selected incident.
-fn draw_fire(f: &mut ratatui::Frame, area: Rect, fi: &mapterm::fires::Fire, has_perimeter: bool) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(format!(" {} ", fi.kind_name()));
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (r, g, b) = mapterm::fires::rgb(fi);
-    let key = |k: &str| Span::styled(format!(" {k:<10}"), dim);
-    let mut l = vec![Line::from(Span::styled(format!(" {}", fi.title()), TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)))];
-    let place = [fi.county.as_str(), fi.state.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
-    if !place.is_empty() {
-        l.push(Line::from(Span::styled(format!(" {place}"), dim)));
-    }
-    l.push(Line::default());
-    if let Some(a) = fi.acres {
-        l.push(Line::from(vec![key("size"), Span::raw(format!("{} acres ({:.1} km²)", thousands(a.round() as usize), a * 0.004_046_86))]));
-    }
-    if let Some(c) = fi.contained {
-        l.push(Line::from(vec![key("contained"), Span::styled(format!("{c:.0}%"), TStyle::new().fg(Color::Rgb(r, g, b)))]));
-    }
-    if !fi.behavior.is_empty() {
-        l.push(Line::from(vec![key("behavior"), Span::raw(fi.behavior.clone())]));
-    }
-    if !fi.cause.is_empty() {
-        l.push(Line::from(vec![key("cause"), Span::raw(fi.cause.clone())]));
-    }
-    if let Some(t) = fi.discovered {
-        l.push(Line::from(vec![key("discovered"), Span::raw(day_hhmm(t))]));
-    }
-    if let Some(n) = fi.personnel.filter(|n| *n > 0) {
-        l.push(Line::from(vec![key("personnel"), Span::raw(thousands(n as usize))]));
-    }
-    if let Some(t) = fi.modified {
-        l.push(Line::from(vec![key("updated"), Span::raw(day_hhmm(t))]));
-    }
-    l.push(Line::from(vec![key("perimeter"), Span::styled(if has_perimeter { "mapped" } else { "not mapped" }, dim)]));
-    if !fi.unique.is_empty() {
-        l.push(Line::from(vec![key("id"), Span::styled(fi.unique.clone(), dim)]));
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" From NIFC (WFIGS). For evacuations, follow local officials.", dim)));
-    l.push(Line::from(Span::styled(" esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
-/// The --quakes panel for the selected earthquake.
-fn draw_quake(f: &mut ratatui::Frame, area: Rect, q: &mapterm::quakes::Quake) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let title = if q.kind.is_empty() || q.kind == "earthquake" { " earthquake ".to_string() } else { format!(" {} ", q.kind) };
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(title);
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (r, g, b) = mapterm::quakes::AGES[mapterm::quakes::age_band(q, unix_now())].2;
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let head = format!(" {} {}", mapterm::quakes::mag_text(q), if q.mag_type.is_empty() { String::new() } else { format!("({})", q.mag_type) });
-    let mut l = vec![Line::from(Span::styled(head, TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)))];
-    if !q.place.is_empty() {
-        l.push(Line::from(Span::raw(format!(" {}", q.place))));
-    }
-    l.push(Line::default());
-    let ago = (unix_now() - q.time).max(0.0);
-    let ago = if ago < 3600.0 {
-        format!("{:.0} min ago", ago / 60.0)
-    } else if ago < 86400.0 {
-        format!("{:.1} h ago", ago / 3600.0)
-    } else {
-        format!("{:.1} days ago", ago / 86400.0)
-    };
-    l.push(Line::from(vec![key("when"), Span::raw(format!("{} · {ago}", day_hhmm(q.time)))]));
-    l.push(Line::from(vec![key("depth"), Span::raw(format!("{:.1} km", q.depth))]));
-    l.push(Line::from(vec![key("where"), Span::raw(format!("{:.3}, {:.3}", q.lat, q.lon))]));
-    if let Some(n) = q.felt.filter(|n| *n > 0) {
-        l.push(Line::from(vec![key("felt"), Span::raw(format!("{} reports", thousands(n as usize)))]));
-    }
-    if let Some(a) = &q.alert {
-        let c = match a.as_str() {
-            "red" => Color::Red,
-            "orange" => Color::Rgb(0xff, 0x9f, 0x0a),
-            "yellow" => Color::Yellow,
-            _ => Color::Green,
-        };
-        l.push(Line::from(vec![key("PAGER"), Span::styled(format!("{a} alert"), TStyle::new().fg(c))]));
-    }
-    if q.tsunami {
-        l.push(Line::from(vec![key("tsunami"), Span::raw("flagged by USGS (large, in an oceanic region; not a warning)")]));
-    }
-    if !q.status.is_empty() {
-        l.push(Line::from(vec![key("status"), Span::styled(q.status.clone(), dim)]));
-    }
-    if !q.url.is_empty() {
-        l.push(Line::default());
-        l.push(Line::from(Span::styled(format!(" {}", q.url), dim)));
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" From USGS; tsunami warnings come from the Tsunami Warning Centers.", dim)));
-    l.push(Line::from(Span::styled(" esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
-/// What the --outages task sends.
-enum OutageMsg {
-    /// A feed's level's outlines, by key.
-    Outlines(usize, mapterm::outages::Level, std::collections::HashMap<String, serde_json::Value>),
-    /// A feed's level's figures (finer areas: those with customers out).
-    Counts(usize, mapterm::outages::Level, Vec<mapterm::outages::Area>),
-    /// Why a request failed.
-    Error(String),
-}
-
-/// "WEST PENN POWER COMPANY" as "West Penn Power Company" (short words like "&" kept).
-fn title_words(s: &str) -> String {
-    if s.chars().any(|c| c.is_lowercase()) {
-        return s.to_string();
-    }
-    s.split_whitespace()
-        .map(|w| {
-            let mut c = w.chars();
-            c.next().map(|f| f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect::<String>()).unwrap_or_default()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// A time with its weekday when it isn't today: "03:00", "Fri 03:00".
 fn day_hhmm(t: f64) -> String {
     let day = |t: f64| ((t + zone().at(t).0 as f64) / 86400.0).floor();
     if day(t) == day(unix_now()) {
         hhmm(t)
+    } else if (unix_now() - t).abs() > 6.0 * 86400.0 {
+        // A weekday says nothing that long ago.
+        format!("{} {}", mapterm::clock::day_iso(t + zone().at(t).0 as f64), hhmm(t))
     } else {
         let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(day(t) as i64).rem_euclid(7) as usize];
         format!("{wd} {}", hhmm(t))
     }
-}
-
-/// The --outages panel for the selected county, municipality or ZIP code.
-fn draw_outage(f: &mut ratatui::Frame, area: Rect, o: &mapterm::outages::Area) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" power outage ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (r, g, b) = mapterm::outages::rgb(o);
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let mut l = vec![Line::from(Span::styled(format!(" {}", o.title()), TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)))];
-    let under = match &o.county {
-        Some(c) => format!(" {c} County, {}", o.state),
-        None if o.kind == "county" => format!(" {}", o.state),
-        None => format!(" {}, {}", o.kind, o.state),
-    };
-    l.push(Line::from(Span::styled(under, dim)));
-    l.push(Line::default());
-    l.push(Line::from(vec![key("out"), Span::styled(format!("{} customers", thousands(o.out as usize)), TStyle::new().fg(Color::Rgb(r, g, b)))]));
-    if let (Some(served), Some(share)) = (o.served, o.share()) {
-        l.push(Line::from(vec![key("served"), Span::raw(format!("{} (estimated)", thousands(served as usize)))]));
-        let pct = share * 100.0;
-        l.push(Line::from(vec![key("share"), Span::raw(if pct > 0.0 && pct < 1.0 { format!("{pct:.1}%") } else { format!("{pct:.0}%") })]));
-    } else {
-        l.push(Line::from(vec![key("served"), Span::styled("not given for this area", dim)]));
-    }
-    if let (Some(c), Some(county)) = (o.county_out, &o.county) {
-        l.push(Line::from(vec![key("county"), Span::raw(format!("{} out in {county} County", thousands(c as usize)))]));
-    }
-    for (i, (u, n)) in o.utilities.iter().take(6).enumerate() {
-        l.push(Line::from(vec![
-            key(if i == 0 { "utility" } else { "" }),
-            Span::raw(format!("{} ", title_words(u))),
-            Span::styled(thousands(*n as usize), dim),
-        ]));
-    }
-    if let Some(t) = o.restore {
-        l.push(Line::from(vec![key("back by"), Span::raw(format!("{} (the utility's estimate)", day_hhmm(t)))]));
-    }
-    if !o.causes.is_empty() {
-        l.push(Line::from(vec![key("cause"), Span::raw(o.causes.join(", "))]));
-    }
-    if let Some(t) = o.updated {
-        let ago = ((unix_now() - t) / 60.0).max(0.0).round();
-        l.push(Line::from(vec![key("updated"), Span::raw(format!("{} · {ago:.0} min ago", hhmm(t)))]));
-    }
-    if let Some(d) = &o.disclaimer {
-        l.push(Line::default());
-        l.push(Line::from(Span::styled(format!(" {d}"), dim)));
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(format!(" From {}: the utilities' reports to the state, every 15 minutes.", o.source), dim)));
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
-/// The --sondes panel for the selected balloon: its readings, and where it's predicted to land.
-#[allow(clippy::too_many_arguments)]
-fn draw_balloon(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    (b, at): (&mapterm::sondehub::Balloon, mapterm::timeseries::Sample),
-    pred: Option<&mapterm::sondehub::Prediction>,
-    heard: &[(&mapterm::sondehub::Station, f64, Option<f64>)],
-    from: Option<&mapterm::upperair::Site>,
-    now: f64,
-    follow: bool,
-    me: Option<&mapterm::locate::Fix>,
-) -> Vec<StationRow> {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" weather balloon ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let t = &b.latest;
-    let key = |k: &str| Span::styled(format!(" {k:<13}"), dim);
-    let mut l = vec![Line::from(vec![
-        Span::styled(format!(" {} {}", b.glyph(), t.serial), TStyle::new().fg(Color::Rgb(127, 178, 255)).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {}", [t.manufacturer.as_deref(), t.kind.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")), dim),
-    ])];
-    l.push(Line::default());
-    if let Some(alt) = at.alt {
-        l.push(Line::from(vec![key("altitude"), Span::raw(format!("{:.0} m", alt)), Span::styled(format!("  {:.0} ft", alt / 0.3048), dim)]));
-    }
-    if let Some(v) = t.vel_v {
-        let what = if v > 0.5 {
-            "climbing"
-        } else if v < -0.5 {
-            "falling"
-        } else {
-            "level"
-        };
-        l.push(Line::from(vec![key("vertical"), Span::raw(format!("{:+.1} m/s", v)), Span::styled(format!("  {what}"), dim)]));
-    }
-    if let Some(h) = t.vel_h {
-        let dir = t.heading.map(|d| format!(" toward {:03.0}°", d.rem_euclid(360.0))).unwrap_or_default();
-        l.push(Line::from(vec![key("drift"), Span::raw(format!("{:.0} km/h{dir}", h * 3.6))]));
-    }
-    if let Some(c) = t.temp {
-        l.push(Line::from(vec![key("temperature"), Span::raw(format!("{c:.1} °C"))]));
-    }
-    if let Some(h) = t.humidity {
-        l.push(Line::from(vec![key("humidity"), Span::raw(format!("{h:.0} %"))]));
-    }
-    if let Some(fq) = t.frequency {
-        l.push(Line::from(vec![key("frequency"), Span::raw(format!("{fq:.3} MHz"))]));
-    }
-    if let Some(v) = t.batt {
-        l.push(Line::from(vec![key("battery"), Span::raw(format!("{v:.1} V"))]));
-    }
-    // The stations hearing it now (green), then those that heard it earlier: how far, how
-    // strongly. Only the callsign when no station gave its position.
-    if heard.is_empty()
-        && let Some(u) = &t.uploader
-    {
-        l.push(Line::from(vec![key("heard by"), Span::raw(u.clone())]));
-    }
-    // Each on one line (cut to fit), so a click's row is its station: a click flies there.
-    let mut rows: Vec<(usize, StationRow)> = Vec::new();
-    for (i, (s, when, snr)) in heard.iter().take(6).enumerate() {
-        let km = mapterm::adsb::distance_nm((at.lon, at.lat), (s.lon, s.lat)) * 1.852;
-        let snr = snr.map(|x| format!(" · {x:.0} dB")).unwrap_or_default();
-        let now_ = now - when <= mapterm::sondehub::HEARING;
-        let st = if now_ { TStyle::new().fg(Color::Rgb(0x7e, 0xe7, 0x87)) } else { TStyle::new() };
-        let ago = if now_ { String::new() } else { format!(" · {}", mapterm::sessions::ago(*when, now)) };
-        let name = format!("⌂ {}", s.callsign);
-        let room = (inner.width as usize).saturating_sub(15 + name.chars().count());
-        let rest: String = format!("  ≈ {km:.0} km{snr}{ago}").chars().take(room).collect();
-        rows.push((l.len(), StationRow { row: 0, lon: s.lon, lat: s.lat, callsign: s.callsign.clone() }));
-        l.push(Line::from(vec![key(if i == 0 { "heard by" } else { "" }), Span::styled(name, st), Span::styled(rest, dim)]));
-    }
-    if heard.len() > 6 {
-        l.push(Line::from(vec![key(""), Span::styled(format!("and {} more", heard.len() - 6), dim)]));
-    }
-    if let Some(s) = from {
-        l.push(Line::from(vec![key("launched from"), Span::raw(title_case(&s.name)), Span::styled(format!("  {}", s.wmo), dim)]));
-    }
-    l.push(Line::from(vec![key("position"), Span::raw(format!("{:.4}, {:.4}", at.lat, at.lon))]));
-    l.push(Line::from(vec![key("last report"), Span::raw(format!("{:.0} s ago", (now - t.t).max(0.0)))]));
-    l.push(Line::default());
-    match pred {
-        Some(p) => {
-            if let (false, Some(burst)) = (p.descending, p.burst_alt) {
-                l.push(Line::from(vec![key("bursts at"), Span::raw(format!("about {burst:.0} m"))]));
-            }
-            if let Some((lt, lon, lat)) = p.landing() {
-                l.push(Line::from(vec![key("lands"), Span::raw(hhmm(lt)), Span::styled(format!("  in {:.0} min", ((lt - now) / 60.0).max(0.0)), dim)]));
-                l.push(Line::from(vec![key("landing at"), Span::raw(format!("{lat:.4}, {lon:.4}"))]));
-                if let Some(me) = me {
-                    let km = mapterm::adsb::distance_nm((me.lon, me.lat), (lon, lat)) * 1.852;
-                    l.push(Line::from(vec![key("from you"), Span::raw(format!("{km:.1} km"))]));
-                }
-            }
-        }
-        None => l.push(Line::from(Span::styled(" (landing prediction loading…)", dim))),
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(format!(" f {} · esc close", if follow { "stop following" } else { "follow" }), dim)));
-    // Where each station's line lands: lines before it wrap by their width.
-    let w = inner.width.max(1) as usize;
-    let mut y = inner.y as usize;
-    let mut at_line = 0;
-    let mut out = Vec::new();
-    for (n, mut r) in rows {
-        while at_line < n {
-            y += l[at_line].width().div_ceil(w).max(1);
-            at_line += 1;
-        }
-        if y < inner.bottom() as usize {
-            r.row = y as u16;
-            out.push(r);
-        }
-    }
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-    out
-}
-
-fn draw_ship(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    (s, at): (&mapterm::ais::Ship, mapterm::timeseries::Sample),
-    now: f64,
-    follow: bool,
-    me: Option<&mapterm::locate::Fix>,
-) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" ship ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let d = &s.details;
-    let key = |k: &str| Span::styled(format!(" {k:<13}"), dim);
-    let cat = mapterm::ais::category(d.ship_type);
-    let (r, g, b) = mapterm::ais::category_rgb(cat);
-    let mut l = vec![Line::from(vec![
-        Span::styled(format!(" {} {}", s.glyph(), s.label()), TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {cat}"), dim),
-    ])];
-    l.push(Line::default());
-    if let Some(st) = s.status.map(mapterm::ais::status_text).filter(|t| !t.is_empty()) {
-        let style = if st.contains("distress") || st == "aground" { TStyle::new().fg(Color::Red).add_modifier(Modifier::BOLD) } else { TStyle::new() };
-        l.push(Line::from(vec![key("status"), Span::styled(st, style)]));
-    }
-    match s.sog {
-        Some(v) => l.push(Line::from(vec![key("speed"), Span::raw(format!("{v:.1} kn")), Span::styled(format!("  {:.1} km/h", v * 1.852), dim)])),
-        None => l.push(Line::from(vec![key("speed"), Span::styled("unknown", dim)])),
-    }
-    if let Some(c) = s.cog.filter(|_| s.sog.is_some_and(|v| v >= 0.5)) {
-        l.push(Line::from(vec![key("course"), Span::raw(format!("{:03.0}°", c.rem_euclid(360.0)))]));
-    }
-    if let Some(dest) = &d.destination {
-        l.push(Line::from(vec![key("destination"), Span::raw(dest.clone())]));
-    }
-    if let Some(eta) = &d.eta {
-        l.push(Line::from(vec![key("ETA"), Span::raw(format!("{eta} UTC"))]));
-    }
-    if let Some((len, beam)) = d.size {
-        l.push(Line::from(vec![key("size"), Span::raw(format!("{len:.0} × {beam:.0} m"))]));
-    }
-    if let Some(dr) = d.draught {
-        l.push(Line::from(vec![key("draught"), Span::raw(format!("{dr:.1} m"))]));
-    }
-    if let Some(c) = &d.callsign {
-        l.push(Line::from(vec![key("call sign"), Span::raw(c.clone())]));
-    }
-    if let Some(i) = d.imo {
-        l.push(Line::from(vec![key("IMO"), Span::raw(i.to_string())]));
-    }
-    l.push(Line::from(vec![key("MMSI"), Span::raw(d.mmsi.to_string())]));
-    l.push(Line::from(vec![key("position"), Span::raw(format!("{:.4}, {:.4}", at.lat, at.lon))]));
-    if let Some(me) = me {
-        let nm = mapterm::adsb::distance_nm((me.lon, me.lat), (at.lon, at.lat));
-        l.push(Line::from(vec![key("from you"), Span::raw(format!("{nm:.1} nm")), Span::styled(format!("  {:.1} km", nm * 1.852), dim)]));
-    }
-    l.push(Line::from(vec![key("last report"), Span::raw(format!("{:.0} s ago", (now - s.seen).max(0.0)))]));
-    if d.ship_type.is_none() && d.destination.is_none() {
-        l.push(Line::from(Span::styled(" (details arrive every few minutes)", dim)));
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(format!(" f {} · esc close", if follow { "stop following" } else { "follow" }), dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
-/// The --adsb panel for the selected aircraft: who it is and what it's doing, live.
-fn draw_aircraft(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    (a, at, seen): (&mapterm::adsb::Aircraft, mapterm::timeseries::Sample, f64),
-    now: f64,
-    follow: bool,
-    me: Option<&mapterm::locate::Fix>,
-) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" aircraft ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let key = |k: &str| Span::styled(format!(" {k:<13}"), dim);
-    let name = a.flight.clone().or_else(|| a.registration.clone()).unwrap_or_else(|| a.hex.to_uppercase());
-    let mut d = vec![Line::from(vec![
-        Span::styled(format!(" {} {name}", mapterm::adsb::arrow(a)), TStyle::new().fg(Color::Rgb(127, 178, 255)).add_modifier(Modifier::BOLD)),
-        Span::styled(a.type_code.as_deref().map(|t| format!("  {t}")).unwrap_or_default(), dim),
-    ])];
-    for s in [a.desc.as_deref(), a.operator.as_deref()].into_iter().flatten() {
-        d.push(Line::from(Span::raw(format!(" {s}"))));
-    }
-    // What kind of aircraft, by its ADS-B category: a balloon stands out.
-    if let Some(c) = a.category.as_deref().and_then(mapterm::adsb::category_name) {
-        let st = if a.is_balloon() { TStyle::new().fg(Color::Rgb(0xff, 0x6b, 0x6b)) } else { dim };
-        d.push(Line::from(Span::styled(format!(" {c}"), st)));
-    }
-    d.push(Line::default());
-    if let Some(e) = &a.emergency {
-        d.push(Line::from(vec![key("emergency"), Span::styled(e.to_uppercase(), TStyle::new().fg(Color::Red).add_modifier(Modifier::BOLD))]));
-    }
-    let thousands = |n: f64| {
-        let s = format!("{:.0}", n.abs());
-        let mut out = String::new();
-        for (i, c) in s.chars().enumerate() {
-            if i > 0 && (s.len() - i) % 3 == 0 {
-                out.push(',');
-            }
-            out.push(c);
-        }
-        if n < 0.0 { format!("-{out}") } else { out }
-    };
-    let altitude = match (a.on_ground, at.alt) {
-        (true, _) => "on the ground".to_string(),
-        (false, Some(ft)) => format!("{} ft", thousands(ft)),
-        _ => "unknown".to_string(),
-    };
-    let climb = match a.vert_rate {
-        Some(r) if !a.on_ground && r.abs() >= 200.0 => format!("  {} {} ft/min", if r > 0.0 { "↑" } else { "↓" }, thousands(r.abs())),
-        _ => String::new(),
-    };
-    d.push(Line::from(vec![key("altitude"), Span::raw(altitude), Span::styled(climb, dim)]));
-    if let Some(gs) = a.gs_kt {
-        d.push(Line::from(vec![key("speed"), Span::raw(format!("{gs:.0} kt")), Span::styled(format!("  {:.0} km/h", gs * 1.852), dim)]));
-    }
-    if let Some(t) = a.track {
-        d.push(Line::from(vec![key("track"), Span::raw(format!("{:03.0}°", t.rem_euclid(360.0)))]));
-    }
-    if let Some(r) = &a.registration {
-        d.push(Line::from(vec![key("registration"), Span::raw(r.clone())]));
-    }
-    d.push(Line::from(vec![key("ICAO address"), Span::raw(a.hex.to_uppercase())]));
-    if let Some(s) = &a.squawk {
-        d.push(Line::from(vec![key("squawk"), Span::raw(s.clone())]));
-    }
-    d.push(Line::from(vec![key("position"), Span::raw(format!("{:.4}, {:.4}", at.lat, at.lon))]));
-    if let Some(me) = me {
-        let nm = mapterm::adsb::distance_nm((me.lon, me.lat), (at.lon, at.lat));
-        d.push(Line::from(vec![key("from you"), Span::raw(format!("{nm:.1} nm")), Span::styled(format!("  {:.1} km", nm * 1.852), dim)]));
-    }
-    d.push(Line::from(vec![key("last report"), Span::raw(format!("{:.0} s ago", (now - seen + a.seen_pos).max(0.0)))]));
-    d.push(Line::default());
-    d.push(Line::from(Span::styled(format!(" f {} · esc close", if follow { "stop following" } else { "follow" }), dim)));
-    f.render_widget(Paragraph::new(d).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_inspector(f: &mut ratatui::Frame, area: Rect, picks: &[mapterm::Pick], sel: usize) -> Vec<(u16, usize)> {
@@ -3401,7 +1691,7 @@ fn draw_inspector(f: &mut ratatui::Frame, area: Rect, picks: &[mapterm::Pick], s
 /// Cell size in pixels, when the terminal reports its pixel size (needed for SGR-pixels mouse).
 fn cell_px() -> Option<(f64, f64)> {
     let ws = crossterm::terminal::window_size().ok()?;
-    (ws.width > 0 && ws.height > 0 && ws.columns > 0 && ws.rows > 0).then(|| (ws.width as f64 / ws.columns as f64, ws.height as f64 / ws.rows as f64))
+    (ws.width > 0 && ws.height > 0 && ws.columns > 0 && ws.rows > 0).then_some((ws.width as f64 / ws.columns as f64, ws.height as f64 / ws.rows as f64))
 }
 
 /// Turn SGR-pixels mouse reporting (DEC 1016) on or off. While on, mouse positions arrive in
@@ -3475,18 +1765,10 @@ async fn detect_schema(src: &Source, cam: &Camera) -> Schema {
 fn apply_toggles(map: &mut Map, base: &std::collections::HashMap<String, bool>, labels: bool, vector: u8, raster: bool) {
     let ids: Vec<String> = map.layer_ids().into_iter().map(str::to_string).collect();
     for id in ids {
-        // Live aircraft stay up whatever the overlay shows: imagery with only the planes on
-        // it is the clearest view of them.
-        // So do the other live layers: closures, gauges, fires, quakes.
-        let live = id == CLOSURE_TILES
-            || id == ROUTE_TILES
-            || id == ROUTE
-            || id == format!("{ROUTE}-line")
-            || [CLOSURES, GAUGES, FIRES, QUAKES, TRAFFIC].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
-            || [STATIONS, STATION_LINKS, NASA, NASA_TRACKS, LAUNCH_SITES, TOWERS].contains(&id.as_str())
-            || id.starts_with(MLY)
-            || id.starts_with(STATION_AREAS);
-        if live || id == AIRCRAFT || id == TRAILS || id == SHIPS || id == SATS || id == ALERT_TILES || id == BALLOONS || ALERT_LAYERS.contains(&id.as_str()) {
+        // The route and what plugins draw their own way stay up whatever the overlay shows:
+        // imagery with only the planes on it is the clearest view of them.
+        let own = ["-style-", "-moving", "-trails", "-cover"].iter().any(|part| id.contains(part));
+        if id == ROUTE_TILES || id == ROUTE || id == format!("{ROUTE}-line") || (id.starts_with("plugin-") && own) {
             continue;
         }
         let Some(l) = map.layer(&id) else { continue };
@@ -3513,494 +1795,153 @@ fn base_visibility(map: &Map) -> std::collections::HashMap<String, bool> {
     map.layer_ids().into_iter().filter_map(|id| map.layer(id).map(|l| (id.to_string(), l.visible))).collect()
 }
 
-/// The live layers that can be started while the viewer runs (from the `L` picker), by
-/// their mapterm::basemaps::LIVE key, and the option that starts them at launch.
-const STARTABLE: &[(&str, &str)] = &[
-    ("aircraft", "--adsb"),
-    ("balloons", "--sondes"),
-    ("nasa", "--nasa-balloons"),
-    ("towers", "--towers"),
-    ("mapillary", "--streetview"),
-    ("census", "--census"),
-    ("census-map", "--census-map"),
-    ("alerts", "--alerts"),
-    ("quakes", "--quakes"),
-    ("fires", "--fires"),
-    ("gauges", "--floods"),
-    ("tfrs", "--tfrs"),
-    ("closures", "--closures"),
-    ("traffic", "--traffic"),
-    ("radar", "--radar"),
-    ("sky", "--sky"),
-    ("scenes", "--scenes"),
-    ("satellites", "--sats"),
-    ("ships", "--ais"),
-    ("outages", "--outages"),
-];
-
-/// The census tract outline: source and layers [`CENSUS`], under what moves.
-fn add_census(map: &mut Map) -> Result<()> {
-    map.add_source(CENSUS, empty_source()?)?;
-    let before = under(map, MOVING);
-    map.add_layers(mapterm::geojson::overlay_layers(CENSUS, Color::Rgb(0x2d, 0xd4, 0xbf), true), before.as_deref())
-}
-
-/// The census map's source and layers ([`CMAP`]): fills in each area's `color`, with an
-/// outline; where the terminal shows images, as tiles ([`CMAP_TILES`]), the braille ones
-/// hidden. Under the census tract outline, and what moves.
-fn add_census_map(map: &mut Map, tiles: &Arc<mapterm::areas::AreaTiles>) -> Result<()> {
-    let docs = [
-        serde_json::json!({"id": format!("{CMAP}-fill"), "type": "fill", "source": CMAP, "paint": {"fill-color": ["get", "color"], "fill-opacity": 0.55}}),
-        serde_json::json!({"id": format!("{CMAP}-line"), "type": "line", "source": CMAP, "paint": {"line-color": ["get", "color"], "line-width": 1}}),
-    ];
-    let layers: Vec<StyleLayer> = docs.iter().map(|d| StyleLayer::from_json(d).map(|l| l.0)).collect::<Result<_>>()?;
-    let before = under(map, &[CENSUS]).or_else(|| under(map, MOVING));
-    let fills = [format!("{CMAP}-fill"), format!("{CMAP}-line")];
-    let hide: Vec<&str> = fills.iter().map(String::as_str).collect();
-    let tiles = mapterm::kitty::supported()
-        .then(|| mapterm::areas::tile_source(tiles.clone(), "census-map", mapterm::census::CREDIT).map(|s| (CMAP_TILES, MapSource::raster(s), &hide[..])))
-        .transpose()?;
-    add_areas(map, CMAP, mapterm::census::CREDIT, layers, tiles, before.as_deref())
-}
-
-/// What the census map's downloads bring back.
-enum CmapEvent {
-    Counties(Result<Vec<mapterm::census::Shape>>),
-    States(Result<Vec<mapterm::census::Shape>>),
-    Tracts(String, Result<Vec<mapterm::census::Shape>>),
-    Table(String, Result<mapterm::census::Table>),
-    /// The block groups' tiles, opened.
-    BlockGroups(Result<Source>),
-}
-
-/// Fetch something for the census map in the background, once (`key` in `loading`).
-fn cmap_fetch<F>(key: String, loading: &mut std::collections::HashSet<String>, tx: &mpsc::UnboundedSender<CmapEvent>, fut: F)
-where
-    F: std::future::Future<Output = CmapEvent> + Send + 'static,
-{
-    if loading.insert(key) {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let _ = tx.send(fut.await);
-        });
-    }
-}
-
-/// Mapillary's coverage (where there are street-level photos) as source and layers [`MLY`],
-/// under what moves.
-fn add_mapillary(map: &mut Map, token: &str) -> Result<()> {
-    let mut src = Source::xyz(&mapterm::mapillary::coverage_tiles(token));
-    src.name = "Mapillary coverage".into();
-    src.attribution = Some(mapterm::mapillary::CREDIT.into());
-    map.add_source(MLY, MapSource::vector(src)).map_err(|e| anyhow::anyhow!("{}", format!("{e:#}").replace(token, "<token>")))?;
-    let before = under(map, MOVING);
-    // Where the terminal shows images, the lines are smooth image lines (the braille ones
-    // hidden); the dots stay.
-    if mapterm::kitty::supported() {
-        let tiles: Arc<dyn mapterm::raster::TileRender> = Arc::new(mapterm::mapillary::CoverageTiles::new(token));
-        let src = mapterm::areas::tile_source_to(tiles, "mapillary-lines", mapterm::mapillary::CREDIT, mapterm::mapillary::IMAGE_LINES_MAX)?;
-        map.add_source(MLY_TILES, MapSource::raster(src))?;
-        let layer = StyleLayer::raster(MLY_TILES, MLY_TILES).min_zoom(mapterm::mapillary::LINES_FROM as f64).max_zoom(mapterm::mapillary::IMAGE_LINES_UNTIL);
-        map.add_layers(vec![layer], before.as_deref())?;
-    }
-    // The braille lines: only past the image lines where there are some.
-    let lines_from = if mapterm::kitty::supported() { mapterm::mapillary::IMAGE_LINES_UNTIL } else { mapterm::mapillary::LINES_FROM as f64 };
-    map.add_layers(mapterm::mapillary::coverage_layers(MLY, MLY, lines_from), before.as_deref())?;
-    Ok(())
-}
-
 /// Where a layer started later goes: under the first layer drawing from one of `sources`
-/// (what's drawn over it), else under the markers.
+/// or a plugin's moving things (what's drawn over it), else under the markers.
 fn under(map: &Map, sources: &[&str]) -> Option<String> {
     map.layer_ids()
         .into_iter()
-        .find(|id| *id == OVERLAYS || sources.contains(id) || map.layer(id).and_then(|l| l.source.as_deref()).is_some_and(|s| sources.contains(&s)))
+        .find(|id| *id == OVERLAYS || sources.contains(id) || map.layer(id).and_then(|l| l.source.as_deref()).is_some_and(|s| sources.contains(&s) || moves(s)))
         .map(str::to_string)
 }
 
-/// What moves (and is drawn over everything else live).
-const MOVING: &[&str] = &[SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
-/// What's drawn over the area layers (outages, restrictions, fire areas, alerts).
-const OVER_AREAS: &[&str] = &[CLOSURES, CLOSURE_TILES, ROUTE, ROUTE_TILES, TRAFFIC, GAUGES, FIRES, QUAKES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
+/// Whether `source` is a plugin's moving things or their trails (see [`add_moving`]).
+fn moves(source: &str) -> bool {
+    source.starts_with("plugin-") && (source.ends_with("-moving") || source.ends_with("-trails"))
+}
+
+/// The map's sources for plugin `i`: its features, their image tiles, its moving things and
+/// their trails.
+fn plugin_sources(i: usize) -> [String; 6] {
+    ["", "-tiles", "-moving", "-trails", "-cover", "-cover-lines"].map(|part| format!("plugin-{i}{part}"))
+}
+
+/// The vector tiles plugin `i` draws from, under what moves.
+fn add_cover(map: &mut Map, i: usize, t: &mapterm::plugin::Tiles, credit: &str) -> Result<()> {
+    let [.., cover, lines] = plugin_sources(i);
+    if map.source(&cover).is_some() {
+        return Ok(());
+    }
+    let mut src = Source::xyz(&t.url);
+    src.name = "a plugin's tiles".into();
+    src.attribution = Some(credit.to_string());
+    // The URL may hold the user's key.
+    let hush = |e: anyhow::Error| anyhow::anyhow!("{}", format!("{e:#}").replace(&t.url, "(its tiles)"));
+    map.add_source(&cover, MapSource::vector(src)).map_err(hush)?;
+    let before = under(map, &[]);
+    let images = mapterm::kitty::supported();
+    if let Some(s) = t.smooth.as_ref().filter(|_| images) {
+        let tiles = mapterm::areas::LineTiles { src: Source::xyz(&t.url), layer: s.layer.clone(), color: s.color, zooms: s.min_zoom..=t.max_zoom };
+        let src = mapterm::areas::tile_source_to(Arc::new(tiles), &lines, credit, t.max_zoom)?;
+        map.add_source(&lines, MapSource::raster(src))?;
+        map.add_layers(vec![StyleLayer::raster(&lines, &lines).min_zoom(s.min_zoom as f64).max_zoom(s.until)], before.as_deref())?;
+    }
+    map.add_layers(mapterm::plugin::tile_layers(&cover, t, images)?, before.as_deref())
+}
+
+/// What a key is called in a panel's `keys` (letters in lower case); None for those that are
+/// never a plugin's.
+fn key_name(k: &crossterm::event::KeyEvent) -> Option<String> {
+    if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return None;
+    }
+    Some(match k.code {
+        KeyCode::Char(' ') => "space".into(),
+        KeyCode::Char(c) => c.to_lowercase().to_string(),
+        KeyCode::Tab => "tab".into(),
+        KeyCode::BackTab => "shift+tab".into(),
+        KeyCode::Up => "up".into(),
+        KeyCode::Down => "down".into(),
+        KeyCode::Left => "left".into(),
+        KeyCode::Right => "right".into(),
+        KeyCode::Enter => "enter".into(),
+        KeyCode::Esc => "esc".into(),
+        _ => return None,
+    })
+}
+
+/// The images plugin `i` has outside the map's layers: its things' trails, and the things
+/// themselves as dots.
+fn moving_images(i: usize) -> [u32; 2] {
+    [TRAILS_IMAGE + i as u32, DOTS_IMAGE + i as u32]
+}
+const TRAILS_IMAGE: u32 = 4_000_001_000;
+const DOTS_IMAGE: u32 = 4_000_002_000;
+
+/// Plugin `i`'s moving things, drawn as `layers` say (none: the usual way), and their trails,
+/// over everything else. Where the terminal shows images the trails are one.
+fn add_moving(map: &mut Map, i: usize, layers: Vec<StyleLayer>, credit: &str) -> Result<()> {
+    let [_, _, things, trails, ..] = plugin_sources(i);
+    map.add_source(&things, empty_source()?)?;
+    map.add_source(&trails, empty_source()?)?;
+    map.set_attribution(&things, credit)?;
+    let before = map.layer_ids().contains(&OVERLAYS).then_some(OVERLAYS);
+    map.add_layers(vec![mapterm::moving::trail_layer(&trails, &trails)], before)?;
+    if mapterm::kitty::supported() {
+        map.set_visibility(&trails, false)?;
+    }
+    map.add_layers(if layers.is_empty() { vec![mapterm::moving::layer(&things, &things)] } else { layers }, before)
+}
+
+/// The lowest layer drawn over the area layers: the route, or a plugin's symbols
+/// (None: nothing is).
+fn over_areas(map: &Map) -> Option<String> {
+    let symbols = |id: &str| id.starts_with("plugin-") && map.layer(id).is_some_and(|l| matches!(l.kind, Kind::Symbol | Kind::Circle));
+    let first = under(map, &[ROUTE, ROUTE_TILES]);
+    map.layer_ids().into_iter().find(|id| first.as_deref() == Some(*id) || symbols(id)).map(str::to_string)
+}
+
+/// Add plugin `i`'s layers to the map as any data's are drawn, until it says how it looks.
+/// Where the terminal shows images, its lines and outlines are smooth image lines (the
+/// braille ones hidden), in the tiles returned; points and names stay text.
+fn add_plugin(map: &mut Map, i: usize, color: Color) -> Result<Option<Arc<mapterm::areas::AreaTiles>>> {
+    let id = format!("plugin-{i}");
+    map.add_source(&id, empty_source()?)?;
+    let before = under(map, &[]);
+    let tiles = if mapterm::kitty::supported() {
+        let t = Arc::new(mapterm::areas::AreaTiles::default());
+        let src = mapterm::areas::tile_source_to(t.clone(), &format!("{id}-lines"), "", 18)?;
+        map.add_source(format!("{id}-tiles"), MapSource::raster(src))?;
+        map.add_layers(vec![StyleLayer::raster(format!("{id}-tiles"), format!("{id}-tiles"))], before.as_deref())?;
+        Some(t)
+    } else {
+        None
+    };
+    map.add_layers(mapterm::geojson::overlay_layers(&id, color, true), before.as_deref())?;
+    if tiles.is_some() {
+        map.set_visibility(&format!("{id}-line"), false)?;
+        map.set_visibility(&format!("{id}-fill"), false)?;
+    }
+    Ok(tiles)
+}
+
+/// Draw plugin `i` as it asks to (`layers`, from its style), in place of what
+/// [`add_plugin`] gave it. Its `areas`' fills and lines go under every layer's points, and
+/// give way to `plugin-I-tiles` where the terminal shows images.
+fn restyle_plugin(map: &mut Map, i: usize, layers: Vec<StyleLayer>, areas: bool, lines: bool) -> Result<()> {
+    let id = format!("plugin-{i}");
+    let old: Vec<String> = map.layer_ids().into_iter().filter(|l| l.starts_with(&format!("{id}-"))).map(str::to_string).collect();
+    map.remove_layers(&old.iter().map(String::as_str).collect::<Vec<_>>());
+    let (flat, rest): (Vec<StyleLayer>, Vec<StyleLayer>) = layers.into_iter().partition(|l| areas && matches!(l.kind, Kind::Fill | Kind::Line));
+    if areas {
+        // Roads over areas, under the route.
+        let before = if lines { under(map, &[ROUTE, ROUTE_TILES]) } else { over_areas(map) };
+        let ids: Vec<String> = flat.iter().map(|l| l.id.clone()).collect();
+        map.add_layers(flat, before.as_deref())?;
+        let tiles = format!("{id}-tiles");
+        if map.source(&tiles).is_some() {
+            map.add_layers(vec![StyleLayer::raster(&tiles, &tiles)], before.as_deref())?;
+            for l in &ids {
+                map.set_visibility(l, false)?;
+            }
+        }
+    }
+    let before = under(map, &[]);
+    map.add_layers(rest, before.as_deref())
+}
 
 /// An empty GeoJSON source.
 fn empty_source() -> Result<MapSource> {
     MapSource::geojson(&serde_json::json!({"type": "FeatureCollection", "features": []}))
-}
-
-/// A layer of areas (`id`, credited `credit`) and, where the terminal shows images, its tiles
-/// (`tiles`: their id and source, and the braille layers they stand in for, kept hidden for
-/// clicking), all under `before` (None: on top).
-fn add_areas(map: &mut Map, id: &str, credit: &str, layers: Vec<StyleLayer>, tiles: Option<(&str, MapSource, &[&str])>, before: Option<&str>) -> Result<()> {
-    map.add_source(id, empty_source()?)?;
-    map.set_attribution(id, credit)?;
-    map.add_layers(layers, before)?;
-    if let Some((tid, src, hide)) = tiles {
-        map.add_source(tid, src)?;
-        map.add_layers(vec![StyleLayer::raster(tid, tid)], before)?;
-        for h in hide {
-            map.set_visibility(h, false)?;
-        }
-    }
-    Ok(())
-}
-
-/// A layer of points (`id`, credited `credit`) under `before` (None: on top).
-fn add_points(map: &mut Map, id: &str, credit: &str, layer: StyleLayer, before: Option<&str>) -> Result<()> {
-    map.add_source(id, empty_source()?)?;
-    map.set_attribution(id, credit)?;
-    map.add_layers(vec![layer], before)
-}
-
-/// The road closures' layers: the lines under `lines_before` and, where the terminal shows
-/// images, their tiles under `tiles_before` (the braille lines stay, hidden, for clicking).
-fn add_closures(map: &mut Map, tiles: &Arc<mapterm::areas::AreaTiles>, tiles_before: Option<&str>, lines_before: Option<&str>) -> Result<()> {
-    map.add_source(CLOSURES, empty_source()?)?;
-    map.set_attribution(CLOSURES, mapterm::closures::CREDIT)?;
-    if mapterm::kitty::supported() {
-        map.add_source(CLOSURE_TILES, MapSource::raster(mapterm::areas::tile_source_to(tiles.clone(), "closures", mapterm::closures::CREDIT, 18)?))?;
-        map.add_layers(vec![StyleLayer::raster(CLOSURE_TILES, CLOSURE_TILES)], tiles_before)?;
-    }
-    map.add_layers(mapterm::closures::layers(CLOSURES)?, lines_before)?;
-    if mapterm::kitty::supported() {
-        map.set_visibility(&format!("{CLOSURES}-line"), false)?;
-    }
-    Ok(())
-}
-
-/// The weather balloons over the stations receiving them and the lines between, all under
-/// `before` (None: on top).
-fn add_balloons(map: &mut Map, link_tiles: &Arc<mapterm::areas::AreaTiles>, before: Option<&str>) -> Result<()> {
-    map.add_source(STATION_AREAS, empty_source()?)?;
-    map.add_layers(mapterm::sondehub::area_layers(STATION_AREAS, STATION_AREAS), before)?;
-    add_points(map, LAUNCH_SITES, mapterm::upperair::CREDIT, mapterm::upperair::layer(LAUNCH_SITES, LAUNCH_SITES), before)?;
-    // Where the terminal shows images, the lines to the stations are smooth image lines; the
-    // braille ones stay, hidden, for clicking.
-    if mapterm::kitty::supported() {
-        map.add_source(STATION_LINK_TILES, MapSource::raster(mapterm::areas::tile_source_to(link_tiles.clone(), "balloon-links", SONDE_CREDIT, 18)?))?;
-        map.add_layers(vec![StyleLayer::raster(STATION_LINK_TILES, STATION_LINK_TILES)], before)?;
-    }
-    add_points(map, STATION_LINKS, SONDE_CREDIT, mapterm::sondehub::link_layer(STATION_LINKS, STATION_LINKS), before)?;
-    if mapterm::kitty::supported() {
-        map.set_visibility(STATION_LINKS, false)?;
-    }
-    add_points(map, STATIONS, SONDE_CREDIT, mapterm::sondehub::station_layer(STATIONS, STATIONS), before)?;
-    add_points(map, BALLOONS, SONDE_CREDIT, mapterm::sondehub::layer(BALLOONS, BALLOONS), before)
-}
-
-/// NASA's balloons over their tracks, under `before` (None: on top).
-fn add_nasa(map: &mut Map, before: Option<&str>) -> Result<()> {
-    add_points(map, NASA_TRACKS, mapterm::csbf::CREDIT, mapterm::csbf::track_layer(NASA_TRACKS, NASA_TRACKS), before)?;
-    add_points(map, NASA, mapterm::csbf::CREDIT, mapterm::csbf::layer(NASA, NASA), before)
-}
-
-/// What the NASA balloon task sends: the flights read, a flight's track, or what failed.
-enum NasaMsg {
-    Flights(Vec<mapterm::csbf::Flight>),
-    Track(String, Vec<mapterm::csbf::TrackPoint>),
-    Error(String),
-}
-
-/// --nasa-balloons: the flights the campaigns link to (looked for hourly), the pages of the
-/// recent ones every 2 minutes (all of them after each look), and the recent flights' tracks
-/// every 10 minutes (`all`: every flight's track, once).
-fn spawn_nasa(tx: mpsc::UnboundedSender<NasaMsg>, all: bool) {
-    use mapterm::csbf;
-    tokio::spawn(async move {
-        let mut urls: Vec<String> = Vec::new();
-        let mut looked: Option<Instant> = None;
-        let mut flights: std::collections::HashMap<String, csbf::Flight> = std::collections::HashMap::new();
-        let mut tracked: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
-        loop {
-            let mut read_all = false;
-            if looked.is_none_or(|t| t.elapsed() >= Duration::from_secs(csbf::DISCOVER)) {
-                match csbf::discover().await {
-                    Ok(u) => (urls, looked, read_all) = (u, Some(Instant::now()), true),
-                    Err(e) => {
-                        if tx.send(NasaMsg::Error(format!("{e:#}"))).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-            let now = unix_now();
-            for u in &urls {
-                let recent = flights.get(u).is_none_or(|f| now - f.t <= csbf::RECENT);
-                if (read_all || recent)
-                    && let Ok(Some(f)) = csbf::flight(u).await
-                {
-                    flights.insert(u.clone(), f);
-                }
-            }
-            if tx.send(NasaMsg::Flights(flights.values().cloned().collect())).is_err() {
-                return;
-            }
-            for f in flights.values() {
-                let recent = now - f.t <= csbf::RECENT;
-                let due = match tracked.get(&f.id) {
-                    None => recent || all,
-                    Some(t) => recent && t.elapsed() >= Duration::from_secs(600),
-                };
-                if let (true, Some(url)) = (due, &f.track_url) {
-                    tracked.insert(f.id.clone(), Instant::now());
-                    if let Ok(pts) = csbf::track(url).await
-                        && tx.send(NasaMsg::Track(f.id.clone(), pts)).is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(csbf::REFRESH)).await;
-        }
-    });
-}
-
-/// The aircraft and their trails, from `feed`, under `before` (None: on top).
-fn add_aircraft(map: &mut Map, feed: &mapterm::adsb::Feed, before: Option<&str>) -> Result<()> {
-    map.add_source(AIRCRAFT, empty_source()?)?;
-    map.add_source(TRAILS, empty_source()?)?;
-    map.set_attribution(AIRCRAFT, &feed.attribution)?;
-    map.add_layers(vec![mapterm::adsb::trail_layer(TRAILS, TRAILS), mapterm::adsb::layer(AIRCRAFT, AIRCRAFT)], before)
-}
-
-/// --alerts: the active alerts every 5 minutes (with their ETag), and the zone outlines they
-/// need, one a second (cached ones at once).
-fn spawn_alerts(
-    natx: mpsc::UnboundedSender<Result<Vec<mapterm::nws::Alert>>>,
-    mut nzreq_rx: mpsc::UnboundedReceiver<Vec<String>>,
-    nztx: mpsc::UnboundedSender<(String, serde_json::Value)>,
-) {
-    tokio::spawn(async move {
-        let mut etag: Option<String> = None;
-        loop {
-            let r = mapterm::nws::active(etag.as_deref()).await;
-            let wait = if r.is_ok() { 300 } else { 600 };
-            let send = match r {
-                Ok(Some((list, tag))) => {
-                    etag = tag;
-                    Some(Ok(list))
-                }
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            };
-            if let Some(m) = send
-                && natx.send(m).is_err()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(wait)).await;
-        }
-    });
-    tokio::spawn(async move {
-        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-        loop {
-            // Take the latest wanted list; cached outlines go straight back.
-            while let Ok(list) = nzreq_rx.try_recv() {
-                queue = list.into();
-            }
-            while let Some(z) = queue.front().cloned() {
-                match mapterm::nws::cached_zone(&z) {
-                    Some(g) => {
-                        queue.pop_front();
-                        if nztx.send((z, g)).is_err() {
-                            return;
-                        }
-                    }
-                    None => break,
-                }
-            }
-            match queue.pop_front() {
-                Some(z) => {
-                    let g = mapterm::nws::zone_outline(&z).await.unwrap_or(serde_json::Value::Null);
-                    if nztx.send((z, g)).is_err() {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                None => match nzreq_rx.recv().await {
-                    Some(list) => queue = list.into(),
-                    None => return,
-                },
-            }
-        }
-    });
-}
-
-/// --closures: every feed every 5 minutes (Virginia's with your SmarterRoads token).
-fn spawn_closures(cltx: mpsc::UnboundedSender<(usize, std::result::Result<Vec<mapterm::closures::Closure>, String>)>, vdot_token: Option<String>) {
-    tokio::spawn(async move {
-        loop {
-            for (i, feed) in mapterm::closures::FEEDS.iter().enumerate() {
-                if feed.vdot && vdot_token.is_none() {
-                    continue;
-                }
-                let r = mapterm::closures::fetch(feed, vdot_token.as_deref()).await.map_err(|e| format!("{e:#}"));
-                if cltx.send((i, r)).is_err() {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(300)).await;
-        }
-    });
-}
-
-/// --tfrs: the standing airspace once, the TFRs every 5 minutes.
-fn spawn_tfrs(ttx: mpsc::UnboundedSender<TfrMsg>) {
-    let tx = ttx.clone();
-    tokio::spawn(async move {
-        let m = match mapterm::tfrs::standing().await {
-            Ok(s) => TfrMsg::Standing(s),
-            Err(e) => TfrMsg::Error(format!("{e:#}")),
-        };
-        let _ = tx.send(m);
-    });
-    let tx = ttx.clone();
-    tokio::spawn(async move {
-        loop {
-            let (m, wait) = match mapterm::tfrs::tfrs().await {
-                Ok(t) => (TfrMsg::Live(t), 300),
-                Err(e) => (TfrMsg::Error(format!("{e:#}")), 600),
-            };
-            if tx.send(m).is_err() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(wait)).await;
-        }
-    });
-}
-
-/// --fires: incidents and perimeters every 5 minutes (each with its ETag).
-fn spawn_fires(ftx: mpsc::UnboundedSender<FireMsg>) {
-    tokio::spawn(async move {
-        let (mut inc_tag, mut per_tag) = (None::<String>, None::<String>);
-        loop {
-            let mut failed = false;
-            let m = match mapterm::fires::incidents(inc_tag.as_deref()).await {
-                Ok(Some((f, t))) => {
-                    inc_tag = t;
-                    Some(FireMsg::Incidents(f))
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    failed = true;
-                    Some(FireMsg::Error(format!("{e:#}")))
-                }
-            };
-            if let Some(m) = m
-                && ftx.send(m).is_err()
-            {
-                return;
-            }
-            let m = match mapterm::fires::perimeters(per_tag.as_deref()).await {
-                Ok(Some((p, t))) => {
-                    per_tag = t;
-                    Some(FireMsg::Perimeters(p))
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    failed = true;
-                    Some(FireMsg::Error(format!("{e:#}")))
-                }
-            };
-            if let Some(m) = m
-                && ftx.send(m).is_err()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(if failed { 600 } else { 300 })).await;
-        }
-    });
-}
-
-/// --quakes: the USGS feed for `period` once a minute (with If-Modified-Since).
-fn spawn_quakes(qtx: mpsc::UnboundedSender<Result<Vec<mapterm::quakes::Quake>>>, period: mapterm::quakes::Period) {
-    tokio::spawn(async move {
-        let mut since: Option<String> = None;
-        loop {
-            let r = mapterm::quakes::fetch(period, since.as_deref()).await;
-            let wait = if r.is_ok() { 60 } else { 300 };
-            let send = match r {
-                Ok(Some((q, modified))) => {
-                    since = modified;
-                    Some(Ok(q))
-                }
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            };
-            if let Some(m) = send
-                && qtx.send(m).is_err()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(wait)).await;
-        }
-    });
-}
-
-/// --traffic: CHART's speed sensors each minute.
-fn spawn_traffic(traffictx: mpsc::UnboundedSender<Result<Vec<mapterm::traffic::Sensor>>>) {
-    tokio::spawn(async move {
-        loop {
-            let r = mapterm::traffic::sensors().await;
-            let wait = if r.is_ok() { mapterm::traffic::REFRESH } else { 300 };
-            if traffictx.send(r).is_err() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(wait)).await;
-        }
-    });
-}
-
-/// Satellites' radios by NORAD number, from the SatNOGS DB.
-type Radio = std::collections::HashMap<u64, Vec<mapterm::satnogs::Transmitter>>;
-/// The radios loaded: them, their age in seconds and why some are missing; or what failed.
-type RadioMsg = std::result::Result<(Radio, f64, Option<String>), String>;
-
-/// --sats: the `groups`' satellites and their owners, then what they're for, then their radios;
-/// again every 2 hours.
-fn spawn_sats(
-    groups: Vec<String>,
-    otx: mpsc::UnboundedSender<(Vec<mapterm::satellites::Sat>, f64, Vec<String>)>,
-    mtx: mpsc::UnboundedSender<(std::collections::HashMap<u64, mapterm::satellites::Mission>, Vec<String>)>,
-    rtx: mpsc::UnboundedSender<RadioMsg>,
-) {
-    tokio::spawn(async move {
-        loop {
-            let (mut all, mut oldest, mut notes) = (Vec::new(), 0.0f64, Vec::new());
-            let mut seen = std::collections::HashSet::new();
-            for g in &groups {
-                match mapterm::satellites::load(g).await {
-                    Ok(l) => {
-                        oldest = oldest.max(l.age);
-                        notes.extend(l.note.map(|n| format!("{g}: {n}")));
-                        all.extend(l.sats.into_iter().filter(|s| seen.insert(s.norad)));
-                    }
-                    Err(e) => notes.push(format!("{g}: {e:#}")),
-                }
-            }
-            // Who owns each (the satellite catalog), kept for a day.
-            for g in &groups {
-                match mapterm::satellites::load_catalog(g).await {
-                    Ok(cat) => {
-                        for s in all.iter_mut().filter(|s: &&mut mapterm::satellites::Sat| s.catalog.is_none()) {
-                            s.catalog = cat.get(&s.norad).cloned();
-                        }
-                    }
-                    Err(e) => notes.push(format!("{g} catalog: {e:#}")),
-                }
-            }
-            if otx.send((all, oldest, notes)).is_err() {
-                return;
-            }
-            if mtx.send(mapterm::satellites::load_missions().await).is_err() {
-                return;
-            }
-            if rtx.send(mapterm::satnogs::load().await.map_err(|e| format!("{e:#}"))).is_err() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(2 * 3600 + 60)).await;
-        }
-    });
 }
 
 /// A feature for the features picker: what to say about it (when and how high where it
@@ -4086,7 +2027,9 @@ fn plugin_groups(doc: &serde_json::Value) -> Vec<(String, String, Option<Bounds>
 }
 
 /// The plugin feature drawn nearest `dot` (within `within` dots): a line by its nearest
-/// segment, anything else by its points; with its plugin's title (from `titles`).
+/// segment, anything else by its points; else the smallest shaded area (of those plugins
+/// with `areas`) `at` (lon, lat) is in. With its plugin's title (from `titles`).
+#[allow(clippy::too_many_arguments)]
 fn plugin_near(
     docs: &[Option<serde_json::Value>],
     show: &[Show],
@@ -4095,7 +2038,10 @@ fn plugin_near(
     vp: &Viewport,
     dot: (f64, f64),
     within: f64,
-) -> Option<PluginHit> {
+    areas: &[bool],
+    at: (f64, f64),
+    time: Option<f64>,
+) -> Option<(usize, PluginHit)> {
     // Rows are twice as tall as columns in dots: count them half.
     let d2 = |a: (f64, f64)| ((a.0 - dot.0).powi(2) + ((a.1 - dot.1) / 2.0).powi(2)).sqrt();
     let seg = |a: (f64, f64), b: (f64, f64)| {
@@ -4104,11 +2050,12 @@ fn plugin_near(
         let t = if len == 0.0 { 0.0 } else { (((dot.0 - a.0) * dx + (dot.1 - a.1) * dy) / len).clamp(0.0, 1.0) };
         (d2((a.0 + t * dx, a.1 + t * dy)), t)
     };
-    let mut best: Option<(f64, PluginHit)> = None;
+    let mut best: Option<(f64, usize, PluginHit)> = None;
     for (i, doc) in docs.iter().enumerate() {
         let Some(doc) = doc else { continue };
         for f in doc["features"].as_array().into_iter().flatten() {
-            if !plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref)) {
+            // Those with a priority are only picked by what they cover, below.
+            if !plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref)) || f["properties"]["priority"].is_number() {
                 continue;
             }
             // Every run of coordinates in the geometry: a line's segments, or points.
@@ -4146,11 +2093,28 @@ fn plugin_near(
             // Points (named ends) win a tie with the line under them.
             let d = if f["geometry"]["type"] == "Point" { d - 0.5 } else { d };
             if d <= within && best.as_ref().is_none_or(|b| d < b.0) {
-                best = Some((d, (titles.get(i).cloned().unwrap_or_default(), f.clone(), along)));
+                best = Some((d, i, (titles.get(i).cloned().unwrap_or_default(), f.clone(), along)));
             }
         }
     }
-    best.map(|(_, h)| h)
+    if best.is_none() {
+        // The highest priority, then the smallest.
+        let mut first = (f64::MIN, f64::MAX);
+        for (i, doc) in docs.iter().enumerate().filter(|(i, _)| areas.get(*i) == Some(&true)) {
+            for f in doc.iter().flat_map(|d| d["features"].as_array()).flatten() {
+                let g = &f["geometry"];
+                let shown = plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref)) && time.is_none_or(|t| mapterm::plugin::in_force(f, t));
+                if shown && mapterm::areas::contains(g, at.0, at.1) {
+                    let rank = (f["properties"]["priority"].as_f64().unwrap_or(f64::MAX), mapterm::areas::extent(g));
+                    if rank.0 > first.0 || (rank.0 == first.0 && rank.1 < first.1) {
+                        first = rank;
+                        best = Some((0.0, i, (titles.get(i).cloned().unwrap_or_default(), f.clone(), None)));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, i, h)| (i, h))
 }
 
 /// A plugin feature clicked: its layer's title, the feature, and on a line, where (the
@@ -4243,7 +2207,7 @@ fn path_vertices(coords: &serde_json::Value) -> Vec<(f64, f64)> {
 
 /// Unix seconds as `2025-08-01 14:32:10 UTC`.
 fn iso_utc(t: f64) -> String {
-    let d = mapterm::gibs::day_iso(t);
+    let d = mapterm::clock::day_iso(t);
     format!("{d} {} UTC", hms(t))
 }
 
@@ -4279,6 +2243,11 @@ fn variant_color_name(variants: &[String], v: &str) -> &'static str {
     }
 }
 
+/// A feature's id as text (empty: none).
+fn feature_id(f: &serde_json::Value) -> String {
+    f["id"].as_str().map_or_else(|| f["id"].as_u64().map(|n| n.to_string()).unwrap_or_default(), str::to_string)
+}
+
 /// A feature's group: its `group` property, else its id, else its name.
 fn group_of(f: &serde_json::Value) -> String {
     let p = &f["properties"];
@@ -4297,11 +2266,17 @@ fn show_plugin(
     variants: &[Vec<String>],
     tiles: &[Option<Arc<mapterm::areas::AreaTiles>>],
     colors: &[Color],
+    areas: &[bool],
+    at: Option<f64>,
 ) -> Result<()> {
     let Some(Some(doc)) = docs.get(i) else { return Ok(()) };
     let keep = |f: &serde_json::Value| plugin_shows(f, show.get(i), variant.get(i).and_then(Option::as_ref));
-    let features: Vec<serde_json::Value> = doc["features"].as_array().into_iter().flatten().filter(|f| keep(f)).cloned().collect();
-    if let Some(Some(t)) = tiles.get(i) {
+    let now = |f: &serde_json::Value| !f["geometry"].is_null() && at.is_none_or(|t| mapterm::plugin::in_force(f, t));
+    let features: Vec<serde_json::Value> = doc["features"].as_array().into_iter().flatten().filter(|f| keep(f) && now(f)).cloned().collect();
+    if let Some(Some(t)) = tiles.get(i).filter(|_| areas.get(i) == Some(&true)) {
+        t.set(mapterm::plugin::area_shapes(&features));
+        map.put_raster_tile(&format!("plugin-{i}-tiles"), None, true);
+    } else if let Some(Some(t)) = tiles.get(i) {
         let rgb = match colors.get(i) {
             Some(Color::Rgb(r, g, b)) => (*r, *g, *b),
             _ => (0xf0, 0xab, 0xfc),
@@ -4332,6 +2307,12 @@ fn show_plugin(
         shapes.extend(by_color.into_iter().map(|(_, sh)| sh));
         t.set(shapes);
         map.put_raster_tile(&format!("plugin-{i}-tiles"), None, true);
+    }
+    let mut features = features;
+    for f in &mut features {
+        if let Some(label) = f["properties"]["label"].as_str().filter(|l| l.contains("{clock:")) {
+            f["properties"]["label"] = mapterm::plugin::clocks(label, hhmm).into();
+        }
     }
     map.set_data(&format!("plugin-{i}"), &serde_json::json!({"type": "FeatureCollection", "features": features}))
 }
@@ -4400,7 +2381,7 @@ fn spawn_view(prog: String, key: ViewKey, tx: mpsc::UnboundedSender<ViewDone>) {
             args.extend(["--from", from.as_str(), "--to", to.as_str()]);
         }
         let r = async {
-            let o = tokio::process::Command::new(&prog)
+            let o = plugin_command(&prog)
                 .args(&args)
                 .stdin(std::process::Stdio::null())
                 .kill_on_drop(true)
@@ -4524,7 +2505,7 @@ fn draw_view(
     for k in 0..=ticks {
         let t = t0 + (t1 - t0) * k as f64 / ticks as f64;
         let label = if t1 - t0 > 2.0 * 86400.0 {
-            format!("{} {}", mapterm::gibs::day(t), hms(t).get(..5).unwrap_or(""))
+            format!("{} {}", mapterm::clock::day(t), hms(t).get(..5).unwrap_or(""))
         } else {
             hms(t).get(..5).unwrap_or("").to_string()
         };
@@ -4648,83 +2629,6 @@ fn nearest_report(line: &serde_json::Value, t: f64) -> Option<(f64, f64)> {
     }
 }
 
-/// The census tract clicked, and its profiles once in (or why they aren't).
-type CensusPick = (mapterm::census::Place, Option<Result<[mapterm::census::Profile; 3], String>>);
-
-/// What the census lookups bring back.
-enum CensusEvent {
-    /// Where the click was, in census geography.
-    Place(Result<mapterm::census::Place>),
-    /// A tract's outline (its GEOID, GeoJSON geometry).
-    Outline(String, Result<serde_json::Value>),
-    /// The tract's, county's and state's profiles (the tract's GEOID).
-    Profiles(String, Result<[mapterm::census::Profile; 3]>),
-}
-
-/// The census panel: where the click was (tract, town, county, state, land area), then a
-/// table of the tract against its county and state, or why there isn't one.
-fn draw_census(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    place: &mapterm::census::Place,
-    profiles: Option<&Result<[mapterm::census::Profile; 3], String>>,
-    keyed: bool,
-) {
-    use mapterm::census::{MEASURES, show};
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let teal = TStyle::new().fg(Color::Rgb(0x2d, 0xd4, 0xbf));
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" census ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let km2 = |m2: f64| if m2 >= 1e7 { format!("{:.0} km²", m2 / 1e6) } else { format!("{:.2} km²", m2 / 1e6) };
-    let mut l = vec![Line::from(Span::styled(format!(" {}", place.tract.name), teal.add_modifier(Modifier::BOLD)))];
-    let mut where_ = Vec::new();
-    if let Some(t) = &place.town {
-        where_.push(t.name.clone());
-    }
-    where_.push(place.county.name.clone());
-    where_.push(place.state.name.clone());
-    l.push(Line::from(Span::raw(format!(" {}", where_.join(", ")))));
-    l.push(Line::from(Span::styled(format!(" {} of land · tract {}", km2(place.tract.land_m2), place.tract.geoid), dim)));
-    l.push(Line::default());
-    match profiles {
-        None if !keyed => {
-            l.push(Line::from(Span::styled(" The numbers come from the Census Bureau's API, which", dim)));
-            l.push(Line::from(Span::styled(" wants a free key:", dim)));
-            l.push(Line::from(Span::styled(format!(" {}", mapterm::census::KEY_SIGNUP), TStyle::new().fg(Color::Rgb(127, 178, 255)))));
-            l.push(Line::from(Span::styled(" then CENSUS_API_KEY or --census-key-cmd", dim)));
-        }
-        None => l.push(Line::from(Span::styled(" looking it up…", dim))),
-        Some(Err(e)) => l.push(Line::from(Span::styled(format!(" {e}"), dim))),
-        Some(Ok([tract, county, state])) => {
-            let col = 12usize;
-            l.push(Line::from(vec![
-                Span::styled(format!(" {:<19}", ""), dim),
-                Span::styled(format!("{:>col$}", "tract"), teal),
-                Span::styled(format!("{:>col$}", "county"), dim),
-                Span::styled(format!("{:>col$}", "state"), dim),
-            ]));
-            for (i, (label, kind, ..)) in MEASURES.iter().enumerate() {
-                let v = |p: &mapterm::census::Profile| show(*kind, p.values.get(i).copied().flatten());
-                l.push(Line::from(vec![
-                    Span::styled(format!(" {label:<19}"), dim),
-                    Span::styled(format!("{:>col$}", v(tract)), TStyle::new().add_modifier(Modifier::BOLD)),
-                    Span::raw(format!("{:>col$}", v(county))),
-                    Span::raw(format!("{:>col$}", v(state))),
-                ]));
-            }
-            l.push(Line::default());
-            l.push(Line::from(Span::styled(format!(" ACS 5-year estimates, {}–{}", tract.year - 4, tract.year), dim)));
-        }
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(format!(" {} · esc close", mapterm::census::CREDIT), dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
 /// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
 struct PluginInfo {
     title: String,
@@ -4738,10 +2642,37 @@ struct PluginInfo {
     one_at_a_time: bool,
     attribution: String,
     refresh_secs: u64,
+    /// It answers `serve`: it stays running and sends what changes.
+    serve: bool,
+    /// How the shown layer is drawn (MapLibre style layers); empty: as any data.
+    style: Vec<serde_json::Value>,
+    /// The basemap it's best over: `aviation`, `weather` or `roads`.
+    basemap: Option<String>,
+    /// The shown layer's polygons are shaded areas (smooth images where the terminal can).
+    areas: bool,
+    /// It's mostly lines (roads): drawn over areas, under what moves.
+    lines: bool,
+    /// The keys it can use, by the environment variables it reads them from.
+    keys: Vec<String>,
+    /// The shown layer's features are in force from a time to a time.
+    timed: bool,
+    /// It takes clicks on any spot.
+    clicks: bool,
+    /// The shown layer has things that move, and draws them as dots where it can.
+    moving: bool,
+    dots: bool,
+    /// It asks where you are.
+    location: bool,
+    /// The settings it reads, by their environment variables.
+    settings: Vec<String>,
+    /// Settled facts, not live data to be warned about.
+    reference: bool,
+    /// Its layers, when they're looks to step through (C), and the one shown.
+    steps: Vec<(String, String)>,
+    step: usize,
 }
 
 impl PluginInfo {
-    /// From what `--describe` prints.
     /// From what `--describe` prints; `layer`: the one shown (None: its first).
     fn parse(body: &[u8], layer: Option<&str>) -> Result<PluginInfo> {
         let v: serde_json::Value = serde_json::from_slice(body).context("its --describe isn't JSON")?;
@@ -4763,8 +2694,51 @@ impl PluginInfo {
             title: v["title"].as_str().or(v["name"].as_str()).context("its --describe has no title")?.to_string(),
             attribution: v["attribution"].as_str().unwrap_or("").to_string(),
             refresh_secs: v["refresh_secs"].as_u64().unwrap_or(300),
+            serve: v["serve"] == true,
+            areas: shown.is_some_and(|l| l["areas"] == true),
+            lines: shown.is_some_and(|l| l["geometry"] == "LineString"),
+            keys: v["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect(),
+            timed: shown.is_some_and(|l| l["timed"] == true),
+            clicks: v["clicks"] == true,
+            moving: shown.is_some_and(|l| l["moving"] == true),
+            dots: shown.is_some_and(|l| l["dots"] == true),
+            location: v["location"] == true,
+            settings: v["settings"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect(),
+            reference: v["reference"] == true,
+            // Its looks, or its layers where those are.
+            steps: v["looks"]
+                .as_array()
+                .or((v["steps"] == true).then_some(&layers))
+                .into_iter()
+                .flatten()
+                .filter_map(|l| Some((l["name"].as_str()?.to_string(), l["title"].as_str().unwrap_or("").to_string())))
+                .collect(),
+            step: layer.and_then(|n| layers.iter().position(|l| l["name"] == n)).unwrap_or(0),
+            basemap: v["basemap"].as_str().filter(|b| ["aviation", "weather", "roads"].contains(b)).map(str::to_string),
+            style: shown.and_then(|l| l["style"].as_array()).cloned().unwrap_or_default(),
         })
     }
+}
+
+/// The basemap the first of `plugins` with one asks for (`basemap` in its --describe:
+/// `aviation`, `weather` or `roads`). Asked before the map is made, so not for long.
+async fn plugin_basemap(plugins: &[String]) -> Option<String> {
+    for spec in plugins {
+        let (name, layer) = spec.split_once(':').map_or((spec.as_str(), None), |(n, l)| (n, Some(l)));
+        let Ok(prog) = plugin_program(name) else { continue };
+        let asked = tokio::time::timeout(Duration::from_secs(2), run_plugin(&prog, &["--describe"], &[], 0)).await;
+        if let Some(b) = asked.ok().and_then(Result::ok).and_then(|b| PluginInfo::parse(&b, layer).ok()).and_then(|i| i.basemap) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+/// The plugins `installed`, each with whether it's among the programs running (`progs`: names
+/// or paths).
+fn plugins_running(installed: &[String], progs: &[String]) -> Vec<(String, bool)> {
+    let running: Vec<&str> = progs.iter().filter_map(|p| std::path::Path::new(p).file_stem()?.to_str()?.strip_prefix("mapterm-")).collect();
+    installed.iter().map(|n| (n.clone(), running.contains(&n.as_str()))).collect()
 }
 
 /// The program for plugin `name`: `mapterm-NAME` on the PATH, or `name` itself when it's a
@@ -4773,21 +2747,30 @@ fn plugin_program(name: &str) -> Result<String> {
     if name.contains('/') {
         return Ok(name.to_string());
     }
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if !mapterm::plugin::valid_name(name) {
         bail!("--plugin {name:?}: a plugin's name is letters, digits and dashes (mapterm-NAME on the PATH), or a path");
     }
     Ok(format!("mapterm-{name}"))
 }
 
+/// Plugin program `prog`, told to use the proxy mapterm does (`--proxy` covers everything).
+fn plugin_command(prog: &str) -> tokio::process::Command {
+    let mut c = tokio::process::Command::new(prog);
+    if let Some(p) = mapterm::proxy::get() {
+        c.envs(p.env());
+    }
+    c
+}
+
 /// Run plugin program `prog` with `args` and return what it prints (its stderr to the log).
-async fn run_plugin(prog: &str, args: &[&str], i: usize) -> Result<Vec<u8>> {
-    let out = tokio::process::Command::new(prog)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("running {prog}"))?;
+async fn run_plugin(prog: &str, args: &[&str], keys: &[(String, String)], i: usize) -> Result<Vec<u8>> {
+    let out =
+        plugin_command(prog).args(args).envs(keys.iter().map(|(k, v)| (k, v))).stdin(std::process::Stdio::null()).kill_on_drop(true).output().await.map_err(
+            |e| match e.kind() {
+                std::io::ErrorKind::NotFound => anyhow::anyhow!("{prog} isn't installed (not on the PATH)"),
+                _ => anyhow::Error::new(e).context(format!("running {prog}")),
+            },
+        )?;
     for l in String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.trim().is_empty()) {
         dlog(|| format!("plugin {}: {l}", i + 1));
     }
@@ -4801,7 +2784,17 @@ async fn run_plugin(prog: &str, args: &[&str], i: usize) -> Result<Vec<u8>> {
 /// --plugin: ask plugin `name` what it is, then print its layer (`layer`, else its first)
 /// every refresh interval it gives (at least 15 s) and send each as plugin `i`'s data. The
 /// plugin keeps its own cache and decides when to ask its source again.
-fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::UnboundedSender<PluginEvent>) {
+///
+/// One that answers `serve` stays running instead, and is told what `rx` brings.
+fn spawn_plugin(
+    i: usize,
+    name: String,
+    layer: Option<String>,
+    key_cmds: Vec<(String, String)>,
+    sets: Vec<(String, String)>,
+    tx: mpsc::UnboundedSender<PluginEvent>,
+    mut rx: mpsc::UnboundedReceiver<ToPlugin>,
+) {
     tokio::spawn(async move {
         let prog = match plugin_program(&name) {
             Ok(p) => p,
@@ -4810,7 +2803,7 @@ fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::Unbound
                 return;
             }
         };
-        let info = match run_plugin(&prog, &["--describe"], i).await.and_then(|b| PluginInfo::parse(&b, layer.as_deref())) {
+        let info = match run_plugin(&prog, &["--describe"], &[], i).await.and_then(|b| PluginInfo::parse(&b, layer.as_deref())) {
             Ok(info) => info,
             Err(e) => {
                 let _ = tx.send(PluginEvent::Failed(i, e));
@@ -4818,6 +2811,19 @@ fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::Unbound
             }
         };
         let every = Duration::from_secs(info.refresh_secs.max(15));
+        let serve = info.serve;
+        // The keys it asks for that you've given a command for: only this plugin gets them.
+        let mut keys: Vec<(String, String)> = sets.into_iter().filter(|(var, _)| info.settings.contains(var)).collect();
+        for (var, cmd) in key_cmds.into_iter().filter(|(var, _)| info.keys.contains(var)) {
+            let got = tokio::task::spawn_blocking(move || mapterm::raster::find_key(Some(&cmd), &[])).await;
+            match got.map_err(anyhow::Error::new).and_then(|k| k) {
+                Ok(Some(k)) => keys.push((var, k)),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = tx.send(PluginEvent::Failed(i, e.context(var)));
+                }
+            }
+        }
         if tx.send(PluginEvent::Info(i, info)).is_err() {
             return;
         }
@@ -4825,8 +2831,25 @@ fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::Unbound
             Some(l) => vec!["--layer", l.as_str()],
             None => Vec::new(),
         };
+        if serve {
+            // Started again if it stops, waiting longer each time it does so quickly.
+            let mut wait = Duration::from_secs(2);
+            loop {
+                let began = Instant::now();
+                match serve_plugin(&prog, &args, &keys, i, &tx, &mut rx).await {
+                    Ok(()) => return,
+                    Err(e) => {
+                        if tx.send(PluginEvent::Failed(i, e)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                wait = if began.elapsed() > Duration::from_secs(60) { Duration::from_secs(2) } else { (wait * 2).min(Duration::from_secs(300)) };
+                tokio::time::sleep(wait).await;
+            }
+        }
         loop {
-            let r = run_plugin(&prog, &args, i).await.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).context("it didn't print GeoJSON"));
+            let r = run_plugin(&prog, &args, &keys, i).await.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).context("it didn't print GeoJSON"));
             let ev = match r {
                 Ok(doc) => PluginEvent::Data(i, doc),
                 Err(e) => PluginEvent::Failed(i, e),
@@ -4839,99 +2862,229 @@ fn spawn_plugin(i: usize, name: String, layer: Option<String>, tx: mpsc::Unbound
     });
 }
 
+/// Run `prog serve` and pass messages both ways until the viewer quits (Ok) or the plugin
+/// stops (Err).
+async fn serve_plugin(
+    prog: &str,
+    args: &[&str],
+    keys: &[(String, String)],
+    i: usize,
+    tx: &mpsc::UnboundedSender<PluginEvent>,
+    rx: &mut mpsc::UnboundedReceiver<ToPlugin>,
+) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut child = plugin_command(prog)
+        .arg("serve")
+        .args(args)
+        .envs(keys.iter().map(|(k, v)| (k, v)))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("running {prog} serve"))?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let mut out = BufReader::new(child.stdout.take().context("no stdout")?).lines();
+    let mut err = BufReader::new(child.stderr.take().context("no stderr")?).lines();
+    tokio::spawn(async move {
+        while let Ok(Some(l)) = err.next_line().await {
+            dlog(|| format!("plugin {}: {l}", i + 1));
+        }
+    });
+    // A fresh process has to be told where the map is and what's selected again.
+    if tx.send(PluginEvent::Started(i)).is_err() {
+        return Ok(());
+    }
+    loop {
+        tokio::select! {
+            line = out.next_line() => {
+                let Some(line) = line.with_context(|| format!("reading {prog}"))? else {
+                    bail!("{prog} serve stopped: {}", child.wait().await?);
+                };
+                match mapterm::plugin::FromPlugin::parse(&line) {
+                    Ok(Some(msg)) => if tx.send(PluginEvent::Said(i, msg)).is_err() {
+                        return Ok(());
+                    },
+                    Ok(None) => {}
+                    Err(e) => dlog(|| format!("plugin {}: {e:#}", i + 1)),
+                }
+            }
+            msg = rx.recv() => {
+                let Some(msg) = msg else { return Ok(()) };
+                // If this fails it has stopped, which its stdout says too.
+                let _ = stdin.write_all(msg.line().as_bytes()).await;
+            }
+        }
+    }
+}
+
+/// The features of plugins' layers that say their road is closed (`road_closed`).
+fn closed_roads(docs: &[Option<serde_json::Value>]) -> impl Iterator<Item = &serde_json::Value> {
+    docs.iter().flatten().filter_map(|d| d["features"].as_array()).flatten().filter(|f| f["properties"]["road_closed"] == true)
+}
+
+/// What tells a plugin of the feature picked (`id`), or of the spot when it's one.
+fn picked_message(id: &str, spot: Option<&(String, f64, f64)>, width: usize) -> ToPlugin {
+    match spot.filter(|s| s.0 == id) {
+        Some((_, lon, lat)) => ToPlugin::Click(id.to_string(), *lon, *lat, width),
+        None => ToPlugin::Select(Some(id.to_string()), width),
+    }
+}
+
+/// How many characters a plugin's panel has a line, on a map `width` wide: the panel's 52 (at
+/// most half the map) without its border and margins.
+fn plugin_panel_width(width: u16) -> usize {
+    52.min(width / 2).saturating_sub(3) as usize
+}
+
+/// The panel a plugin sent for the feature selected.
+///
+/// `follow`: whether the map follows it (None: it doesn't move). Returns the rows that go
+/// somewhere when clicked, and where its picture goes: `picture` is that one's size once it's
+/// loaded (None: this terminal shows none).
+fn draw_plugin_panel(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    p: &mapterm::plugin::Panel,
+    follow: Option<bool>,
+    picture: Option<Option<(u32, u32)>>,
+    cell_px: (f64, f64),
+) -> (Vec<StationRow>, Rect) {
+    use ratatui::widgets::{Borders, Wrap};
+    let dim = TStyle::new().fg(Color::DarkGray);
+    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(format!(" {} ", p.title));
+    let inner = block.inner(area);
+    f.render_widget(ratatui::widgets::Clear, area);
+    f.render_widget(block, area);
+    // The picture over the text, in a box as wide as the panel and as high as a 4:3 one is
+    // there (at most half the panel), the same whatever its shape, so the text never moves;
+    // it fits inside, its shape kept, centered.
+    let mut image = Rect::default();
+    let mut inner = inner;
+    let mut notes = Vec::new();
+    match picture.filter(|_| p.image.is_some()) {
+        Some(size) => {
+            let width = inner.width.saturating_sub(1);
+            let rows = ((width as f64 * cell_px.0 * 0.75) / cell_px.1).round().clamp(3.0, (inner.height / 2).max(3) as f64) as u16;
+            let boxed = Rect { width, height: rows.min(inner.height), ..inner };
+            match size {
+                Some((w, h)) if w > 0 && h > 0 && boxed.width > 0 && boxed.height > 0 => {
+                    let (bw, bh) = (boxed.width as f64 * cell_px.0, boxed.height as f64 * cell_px.1);
+                    let scale = (bw / w as f64).min(bh / h as f64);
+                    let cols = ((w as f64 * scale / cell_px.0).round() as u16).clamp(1, boxed.width);
+                    let rws = ((h as f64 * scale / cell_px.1).round() as u16).clamp(1, boxed.height);
+                    image = Rect { x: boxed.x + (boxed.width - cols) / 2, y: boxed.y + (boxed.height - rws) / 2, width: cols, height: rws };
+                }
+                _ => f.render_widget(Span::styled(" loading the picture…", dim), Rect { height: 1.min(boxed.height), ..boxed }),
+            }
+            inner = Rect { y: inner.y + boxed.height, height: inner.height - boxed.height, ..inner };
+        }
+        None if p.image.is_some() => notes.push(Line::from(Span::styled(" (this terminal doesn't show pictures)", dim))),
+        None => {}
+    }
+    // The names' column: as wide as the longest.
+    let col = p.lines.iter().filter_map(|t| t.key.as_ref()).map(|k| k.chars().count() + 1).max().unwrap_or(0).clamp(9, 20);
+    let mut l: Vec<Line> = p
+        .lines
+        .iter()
+        .map(|t| {
+            let mut spans = vec![Span::raw(" ")];
+            if let Some(k) = &t.key {
+                spans.push(Span::styled(format!("{k:<col$}"), dim));
+            }
+            if let Some(at) = t.time {
+                spans.push(Span::raw(match t.until {
+                    Some(end) => format!("{} to {}", day_hhmm(at), day_hhmm(end)),
+                    None => format!("{} · {}", day_hhmm(at), ago(unix_now() - at)),
+                }));
+                if !t.text.is_empty() {
+                    spans.push(Span::raw(" · "));
+                }
+            }
+            let piece = |t: &mapterm::plugin::TextLine| Span::styled(mapterm::plugin::clocks(&t.text, hhmm).into_owned(), text_style(t));
+            spans.push(piece(t));
+            spans.extend(t.more.iter().map(piece));
+            Line::from(spans)
+        })
+        .collect();
+    // Lines before a row wrap by their width.
+    let w = inner.width.max(1) as usize;
+    let mut footer: Vec<String> = p.keys.iter().filter(|k| !k.1.is_empty() && k.0 != "esc").map(|(k, does)| format!("{k} {does}")).collect();
+    footer.extend(follow.map(|on| if on { "f stop following".into() } else { "f follow".into() }));
+    let back = p.keys.iter().find(|k| k.0 == "esc" && !k.1.is_empty()).map_or("close", |k| k.1.as_str());
+    footer.push(format!("esc {back}"));
+    let footer = format!(" {}", footer.join(" · "));
+    l.extend(notes);
+    // It stays in view under a panel too long to fit.
+    let tall: usize = l.iter().map(|l| l.width().div_ceil(w).max(1)).sum();
+    let below = if tall < inner.height as usize { tall as u16 } else { inner.height.saturating_sub(1) };
+    let (inner, foot) = (Rect { height: below, ..inner }, Rect { y: inner.y + below, height: inner.height.min(1), ..inner });
+    f.render_widget(Span::styled(footer, dim), foot);
+    let mut y = inner.y as usize;
+    let mut rows = Vec::new();
+    for (t, line) in p.lines.iter().zip(&l) {
+        if let Some((lon, lat)) = t.go.filter(|_| y < inner.bottom() as usize) {
+            rows.push(StationRow { row: y as u16, lon, lat, callsign: t.text.clone() });
+        }
+        y += line.width().div_ceil(w).max(1);
+    }
+    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
+    (rows, image)
+}
+
+/// The JPEG or PNG at `path`, as RGBA.
+fn read_picture(path: &str) -> Result<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(&std::fs::read(path).context("the panel's picture")?).context("the panel's picture")?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((w, h, img.into_raw()))
+}
+
+/// The style of a plugin's line of text.
+fn text_style(t: &mapterm::plugin::TextLine) -> TStyle {
+    let mut st = TStyle::new();
+    if let Some(c) = t.color.or(t.dim.then_some(Color::DarkGray)) {
+        st = st.fg(c);
+    }
+    if t.bold { st.add_modifier(ratatui::style::Modifier::BOLD) } else { st }
+}
+
+/// "12 min ago", "3.4 h ago", "2.1 days ago" (or "in 12 min").
+fn ago(secs: f64) -> String {
+    let s = secs.abs();
+    let t = if s < 3600.0 {
+        format!("{:.0} min", s / 60.0)
+    } else if s < 86400.0 {
+        format!("{:.1} h", s / 3600.0)
+    } else {
+        format!("{:.1} days", s / 86400.0)
+    };
+    if secs < 0.0 { format!("in {t}") } else { format!("{t} ago") }
+}
+
+/// A plugin's layers to step through (name, title), the one shown and the one it started with.
+type Steps = (Vec<(String, String)>, usize, usize);
+
 /// What a plugin's task reports.
 enum PluginEvent {
+    /// Its `serve` process is up (again).
+    Started(usize),
+    /// Something it said, serving.
+    Said(usize, mapterm::plugin::FromPlugin),
     Info(usize, PluginInfo),
     Data(usize, serde_json::Value),
     Failed(usize, anyhow::Error),
 }
 
-/// --radar: RainViewer's scan list every 5 minutes (10 after a failure).
-fn spawn_radar(rvtx: mpsc::UnboundedSender<Result<mapterm::rainviewer::Scans>>) {
-    tokio::spawn(async move {
-        loop {
-            let r = mapterm::rainviewer::frames().await;
-            let wait = if r.is_ok() { 300 } else { 600 };
-            if rvtx.send(r).is_err() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(wait)).await;
-        }
-    });
-}
-
-/// --outages: each state's outlines once and counts every 5 minutes.
-fn spawn_outages(outx: mpsc::UnboundedSender<OutageMsg>) {
-    tokio::spawn(async move {
-        use mapterm::outages::{FEEDS, Level, counts, outlines};
-        let mut tags: std::collections::HashMap<(usize, Level), Option<String>> = std::collections::HashMap::new();
-        let mut have: std::collections::HashSet<(usize, Level)> = std::collections::HashSet::new();
-        loop {
-            let mut failed = false;
-            // Every state's counties first, as they're shown first, then the finer areas.
-            for level in [Level::County, Level::Local] {
-                for (i, feed) in FEEDS.iter().enumerate().filter(|(_, f)| f.layer(level).is_some()) {
-                    if !have.contains(&(i, level)) {
-                        let m = match outlines(feed, level).await {
-                            Ok(o) => {
-                                have.insert((i, level));
-                                OutageMsg::Outlines(i, level, o)
-                            }
-                            Err(e) => {
-                                failed = true;
-                                OutageMsg::Error(format!("{e:#}"))
-                            }
-                        };
-                        if outx.send(m).is_err() {
-                            return;
-                        }
-                    }
-                    let tag = tags.get(&(i, level)).cloned().flatten();
-                    let m = match counts(feed, level, tag.as_deref()).await {
-                        Ok(Some((areas, t))) => {
-                            tags.insert((i, level), t);
-                            Some(OutageMsg::Counts(i, level, areas))
-                        }
-                        Ok(None) => None,
-                        Err(e) => {
-                            failed = true;
-                            Some(OutageMsg::Error(format!("{e:#}")))
-                        }
-                    };
-                    if let Some(m) = m
-                        && outx.send(m).is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(if failed { 900 } else { 300 })).await;
-        }
-    });
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut a = args()?;
-    // Live or hazard data on the map: the disclaimer shows with the credits.
-    let live_data = a.adsb.is_some()
-        || a.ais
-        || a.sats.is_some()
-        || a.sondes
-        || a.nasa.is_some()
-        || a.radar
-        || a.alerts
-        || a.outages
-        || a.quakes.is_some()
-        || a.fires
-        || a.floods
-        || a.tfrs
-        || a.traffic
-        || a.closures;
-    // Road closures over rendered roads: Esri's Dark Gray Canvas underneath (quiet greys,
+    // The basemap a plugin is best over, where nothing else says.
+    let asked = if a.style.is_none() && a.source.is_none() && !a.light { plugin_basemap(&a.plugins).await } else { None };
+    let suits = |b: &str| asked.as_deref() == Some(b);
+    // Road closures and the like (a plugin that says so) over rendered roads: Esri's Dark Gray Canvas underneath (quiet greys,
     // made for overlays, no labels of its own), with mapterm's road and place names on top;
     // unless another map was asked for.
-    let closures_raster = (a.closures || a.traffic) && a.raster.is_none() && a.source.is_none() && a.style.is_none() && !a.light;
+    let closures_raster = suits("roads") && a.raster.is_none() && a.source.is_none() && a.style.is_none() && !a.light;
     if closures_raster {
         a.raster = Some("esri-dark".into());
     }
@@ -5021,11 +3174,11 @@ async fn main() -> Result<()> {
         let schema = detect_schema(&src, &cam).await;
         // Watching weather over the default basemap: the weather style; aircraft, ships or
         // satellites alone, the aviation style; unless --light.
-        if (a.radar || a.alerts || a.outages || a.fires || a.floods) && a.source.is_none() && !a.light {
+        if suits("weather") && a.source.is_none() && !a.light {
             map = Map::weather(src, schema)?;
-        } else if a.closures && a.source.is_none() && !a.light {
+        } else if suits("roads") && a.source.is_none() && !a.light {
             map = Map::roads(src, schema)?;
-        } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.quakes.is_some() || a.tfrs) && a.source.is_none() && !a.light {
+        } else if suits("aviation") && a.source.is_none() && !a.light {
             map = Map::aviation(src, schema)?;
         } else {
             map = Map::terminal(src, schema, !a.light)?;
@@ -5043,11 +3196,11 @@ async fn main() -> Result<()> {
     let builtin_source = a.source.clone().unwrap_or_else(|| OPENFREEMAP.to_string());
     let mut styles: Vec<String> = a.style.iter().cloned().collect();
     let default_dark = a.style.is_none() && a.source.is_none() && !a.light;
-    if (a.radar || a.alerts || a.outages || a.fires || a.floods) && default_dark {
+    if suits("weather") && default_dark {
         styles.push(WEATHER.to_string());
-    } else if a.closures && default_dark {
+    } else if suits("roads") && default_dark {
         styles.push(ROADS.to_string());
-    } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.quakes.is_some() || a.tfrs) && default_dark {
+    } else if suits("aviation") && default_dark {
         styles.push(AVIATION.to_string());
     }
     for s in [BUILTIN, AVIATION, WEATHER, ROADS].into_iter().chain(stylejson::OPENFREEMAP_STYLES) {
@@ -5196,118 +3349,6 @@ async fn main() -> Result<()> {
         }
         legend.push((id, color));
     }
-    // Power outages (--outages): under the alerts.
-    let outage_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
-    let add_outages = |map: &mut Map, before: Option<&str>| -> Result<()> {
-        let credit = mapterm::outages::credit();
-        let tiles = match mapterm::kitty::supported() {
-            true => Some((OUTAGE_TILES, MapSource::raster(mapterm::areas::tile_source(outage_tiles.clone(), "outages", &credit)?), &OUTAGE_LAYERS[..])),
-            false => None,
-        };
-        add_areas(map, OUTAGES, &credit, mapterm::outages::layers(OUTAGES)?, tiles, before)
-    };
-    if a.outages {
-        add_outages(&mut map, None)?;
-    }
-    // Flight restrictions (--tfrs): over the outages and fires, under the alerts.
-    let tfr_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
-    let add_tfrs = |map: &mut Map, before: Option<&str>| -> Result<()> {
-        let tiles = match mapterm::kitty::supported() {
-            true => Some((TFR_TILES, MapSource::raster(mapterm::areas::tile_source(tfr_tiles.clone(), "tfrs", mapterm::tfrs::CREDIT)?), &TFR_LAYERS[..])),
-            false => None,
-        };
-        add_areas(map, TFRS, mapterm::tfrs::CREDIT, mapterm::tfrs::layers(TFRS)?, tiles, before)
-    };
-    if a.tfrs {
-        add_tfrs(&mut map, None)?;
-    }
-    // Wildfire perimeters (--fires): over the outages, under the alerts.
-    let fire_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
-    let add_fire_areas = |map: &mut Map, before: Option<&str>| -> Result<()> {
-        let tiles = match mapterm::kitty::supported() {
-            true => Some((FIRE_TILES, MapSource::raster(mapterm::areas::tile_source(fire_tiles.clone(), "fires", mapterm::fires::CREDIT)?), &FIRE_LAYERS[..])),
-            false => None,
-        };
-        add_areas(map, FIRE_AREAS, mapterm::fires::CREDIT, mapterm::fires::perimeter_layers(FIRE_AREAS)?, tiles, before)
-    };
-    if a.fires {
-        add_fire_areas(&mut map, None)?;
-    }
-    // Weather alerts (--alerts): under everything that moves.
-    let alert_tiles = std::sync::Arc::new(mapterm::nws::AlertTiles::default());
-    // Where the terminal shows images, the areas are tiles drawn here, moved like imagery;
-    // the braille layers stay for clicking (the lookup covers hidden layers).
-    let add_alerts = |map: &mut Map, before: Option<&str>| -> Result<()> {
-        let tiles = match mapterm::kitty::supported() {
-            true => Some((ALERT_TILES, MapSource::raster(mapterm::nws::tile_source(alert_tiles.clone())?), &ALERT_LAYERS[..])),
-            false => None,
-        };
-        add_areas(map, ALERTS, mapterm::nws::CREDIT, mapterm::nws::layers(ALERTS)?, tiles, before)
-    };
-    if a.alerts {
-        add_alerts(&mut map, None)?;
-    }
-    // Live aircraft (--adsb): a GeoJSON source the loop refills, over your layers.
-    let mut adsb_feed = a.adsb.as_deref().map(mapterm::adsb::Feed::named).transpose()?;
-    // adsb.lol's key, only ever sent to adsb.lol.
-    if let Some(feed) = adsb_feed.as_mut().filter(|f| f.name == "adsb.lol") {
-        feed.key = mapterm::raster::find_key(a.adsb_key_cmd.as_deref(), &["ADSB_LOL_KEY"])?;
-    }
-    // How often to ask (slowed further by the feed's quota), and how far in the past to draw:
-    // a poll interval and a second, so frames fall between two real fixes.
-    let mut adsb_every = adsb_feed.as_ref().map_or(Duration::from_secs(10), mapterm::adsb::Feed::every);
-    let mut adsb_delay = adsb_every.as_secs_f64() + 1.0;
-    if let Some(feed) = &adsb_feed {
-        add_aircraft(&mut map, feed, None)?;
-    }
-    // Live ships (--ais), under the aircraft.
-    let mut ais_key = if a.ais {
-        let key = mapterm::raster::find_key(a.ais_key_cmd.as_deref(), &["AISSTREAM_API_KEY"])?;
-        Some(key.context("--ais needs a free aisstream.io API key: sign up at https://aisstream.io, then set AISSTREAM_API_KEY or --ais-key-cmd")?)
-    } else {
-        None
-    };
-    if ais_key.is_some() {
-        let above = map.layer_ids().into_iter().find(|id| *id == TRAILS).map(str::to_string);
-        add_points(&mut map, SHIPS, "aisstream.io", mapterm::ais::layer(SHIPS, SHIPS), above.as_deref())?;
-    }
-    // Live weather balloons (--sondes), between the ships and the aircraft.
-    if a.nasa.is_some() {
-        let above = map.layer_ids().into_iter().find(|id| *id == TRAILS || *id == AIRCRAFT).map(str::to_string);
-        add_nasa(&mut map, above.as_deref())?;
-    }
-    if a.towers {
-        let above = under(&map, MOVING);
-        add_points(&mut map, TOWERS, mapterm::towers::CREDIT, mapterm::towers::layer(TOWERS, TOWERS), above.as_deref())?;
-    }
-    // The lines from a selected balloon to the stations hearing it, as image tiles.
-    let link_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
-    if a.sondes {
-        let above = map.layer_ids().into_iter().find(|id| *id == TRAILS || *id == AIRCRAFT).map(str::to_string);
-        add_balloons(&mut map, &link_tiles, above.as_deref())?;
-    }
-    // Earthquakes (--quakes): under everything that moves.
-    if a.quakes.is_some() {
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        add_points(&mut map, QUAKES, mapterm::quakes::CREDIT, mapterm::quakes::layer(QUAKES, QUAKES), above.as_deref())?;
-    }
-    // Traffic speeds (--traffic): over the closures and the route, under what moves.
-    let add_traffic = |map: &mut Map| -> Result<()> {
-        let empty = serde_json::json!({"type": "FeatureCollection", "features": []});
-        map.add_source(TRAFFIC, MapSource::geojson(&empty)?)?;
-        map.set_attribution(TRAFFIC, mapterm::traffic::CREDIT)?;
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        map.add_layers(vec![mapterm::traffic::layer(TRAFFIC, TRAFFIC)], above.as_deref())?;
-        Ok(())
-    };
-    // Road closures (--closures): under the live layers.
-    let closure_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
-    // Where the terminal shows images, the lines are tiles drawn here, smooth and as wide as a
-    // road; the braille lines stay for clicking (the lookup covers hidden layers).
-    if a.closures {
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        add_closures(&mut map, &closure_tiles, None, above.as_deref())?;
-    }
     // A route (--route, or d after a search): over the closures, under the live layers.
     let route_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
     {
@@ -5319,28 +3360,10 @@ async fn main() -> Result<()> {
         }
         let line =
             serde_json::json!({"id": format!("{ROUTE}-line"), "type": "line", "source": ROUTE, "paint": {"line-color": ["get", "color"], "line-width": 3}});
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        map.add_layers(vec![mapterm::StyleLayer::from_json(&line)?.0], above.as_deref())?;
+        map.add_layers(vec![mapterm::StyleLayer::from_json(&line)?.0], None)?;
         if mapterm::kitty::supported() {
             map.set_visibility(&format!("{ROUTE}-line"), false)?;
         }
-    }
-    if a.traffic {
-        add_traffic(&mut map)?;
-    }
-    // River gauges (--floods), with the quakes.
-    if a.floods {
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        add_points(&mut map, GAUGES, mapterm::floods::CREDIT, mapterm::floods::layer(GAUGES, GAUGES), above.as_deref())?;
-    }
-    // Wildfire incidents (--fires), with the quakes.
-    if a.fires {
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        add_points(&mut map, FIRES, mapterm::fires::CREDIT, mapterm::fires::layer(FIRES, FIRES), above.as_deref())?;
-    }
-    // Satellites (--sats), over everything else that moves.
-    if a.sats.is_some() {
-        add_points(&mut map, SATS, "CelesTrak", mapterm::satellites::layer(SATS, SATS), None)?;
     }
     // Highlights, the crosshair and the clicked spot, on top of everything.
     map.add_custom_layer(OVERLAYS, Markers::default(), None)?;
@@ -5365,18 +3388,6 @@ async fn main() -> Result<()> {
 
     if let Some((w, h)) = a.snapshot {
         let area = Rect::new(0, 0, w, h);
-        if let Some(feed) = &adsb_feed {
-            let (lon, lat, nm) = view_circle(&cam, area);
-            match mapterm::adsb::fetch(feed, lon, lat, nm).await {
-                Ok(answer) => {
-                    let mut tracks = mapterm::adsb::Tracks::default();
-                    let now = unix_now();
-                    tracks.update(answer.aircraft, now);
-                    map.set_data(AIRCRAFT, &tracks.points(now))?;
-                }
-                Err(e) => eprintln!("{e:#}"),
-            }
-        }
         // An image export fetches imagery at image resolution, not one color per cell.
         if a.format == "png" {
             map.raster_mode = RasterMode::Kitty { cell_px: (PNG_CELL.0 as f64, PNG_CELL.1 as f64) };
@@ -5479,7 +3490,7 @@ async fn main() -> Result<()> {
     // Raster drawing: real images with kitty graphics, else cell background colors.
     let has_raster = map.sources().any(|(_, s)| matches!(s, MapSource::Raster(_)));
     // Imagery picked later (b) turns it on then.
-    let mut kitty = (has_raster || a.radar || a.sky.is_some() || a.scenes.is_some()) && mapterm::kitty::supported();
+    let mut kitty = has_raster && mapterm::kitty::supported();
     // Experimental pixel mode: fills and lines as an image, labels as text (MAPTERM_PIXELS=1).
     let pixels_on = std::env::var("MAPTERM_PIXELS").is_ok_and(|v| !v.is_empty() && v != "0") && mapterm::kitty::supported();
     // Tile images placed last frame, to take down the ones that left the view.
@@ -5516,14 +3527,11 @@ async fn main() -> Result<()> {
     let mut term = ratatui::init();
     // Images through shared memory when the terminal (or herdr) says it reads them, else
     // inline. It asks the terminal, so it runs in raw mode, before the input thread starts.
-    // --adsb trails as an image under the text where the terminal shows images: braille lines
-    // re-snap to their dot grid as they grow, which shimmers.
-    let mut trails_kitty = (adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.sondes) && mapterm::kitty::supported();
-    if trails_kitty {
-        let _ = map.set_visibility(TRAILS, false);
-    }
+    // Things' trails are an image under the text where the terminal shows images: braille lines
+    // re-snap to their dot grid as they grow, which shimmers. (On once a plugin has any.)
+    let mut trails_kitty = false;
     // Asked wherever images can show, for imagery the base map switcher may add later.
-    let shm = (mapterm::kitty::supported() || pixels_on || trails_kitty) && mapterm::kitty::shm_supported();
+    let shm = (mapterm::kitty::supported() || pixels_on) && mapterm::kitty::shm_supported();
     dlog(|| format!("kitty medium: {}", if shm { "shared memory" } else { "inline" }));
     kstate.shm = kitty && shm;
     let pixels_shm = shm;
@@ -5580,7 +3588,7 @@ async fn main() -> Result<()> {
     let mut panel_area = Rect::default();
     let mut last_panel = Rect::default();
     let mut last_switcher = Rect::default();
-    // The timeline (with --radar or --alerts): where it was drawn, the span it shows, and
+    // The timeline (with a plugin's pictures or timed features): where it was drawn, the span it shows, and
     // whether the user moved that span (then it no longer follows the data).
     let mut timeline_area = Rect::default();
     let mut timeline = mapterm::timeline::Timeline::new(unix_now() - 7200.0, unix_now() + 900.0);
@@ -5624,7 +3632,7 @@ async fn main() -> Result<()> {
     if let Some((from, to)) = a.route.clone() {
         let (tx, geo, cmd, mode, server) = (routetx.clone(), geocoder.clone(), a.location_cmd.clone(), a.route_mode, router.clone());
         route_asking = true;
-        route_avoid_pending = a.closures;
+        route_avoid_pending = !a.plugins.is_empty();
         tokio::spawn(async move {
             let r = async {
                 let f = route_end(&from, &geo, cmd.clone()).await?;
@@ -5635,14 +3643,6 @@ async fn main() -> Result<()> {
             .await;
             let _ = tx.send(r);
         });
-    }
-    // --traffic: CHART's speed sensors each minute, and each route's time with them.
-    let mut sensors: Vec<mapterm::traffic::Sensor> = Vec::new();
-    let mut sensors_new = false;
-    let mut route_traffic: Vec<Option<mapterm::traffic::Estimate>> = Vec::new();
-    let (traffictx, mut trafficrx) = mpsc::unbounded_channel::<Result<Vec<mapterm::traffic::Sensor>>>();
-    if a.traffic {
-        spawn_traffic(traffictx.clone());
     }
     // Search results from the map's own data, waiting for the geocoder's.
     let mut search_local: Vec<mapterm::geocode::Place> = Vec::new();
@@ -5670,8 +3670,6 @@ async fn main() -> Result<()> {
     let mut place_naming: Option<String> = None;
     let mut place_list: Vec<mapterm::places::Place> = Vec::new();
     let mut place_forget: Option<String> = None;
-    // How each data source is doing (by live layer key): updated when, errors, how often.
-    let mut status: std::collections::HashMap<&'static str, mapterm::sources::Status> = std::collections::HashMap::new();
     // Data layers (--geojson and the like) turned off in L: their style layers, to put back.
     let mut data_off: std::collections::HashMap<String, (Vec<StyleLayer>, Option<String>)> = std::collections::HashMap::new();
     // When this run started (a run in the history is created then).
@@ -5680,9 +3678,6 @@ async fn main() -> Result<()> {
     // Imagery overlays (by their place in mapterm::basemaps::OVERLAYS): on, loading.
     let mut overlay_on = vec![false; mapterm::basemaps::OVERLAYS.len()];
     let mut overlay_loading: HashSet<usize> = HashSet::new();
-    // Live layers turned off in the switcher: their style layers, kept to put back. Their data
-    // keeps coming; their images (trails, satellite dots) are freed and not drawn.
-    let mut live_off: std::collections::HashMap<&'static str, (Vec<StyleLayer>, Option<String>)> = std::collections::HashMap::new();
     let mut free_images: Vec<u32> = Vec::new();
     let (ovtx, mut ovrx) = mpsc::unbounded_channel::<(usize, Result<Arc<mapterm::raster::RasterSource>>)>();
     let mut switcher_rows: Vec<(u16, mapterm::basemaps::Row)> = Vec::new();
@@ -5705,134 +3700,13 @@ async fn main() -> Result<()> {
     let mut held_back = false;
     let mut throttled_at: Option<Instant> = None;
     let (ctx, mut crx) = mpsc::unbounded_channel::<Result<String>>();
-    // --adsb: every aircraft's fixes over time, the last request and the one in flight, and
-    // when the layers were last redrawn.
-    let (atx, mut arx) = mpsc::unbounded_channel::<Result<mapterm::adsb::Answer>>();
-    // The feed's quota as of the last answer (adsb.lol reports it).
-    let mut aircraft_quota: Option<mapterm::adsb::Quota> = None;
-    let mut aircraft = mapterm::adsb::Tracks::default();
-    let mut aircraft_asked: Option<(Instant, (f64, f64, f64))> = None;
-    let mut aircraft_inflight = false;
-    let mut aircraft_drawn = Instant::now();
-    // After a failed request: failures in a row, and no request before this time.
-    let mut aircraft_failures = 0u32;
-    let mut aircraft_retry: Option<Instant> = None;
-    // The aircraft clicked (its hex), shown in the panel and highlighted; `f` follows it.
-    let mut selected: Option<String> = None;
-    // --ais: the ships, the stream's task and the box it streams, and the selected ship.
-    let mut fleet = mapterm::ais::Fleet::default();
-    let (area_tx, area_rx) = tokio::sync::watch::channel::<Option<mapterm::ais::BBox>>(None);
-    let (stx_ais, mut srx_ais) = mpsc::unbounded_channel::<mapterm::ais::Event>();
-    if let Some(key) = ais_key.clone() {
-        tokio::spawn(mapterm::ais::stream(key, area_rx.clone(), stx_ais.clone()));
-    }
-    let mut ais_area: Option<(Instant, mapterm::ais::BBox)> = None;
-    let mut ais_state = String::new();
-    let mut ships_drawn = Instant::now();
-    let mut selected_ship: Option<u32> = None;
-    // --sats: the satellites (loaded in the background, again every 2 hours), the selected
-    // one, and its next pass over you (worked out once a minute).
-    let mut sats: Vec<mapterm::satellites::Sat> = Vec::new();
-    let mut sats_age = 0.0f64;
-    let (otx, mut orx) = mpsc::unbounded_channel::<(Vec<mapterm::satellites::Sat>, f64, Vec<String>)>();
-    // What they're for, from CelesTrak's purpose groups: after the satellites are up (the
-    // first time a day it's some twenty small requests).
-    let (mtx, mut mrx) = mpsc::unbounded_channel::<(std::collections::HashMap<u64, mapterm::satellites::Mission>, Vec<String>)>();
-    // Their radios, from the SatNOGS DB, after that.
-    let (rtx, mut rrx) = mpsc::unbounded_channel::<RadioMsg>();
-    if let Some(groups) = a.sats.clone() {
-        spawn_sats(groups, otx.clone(), mtx.clone(), rtx.clone());
-    }
-    // --radar: the map's clock, the radar frames that follow it, and RainViewer's scan list
-    // (asked for every 5 minutes; a new scan comes every 10). Its tiles stay under 60
-    // requests a minute (RainViewer allows 100 per address).
+    // The map's clock, which plugins' pictures and timed features follow.
     let mut clock = mapterm::clock::Clock::live(unix_now());
     let mut clock_at = Instant::now();
-    let mut radar = a.radar.then(|| mapterm::timelayer::TimeRaster::new("radar", 0.8));
-    let mut radar_bucket = Bucket::new(60);
-    let mut radar_generated = 0i64;
-    // --sky: the satellite pictures as frames on the clock, which satellite, and when the
-    // frames were last worked out (again each time a newer picture is due).
-    let mut sky = a.sky.map(|_| mapterm::timelayer::TimeRaster::new("sky", 0.8));
-    let mut sky_kind: Option<mapterm::gibs::Sky> = a.sky.flatten();
-    let mut sky_newest = 0.0f64;
-    let mut sky_bucket = Bucket::new(120);
-    // --scenes: the images of the view's center as frames on the clock, the images, where
-    // they were searched for, whether a search is out, and its answers.
-    let mut scenes = a.scenes.as_ref().map(|_| mapterm::timelayer::TimeRaster::new("scenes", 1.0));
-    let mut scene_list: Vec<mapterm::scenes::Scene> = Vec::new();
-    let mut scenes_at: Option<(f64, f64)> = None;
-    let mut scenes_asking = false;
-    // Where the view's center was last frame, and since when it's been there.
-    let mut scenes_still: ((f64, f64), Instant) = ((f64::NAN, f64::NAN), Instant::now());
-    let (scenetx, mut scenerx) = mpsc::unbounded_channel::<(f64, f64, Result<Vec<mapterm::scenes::Scene>>)>();
-    let (rvtx, mut rvrx) = mpsc::unbounded_channel::<Result<mapterm::rainviewer::Scans>>();
-    if a.radar {
-        spawn_radar(rvtx.clone());
-    }
-    // --outages: each level's outlines once (kept on disk for 30 days), then its counts every
-    // 5 minutes (the state updates them every 15) with their ETag; counties first, as
-    // they're shown first.
-    let mut outages = mapterm::outages::Outages::default();
-    // What the outage layer was last built from: new data since, the level, the selection.
-    let mut outages_new = false;
-    let mut outage_level: Option<mapterm::outages::Level> = None;
-    let mut outage_shown_selected: Option<String> = None;
-    let mut selected_outage: Option<String> = None;
-    let (outx, mut outrx) = mpsc::unbounded_channel::<OutageMsg>();
-    if a.outages {
-        spawn_outages(outx.clone());
-    }
-    // --alerts: the NWS list every 5 minutes (with its ETag), and zone outlines one a second
-    // (from the disk cache at once), the most severe alerts' first.
-    let mut alerts: Vec<mapterm::nws::Alert> = Vec::new();
-    let mut alert_zones: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
-    // What the alert layer was last built from: the list changed, outlines have arrived
-    // since, and which alerts were in force (a hash of their ids).
-    let mut alerts_list_new = false;
-    let mut alerts_zones_new = false;
-    // When the last outline arrived: from the disk cache they come all at once, so the areas
-    // go up once they stop; from the NWS, one a second, so every 10 s.
-    let mut alerts_zone_at = Instant::now();
-    // The alert highlighted when the layer was last built.
-    let mut alert_shown_selected: Option<String> = None;
-    let mut alerts_drawn = Instant::now();
-    let mut alerts_in_force: u64 = 0;
-
-    let mut selected_alert: Option<String> = None;
-    let (natx, mut narx) = mpsc::unbounded_channel::<Result<Vec<mapterm::nws::Alert>>>();
-    let (nzreq, nzreq_rx) = mpsc::unbounded_channel::<Vec<String>>();
-    let (nztx, mut nzrx) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
-    let mut nzreq_rx = Some(nzreq_rx);
-    if a.alerts
-        && let Some(rx) = nzreq_rx.take()
-    {
-        spawn_alerts(natx.clone(), rx, nztx.clone());
-    }
-    let mut sats_drawn = Instant::now();
-    let mut selected_sat: Option<u64> = None;
-    let mut sat_pass: Option<(u64, Instant, Option<mapterm::satellites::Pass>)> = None;
-    // Where kitty graphics work, satellites are dots in an image placed to the pixel (smooth),
-    // with their names as text: while the image is up, and when it was last drawn.
-    let mut sat_dots = false;
-    // How satellites are colored (o switches), and what the colors mean; the legends' boxes
-    // (L shows or hides them), which the images under the text keep clear of.
-    let mut sat_color = a.sats_color;
-    let mut sat_coloring = mapterm::satellites::Coloring::Orbit;
-    let mut sat_legend: Option<mapterm::legend::Legend> = None;
     let mut show_legend = true;
     let mut legend_rects: Vec<Rect> = Vec::new();
-    // `p`: the fzf-style finder over everything live (satellites, aircraft, ships).
+    // `p`: the fzf-style finder over everything that moves and what plugins offer.
     let mut finder: Option<Finder> = None;
-    // Satellites of other owners, set aside while a country filter is on.
-    let mut radio: std::collections::HashMap<u64, Vec<mapterm::satnogs::Transmitter>> = std::collections::HashMap::new();
-    let mut sat_filter = SatFilter { countries: a.sats_country.clone(), ..SatFilter::default() };
-    let mut sats_hidden: Vec<mapterm::satellites::Sat> = Vec::new();
-    let mut sat_dots_drawn = Instant::now();
-    // Satellite positions by SGP4 once a second, interpolated between; and how often to
-    // redraw the dots: often enough that the fastest move about a pixel a frame.
-    let mut ephemeris = mapterm::satellites::Ephemeris::default();
-    let mut sat_every = Duration::from_millis(200);
     let mut follow = false;
     // The trail image needs drawing again (new positions, or the view moved).
     let mut trails_dirty = false;
@@ -5841,34 +3715,9 @@ async fn main() -> Result<()> {
     // Image tiles still waiting to be stitched (smooth scrolling): keep frames coming.
     let mut stitching = false;
     let mut trails_cam: Option<(f64, f64, f64, Rect)> = None;
-    // When the view last moved, when the trails were last drawn, and which trail images
-    // (aircraft, ships) are up.
+    // When the view last moved, and when the trails were last drawn.
     let mut trails_moved = Instant::now();
     let mut trails_drawn = Instant::now() - Duration::from_secs(10);
-    let mut trails_shown = (false, false, false, false);
-    // --sondes: the balloons, the stream's task with the circle it follows and the balloon
-    // whose prediction it follows, and the selected balloon.
-    let mut balloons = mapterm::sondehub::Balloons::default();
-    // The receiving stations heard before (kept 30 days), so they show before any balloon is.
-    let mut stations_saved = Instant::now();
-    // What the image lines to the stations were last drawn from.
-    let mut links_drawn = String::new();
-    // Where balloons are launched (NOAA's list, kept 30 days), and the one clicked.
-    let mut launch_sites: Vec<mapterm::upperair::Site> = Vec::new();
-    let mut selected_site: Option<String> = None;
-    // --streetview: the token, the photos near the spot clicked and the one shown, its image
-    // (photo id, width, height, RGBA), where in the panel it goes and what was last placed.
-    let mut mapillary_token = if a.streetview {
-        Some(mapterm::raster::find_key(a.mapillary_key_cmd.as_deref(), &["MAPILLARY_TOKEN"])?.context(
-            "--streetview needs your Mapillary client token: register an app at mapillary.com/dashboard/developers, then set MAPILLARY_TOKEN or pass --mapillary-key-cmd",
-        )?)
-    } else {
-        None
-    };
-    // Where there are photos: Mapillary's coverage tiles, under what moves.
-    if let Some(token) = &mapillary_token {
-        add_mapillary(&mut map, token)?;
-    }
     // --plugin: each plugin's layer, what it says it is, and its reports.
     let (plugtx, mut plugrx) = mpsc::unbounded_channel::<PluginEvent>();
     let mut plugin_titles: Vec<String> = Vec::new();
@@ -5910,232 +3759,74 @@ async fn main() -> Result<()> {
     let (viewtx, mut viewrx) = mpsc::unbounded_channel::<ViewDone>();
     // A plugin feature clicked: its layer's title and the feature.
     let mut selected_plugin: Option<PluginHit> = None;
+    // A plugin's moving thing picked in the finder, to select once the plugin shows it.
+    let mut moving_wanted: Option<(usize, String)> = None;
+    // Whether it's one that moves (it's let go when it goes).
+    let mut selected_moves = false;
+    // Which plugin it's of and its id; what the plugins were last told is selected, and the
+    // panel one sent back for it.
+    let mut plugin_picked: Option<(usize, String)> = None;
+    let mut plugin_told: Option<(usize, String)> = None;
+    // The spot clicked for a plugin that takes any (its id, longitude and latitude), how many
+    // there have been, and which plugins do.
+    let mut plugin_spot: Option<(String, f64, f64)> = None;
+    let mut plugin_spots = 0usize;
+    let mut plugin_clicks: Vec<bool> = Vec::new();
+    // Each plugin's things that move; which are drawn as dots; whether the image of its
+    // trails and of its dots is up; and when they were last drawn (as text, and as dots, with
+    // how long until those are again).
+    let mut plugin_moving: Vec<mapterm::moving::Moving> = Vec::new();
+    let mut plugin_dots: Vec<bool> = Vec::new();
+    let mut moving_shown: Vec<[bool; 2]> = Vec::new();
+    let mut moving_drawn: Vec<Instant> = Vec::new();
+    let (mut dots_drawn, mut dots_every) = (Instant::now(), Duration::from_millis(200));
+    // What each offers in the finder, and which ask where you are (told where, last).
+    let mut plugin_choices: Vec<Vec<mapterm::plugin::Choice>> = Vec::new();
+    let mut plugin_location: Vec<Option<(f64, f64)>> = Vec::new();
+    let mut plugin_wants_you: Vec<bool> = Vec::new();
+    // Which have features in force only some of the time; which were when last drawn (a hash
+    // of their ids), and how many.
+    let mut plugin_timed: Vec<bool> = Vec::new();
+    let mut plugin_force: Vec<(u64, usize)> = Vec::new();
+    let mut plugin_frames: Vec<Option<Pictures>> = Vec::new();
+    // Which bring live data, for the disclaimer (known once they've said what they are).
+    let mut plugin_live: Vec<bool> = Vec::new();
+    // Each plugin's layers to step through (C), the one shown, and the one it started with.
+    let mut plugin_steps: Vec<Steps> = Vec::new();
+    let mut plugin_panel: Option<(usize, mapterm::plugin::Panel)> = None;
+    // To each plugin's `serve`; what each says its colors mean and has for the status line;
+    // the view they were last told, and since when it has stood still.
+    let mut plugin_send: Vec<mpsc::UnboundedSender<ToPlugin>> = Vec::new();
+    let mut plugin_legends: Vec<Vec<mapterm::legend::Legend>> = Vec::new();
+    let mut plugin_status: Vec<Option<mapterm::plugin::TextLine>> = Vec::new();
+    let mut plugin_health: Vec<mapterm::sources::Status> = Vec::new();
+    let mut plugin_view: Option<ToPlugin> = None;
+    let mut plugin_view_told: Option<ToPlugin> = None;
+    let mut plugin_view_since = Instant::now();
     // Where the terminal shows images, each plugin's lines and outlines as image tiles.
     let mut plugin_tiles: Vec<Option<Arc<mapterm::areas::AreaTiles>>> = Vec::new();
     let mut plugin_colors: Vec<Color> = Vec::new();
     // F: the features listed: name, the bounds to fit (west, south, east, north; None: stay),
     // and for a plugin's, which one and what to show of it.
     let mut feature_list: Vec<FeatureRow> = Vec::new();
-    for (i, spec) in a.plugins.iter().enumerate() {
-        let (name, layer) = match spec.split_once(':') {
-            Some((n, l)) => (n.to_string(), Some(l.to_string())),
-            None => (spec.clone(), None),
-        };
-        let id = format!("plugin-{i}");
-        map.add_source(&id, empty_source()?)?;
-        let color = mapterm::geojson::PALETTE[(a.geojson.len() + i) % mapterm::geojson::PALETTE.len()];
-        let before = under(&map, MOVING);
-        // Where the terminal shows images, its lines and outlines are smooth image lines
-        // (the braille ones hidden); points and names stay text.
-        let tiles = if mapterm::kitty::supported() {
-            let t = Arc::new(mapterm::areas::AreaTiles::default());
-            let src = mapterm::areas::tile_source_to(t.clone(), &format!("{id}-lines"), "", 18)?;
-            map.add_source(format!("{id}-tiles"), MapSource::raster(src))?;
-            map.add_layers(vec![StyleLayer::raster(format!("{id}-tiles"), format!("{id}-tiles"))], before.as_deref())?;
-            Some(t)
-        } else {
-            None
-        };
-        map.add_layers(mapterm::geojson::overlay_layers(&id, color, true), before.as_deref())?;
-        if tiles.is_some() {
-            map.set_visibility(&format!("{id}-line"), false)?;
-            map.set_visibility(&format!("{id}-fill"), false)?;
-        }
-        plugin_tiles.push(tiles);
-        plugin_colors.push(color);
-        plugin_docs.push(None);
-        plugin_show.push(Show::All);
-        plugin_single.push(false);
-        plugin_variants.push(Vec::new());
-        plugin_variant.push(None);
-        plugin_titles.push(name.clone());
-        plugin_progs.push(plugin_program(&name).unwrap_or_default());
-        plugin_views.push(Vec::new());
-        plugin_layer_titles.push(String::new());
-        spawn_plugin(i, name, layer, plugtx.clone());
-    }
-    // --census: the key (optional: without it, the place and outline only), the place
-    // clicked and its profiles (or why not), and the lookups' answers.
-    let mut census_key = mapterm::raster::find_key(a.census_key_cmd.as_deref(), &["CENSUS_API_KEY"]).ok().flatten();
-    let mut census_pick: Option<CensusPick> = None;
-    let mut census_asking = false;
-    let (censustx, mut censusrx) = mpsc::unbounded_channel::<CensusEvent>();
-    // --census-map: what's downloaded (each once: counties, states, each state's tracts, the
-    // tables), what's under way, what was last drawn, and its legend.
-    let cmap_tiles = Arc::new(mapterm::areas::AreaTiles::default());
-    let mut cmap_counties: Option<Arc<Vec<mapterm::census::Shape>>> = None;
-    let mut cmap_states: Option<Arc<Vec<mapterm::census::Shape>>> = None;
-    let mut cmap_tracts: std::collections::HashMap<String, Arc<Vec<mapterm::census::Shape>>> = std::collections::HashMap::new();
-    let mut cmap_tables: std::collections::HashMap<String, mapterm::census::Table> = std::collections::HashMap::new();
-    let mut cmap_loading: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut cmap_drawn: Option<(mapterm::census::Level, usize, Vec<String>, usize)> = None;
-    let mut cmap_legend: Option<mapterm::legend::Legend> = None;
-    let (cmaptx, mut cmaprx) = mpsc::unbounded_channel::<CmapEvent>();
-    if a.census_map.is_some() {
-        add_census_map(&mut map, &cmap_tiles)?;
-    }
-    if a.census {
-        add_census(&mut map)?;
-    }
-    let mut photos: Vec<mapterm::mapillary::Photo> = Vec::new();
-    let mut photo_at = 0usize;
-    let mut photos_asking = false;
-    let mut photo_img: Option<(String, u32, u32, Vec<u8>)> = None;
-    let mut photo_rect = Rect::default();
-    let mut photo_placed: Option<(String, Rect)> = None;
-    // Walk mode (w with a photo shown): on, what it knows (taken while a step is under way),
-    // and which way you face.
-    let mut walking = false;
-    let mut walk: Option<mapterm::mapillary::Walk> = None;
-    let mut facing = 0.0f64;
-    let (walktx, mut walkrx) = mpsc::unbounded_channel::<WalkDone>();
-    let (photostx, mut photosrx) = mpsc::unbounded_channel::<Result<Vec<mapterm::mapillary::Photo>>>();
-    let (imgtx, mut imgrx) = mpsc::unbounded_channel::<PhotoImage>();
-    let fetch_image = |p: mapterm::mapillary::Photo, tx: mpsc::UnboundedSender<PhotoImage>| {
-        tokio::spawn(async move {
-            let r = mapterm::mapillary::image(&p).await;
-            let _ = tx.send((p.id.clone(), r));
-        });
-    };
-    let (sitetx, mut siterx) = mpsc::unbounded_channel::<Result<Vec<mapterm::upperair::Site>>>();
-    let load_sites = |tx: mpsc::UnboundedSender<Result<Vec<mapterm::upperair::Site>>>| {
-        tokio::spawn(async move {
-            let _ = tx.send(mapterm::upperair::load().await);
-        });
-    };
-    if a.sondes {
-        load_sites(sitetx.clone());
-    }
-    if a.sondes {
-        balloons.load_stations(&mapterm::sondehub::stations_file(), unix_now());
-        // Exact positions an earlier version kept: replaced by their areas at once.
-        if balloons.stations_changed() {
-            let _ = balloons.save_stations(&mapterm::sondehub::stations_file());
-        }
-        map.set_data(STATIONS, &balloons.station_points(unix_now()))?;
-        map.set_data(STATION_AREAS, &balloons.station_areas(unix_now()))?;
-    }
-    let (sonde_area_tx, sonde_area_rx) = tokio::sync::watch::channel::<Option<mapterm::sondehub::Area>>(None);
-    let (sonde_sel_tx, sonde_sel_rx) = tokio::sync::watch::channel::<Option<String>>(None);
-    let (btx, mut brx) = mpsc::unbounded_channel::<mapterm::sondehub::Event>();
-    // --nasa-balloons: the flights and their tracks, drawn again when either comes.
-    let mut nasa_flights: Vec<mapterm::csbf::Flight> = Vec::new();
-    let mut nasa_tracks: std::collections::HashMap<String, Vec<mapterm::csbf::TrackPoint>> = std::collections::HashMap::new();
-    let mut nasa_new = false;
-    let (nasatx, mut nasarx) = mpsc::unbounded_channel::<NasaMsg>();
-    // --towers: the FCC's structures (read once, kept a week), and the view they were last
-    // drawn for.
-    let mut towers: Vec<mapterm::towers::Tower> = Vec::new();
-    let mut towers_drawn: Option<(i32, i64, i64)> = None;
-    let (towertx, mut towerrx) = mpsc::unbounded_channel::<Result<Vec<mapterm::towers::Tower>>>();
-    let load_towers = |tx: mpsc::UnboundedSender<Result<Vec<mapterm::towers::Tower>>>| {
-        tokio::spawn(async move {
-            let _ = tx.send(mapterm::towers::load().await);
-        });
-    };
-    if a.towers {
-        load_towers(towertx.clone());
-    }
-    if let Some(all) = a.nasa {
-        spawn_nasa(nasatx.clone(), all);
-    }
-    if a.sondes {
-        tokio::spawn(mapterm::sondehub::stream(sonde_area_rx.clone(), sonde_sel_rx.clone(), btx.clone()));
-    }
-    let mut sonde_area: Option<(Instant, mapterm::sondehub::Area)> = None;
-    let mut sonde_state = String::new();
-    let mut balloons_drawn = Instant::now();
-    let mut selected_balloon: Option<String> = None;
-    // --quakes: the USGS feed once a minute (with If-Modified-Since).
-    let mut quakes: Vec<mapterm::quakes::Quake> = Vec::new();
-    let mut selected_quake: Option<String> = None;
-    // --closures: every feed every 5 minutes; drawn again when one arrives, another is
-    // selected, or a minute on (planned closures start).
-    let mut closures: std::collections::HashMap<usize, Vec<mapterm::closures::Closure>> = std::collections::HashMap::new();
-    let mut closures_new = false;
-    let mut closures_drawn = Instant::now();
-    let mut closures_shown_selected: Option<String> = None;
-    let mut selected_closure: Option<String> = None;
-    let mut closure_errors: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let (cltx, mut clrx) = mpsc::unbounded_channel::<(usize, std::result::Result<Vec<mapterm::closures::Closure>, String>)>();
-    if a.closures {
-        // Your own SmarterRoads token, for Virginia's work zones; only ever sent to VDOT's feed.
-        spawn_closures(cltx.clone(), mapterm::raster::find_key(a.vdot_key_cmd.as_deref(), &["VDOT_SMARTERROADS_TOKEN"])?);
-    }
-    // --floods: the gauges around the view (asked for when the view leaves the area, or every
-    // 10 minutes), and the selected one's details.
-    let mut gauges: Vec<mapterm::floods::Gauge> = Vec::new();
-    let mut gauges_area: Option<(Instant, (f64, f64, f64, f64))> = None;
-    let mut gauges_asking = false;
-    let mut gauges_new = false;
-    let mut gauges_shown_selected: Option<String> = None;
-    let mut selected_gauge: Option<String> = None;
-    let mut gauge_details: std::collections::HashMap<String, Option<mapterm::floods::Detail>> = std::collections::HashMap::new();
-    let (gatx, mut garx) = mpsc::unbounded_channel::<GaugeMsg>();
-    // --tfrs: the TFRs every 5 minutes, the standing airspace once (kept a week), and the
-    // selected TFR's NOTAM.
-    let mut tfr_live: Vec<mapterm::tfrs::Restriction> = Vec::new();
-    let mut tfr_standing: Vec<mapterm::tfrs::Restriction> = Vec::new();
-    let mut tfrs_new = false;
-    let mut tfrs_shown_selected: Option<String> = None;
-    let mut selected_tfr: Option<String> = None;
-    let mut tfr_notams: std::collections::HashMap<String, Option<mapterm::tfrs::Notam>> = std::collections::HashMap::new();
-    let (ttx, mut trx) = mpsc::unbounded_channel::<TfrMsg>();
-    if a.tfrs {
-        spawn_tfrs(ttx.clone());
-    }
-    // --fires: incidents and perimeters every 5 minutes (each with its ETag).
-    let mut fires: Vec<mapterm::fires::Fire> = Vec::new();
-    let mut fire_perimeters: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
-    let mut selected_fire: Option<String> = None;
-    let mut fires_new = false;
-    let mut fires_shown_selected: Option<String> = None;
-    let (ftx, mut frx) = mpsc::unbounded_channel::<FireMsg>();
-    if a.fires {
-        spawn_fires(ftx.clone());
-    }
-    let mut quakes_new = false;
-    let mut quakes_drawn = Instant::now();
-    let mut quakes_shown_selected: Option<String> = None;
-    let (qtx, mut qrx) = mpsc::unbounded_channel::<Result<Vec<mapterm::quakes::Quake>>>();
-    if let Some(period) = a.quakes {
-        spawn_quakes(qtx.clone(), period);
-    }
+    // The plugins to start: those asked for at launch, then any picked in L; and those
+    // installed, as of when L was opened.
+    let mut plugin_start: Vec<String> = a.plugins.clone();
+    let mut plugins_installed: Vec<String> = Vec::new();
+    // Which draw their polygons as shaded areas (their --describe says).
+    let mut plugin_areas: Vec<bool> = Vec::new();
+    // The picture in a plugin's panel (its file, width, height, RGBA), where it goes and what
+    // was last placed.
+    let mut picture: Option<(String, u32, u32, Vec<u8>)> = None;
+    let mut picture_rect = Rect::default();
+    let mut picture_placed: Option<(String, Rect)> = None;
+    let (imgtx, mut imgrx) = mpsc::unbounded_channel::<Picture>();
     // `g`: the location helper runs on a blocking task; its answer flies the map there.
     let (ltx, mut lrx) = mpsc::unbounded_channel::<Result<mapterm::locate::Fix>>();
     let mut locating = false;
     let mut credit_view: Option<(i32, i64, i64)> = None;
     let mut credit_seen: Option<((i32, i64, i64), Instant)> = None;
     let mut credit_pending = false;
-    // The live layers running: each can be turned off and on.
-    let mut live_running: Vec<usize> = mapterm::basemaps::LIVE
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| match l.key {
-            "aircraft" => adsb_feed.is_some(),
-            "ships" => ais_key.is_some(),
-            "satellites" => a.sats.is_some(),
-            "balloons" => a.sondes,
-            "nasa" => a.nasa.is_some(),
-            "towers" => a.towers,
-            "mapillary" => a.streetview,
-            "census" => a.census,
-            "census-map" => a.census_map.is_some(),
-            "radar" => radar.is_some(),
-            "sky" => sky.is_some(),
-            "scenes" => scenes.is_some(),
-            "alerts" => a.alerts,
-            "quakes" => a.quakes.is_some(),
-            "fires" => a.fires,
-            "gauges" => a.floods,
-            "outages" => a.outages,
-            "tfrs" => a.tfrs,
-            "closures" => a.closures,
-            "traffic" => a.traffic,
-            _ => false,
-        })
-        .map(|(i, _)| i)
-        .collect();
     // A session opened: its base map, overlays, layers turned off and overlay setting.
     let mut session_open: Option<mapterm::sessions::Session> = a.session.clone();
     // --resume: open on the sessions to pick one.
@@ -6164,16 +3855,8 @@ async fn main() -> Result<()> {
                 ctl.key(crossterm::event::KeyEvent::from(code));
             }
             ctl.tick(Instant::now());
-            // Keep the followed aircraft in the middle (where it's drawn, adsb_delay back).
-            let followed = selected
-                .as_deref()
-                .and_then(|h| aircraft.get(h, unix_now() - adsb_delay).map(|x| x.1))
-                .or_else(|| selected_ship.and_then(|m| fleet.get(m, unix_now() - AIS_DELAY).map(|x| x.1)))
-                .or_else(|| selected_balloon.as_deref().and_then(|s| balloons.get(s, unix_now() - SONDE_DELAY).map(|x| x.1)))
-                .or_else(|| {
-                    let f = sats.iter().find(|s| Some(s.norad) == selected_sat)?.at(unix_now())?;
-                    Some(mapterm::timeseries::Sample { t: unix_now(), lon: f.lon, lat: f.lat, alt: None })
-                });
+            // Keep what's followed in the middle (where it's drawn).
+            let followed = plugin_picked.as_ref().filter(|_| selected_plugin.is_some()).and_then(|(i, id)| plugin_moving[*i].at(id, unix_now()));
             if follow
                 && !ctl.animating()
                 && let Some(at) = followed
@@ -6196,193 +3879,31 @@ async fn main() -> Result<()> {
             // of their neighbors to shift into, a few at a time (a few ms a frame).
             map.stitch = smooth_on && shift_mode && kitty;
             stitching = map.stitch_some(Duration::from_millis(6));
-            // The clock moves on, and the radar shows its time.
+            // The clock moves on.
             let clock_t = clock.tick(unix_now(), clock_at.elapsed().as_secs_f64());
             clock_at = Instant::now();
-            if let Some(r) = radar.as_mut() {
-                // Playing: every scan ahead, as the request budget allows; paused, the next
-                // one (for stepping); live, none.
-                let ahead = if clock.is_playing() {
-                    r.frames().len()
-                } else if clock.is_live() {
-                    0
-                } else {
-                    1
+            // Plugins' pictures, each for the clock's time.
+            let mut fetch: Vec<String> = Vec::new();
+            for p in plugin_frames.iter_mut().flatten() {
+                let ahead = match clock.is_playing() {
+                    true => p.frames.ahead.unwrap_or(p.frames.frames.len()),
+                    false if clock.is_live() => 0,
+                    false => 1,
                 };
-                r.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
+                p.raster.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
+                fetch.extend(map.prefetch().iter().cloned());
             }
-            // The census map: what the view needs (counties, or the tracts of the states in it,
-            // and the measure's tables), fetched once each; drawn again when that changes.
-            if let Some(mi) = a.census_map.filter(|_| !live_off.contains_key("census-map")) {
-                let m = &mapterm::census::MAP_MEASURES[mi];
-                let level = mapterm::census::Level::at(draw_cam.zoom, m.key);
-                if level == mapterm::census::Level::BlockGroup {
-                    cmap_fetch("blockgroups".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::BlockGroups(Source::open(mapterm::census::BLOCKGROUP_TILES).await) });
-                }
-                cmap_fetch("counties".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::Counties(mapterm::census::counties().await) });
-                cmap_fetch("states".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::States(mapterm::census::states().await) });
-                for t in mapterm::census::tables_for(m) {
-                    let key = format!("table-{t}");
-                    cmap_fetch(key, &mut cmap_loading, &cmaptx, async move { CmapEvent::Table(t.clone(), mapterm::census::bulk_table(&t).await) });
-                }
-                // The states in view (for their tracts).
-                let vp = Viewport::new(&draw_cam, map_area);
-                let (w, n) = vp.cell_to_lonlat(0, 0);
-                let (e, so) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                let in_view = |b: &(f64, f64, f64, f64)| b.0 <= e && b.2 >= w && b.1 <= n && b.3 >= so;
-                let mut states_here: Vec<String> = Vec::new();
-                if level != mapterm::census::Level::County
-                    && let Some(st) = &cmap_states
-                {
-                    states_here = st.iter().filter(|s| in_view(&s.bbox)).map(|s| s.geoid.clone()).collect();
-                    states_here.sort();
-                    for fips in &states_here {
-                        let f = fips.clone();
-                        cmap_fetch(format!("tracts-{fips}"), &mut cmap_loading, &cmaptx, async move { CmapEvent::Tracts(f.clone(), mapterm::census::tracts(&f).await) });
-                    }
-                }
-                let tables_in = mapterm::census::tables_for(m).iter().filter(|t| cmap_tables.contains_key(*t)).count();
-                let loaded: Vec<String> = states_here.iter().filter(|f| cmap_tracts.contains_key(*f)).cloned().collect();
-                let want = (level, mi, if level != mapterm::census::Level::County { loaded.clone() } else { vec![format!("{}", cmap_counties.as_ref().map_or(0, |c| c.len()))] }, tables_in);
-                if cmap_drawn.as_ref() != Some(&want) && tables_in == mapterm::census::tables_for(m).len() {
-                    let shapes: Vec<&mapterm::census::Shape> = match level {
-                        mapterm::census::Level::County => cmap_counties.iter().flat_map(|c| c.iter()).collect(),
-                        _ => loaded.iter().filter_map(|f| cmap_tracts.get(f)).flat_map(|t| t.iter()).collect(),
-                    };
-                    let owned: Vec<mapterm::census::Shape> = shapes.iter().map(|s| (*s).clone()).collect();
-                    let vals = mapterm::census::values(m, &owned, &cmap_tables);
-                    let br = mapterm::census::breaks(vals.values().copied());
-                    // Block groups: the tiles colored by the tracts' classes; the tracts not drawn.
-                    let bg = level == mapterm::census::Level::BlockGroup;
-                    // (Clear otherwise: another measure, or not close enough in.)
-                    let color = mapterm::census::blockgroup_color(m.key, &br).filter(|_| bg).unwrap_or_else(|| serde_json::json!("rgba(0,0,0,0)"));
-                    if map.source(CMAP_BG).is_some() {
-                        for id in [format!("{CMAP_BG}-fill"), format!("{CMAP_BG}-line")] {
-                            let prop = if id.ends_with("fill") { "fill-color" } else { "line-color" };
-                            let _ = map.set_paint(&id, prop, &color);
-                        }
-                    }
-                    let mut counts = [0usize; mapterm::census::RAMP.len()];
-                    let mut feats = Vec::with_capacity(owned.len());
-                    let mut tiles_shapes = Vec::with_capacity(owned.len());
-                    for sh in owned.iter().filter(|_| !bg) {
-                        let Some(v) = vals.get(&sh.geoid) else { continue };
-                        let c = mapterm::census::class(*v, &br);
-                        counts[c] += 1;
-                        let (r, g, b) = mapterm::census::RAMP[c];
-                        feats.push(serde_json::json!({"type": "Feature", "geometry": sh.geometry, "properties": {
-                            "geoid": sh.geoid, "name": sh.name, m.label: mapterm::census::show(m.kind, Some(*v)), "color": format!("#{r:02x}{g:02x}{b:02x}")}}));
-                        let mut shp = mapterm::areas::Shape::new((r, g, b), false);
-                        (shp.fill, shp.line) = (150, 90);
-                        shp.add(&sh.geometry);
-                        tiles_shapes.push(shp);
-                    }
-                    map.set_data(CMAP, &serde_json::json!({"type": "FeatureCollection", "features": feats}))?;
-                    cmap_tiles.set(tiles_shapes);
-                    map.put_raster_tile(CMAP_TILES, None, true);
-                    // The legend: each class's range, high to low, and how many there are.
-                    let mut lg = mapterm::legend::Legend::new(format!("{} · {} · C", m.label, level.name()));
-                    // Block groups: the tracts' classes (their counts are the tracts').
-                    for k in (0..mapterm::census::RAMP.len()).rev() {
-                        let lo = if k == 0 { None } else { br.get(k - 1).copied() };
-                        let hi = br.get(k).copied();
-                        let label = match (lo, hi) {
-                            (None, Some(h)) => format!("under {}", mapterm::census::show(m.kind, Some(h))),
-                            (Some(l), None) => format!("{} and up", mapterm::census::show(m.kind, Some(l))),
-                            (Some(l), Some(h)) => format!("{} – {}", mapterm::census::show(m.kind, Some(l)), mapterm::census::show(m.kind, Some(h))),
-                            (None, None) => "–".into(),
-                        };
-                        let (r, g, b) = mapterm::census::RAMP[k];
-                        lg = lg.entry("■", Color::Rgb(r, g, b), label, Some(counts[k]));
-                    }
-                    cmap_legend = Some(lg);
-                    cmap_drawn = Some(want);
-                }
-            }
-            // Image history: search when the view's center is somewhere new (15 km on) and has
-            // stayed put a moment, close enough in to show them; then the image for the clock.
-            if let Some(r) = scenes.as_mut() {
-                let here = (draw_cam.lon, draw_cam.lat);
-                if scenes_still.0.0.is_nan() || mapterm::mapillary::distance(scenes_still.0, here) >= 200.0 {
-                    scenes_still = (here, Instant::now());
-                }
-                let far = scenes_at.is_none_or(|at| mapterm::mapillary::distance(at, here) > 15_000.0);
-                if far && !scenes_asking && draw_cam.zoom >= mapterm::scenes::MIN_ZOOM as f64 - 1.0 && scenes_still.1.elapsed() > Duration::from_millis(800) {
-                    scenes_asking = true;
-                    scenes_at = Some(here);
-                    let (tx, missions, http) = (scenetx.clone(), a.scenes.clone().unwrap_or_default(), mapterm::source::http_client());
-                    let now = unix_now();
-                    note = Some((Instant::now(), "looking for satellite images of this spot…".into()));
-                    tokio::spawn(async move {
-                        let r = mapterm::scenes::search(&http, &missions, here.0, here.1, now - 365.0 * 86400.0, now).await;
-                        let _ = tx.send((here.0, here.1, r));
-                    });
-                }
-                let ahead = if clock.is_playing() {
-                    2
-                } else if clock.is_live() {
-                    0
-                } else {
-                    1
-                };
-                r.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
-            }
-            // The satellite pictures: worked out again when a newer one is due; then the one
-            // for the clock, like the radar.
-            if let Some(r) = sky.as_mut() {
-                let kind = *sky_kind.get_or_insert_with(|| mapterm::gibs::Sky::for_view(draw_cam.lon));
-                let newest = kind.times(unix_now()).last().copied().unwrap_or(0.0);
-                if newest != sky_newest {
-                    sky_newest = newest;
-                    let before = map.source(ALERT_TILES).is_some().then_some(ALERT_TILES);
-                    match kind.frames(unix_now()) {
-                        Ok(frames) => {
-                            status.entry("sky").or_default().ok(unix_now(), Some(frames.len()));
-                            // The newest stays up until now and the next is due (it's a lag behind).
-                            r.set_frames(&mut map, frames, kind.lag() + kind.step(), before)?;
-                        }
-                        Err(e) => note = Some((Instant::now(), format!("weather satellites: {e:#}"))),
-                    }
-                }
-                let ahead = if clock.is_playing() {
-                    r.frames().len()
-                } else if clock.is_live() {
-                    0
-                } else {
-                    1
-                };
-                r.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
-            }
-            // The alerts in force at the clock's time. Rebuilding the layer means every area's
-            // outline again, so only when what's shown changes: a new list, another set in
-            // force, or outlines that arrived meanwhile (once they stop, or every 10 s while
-            // they keep coming).
-            if a.alerts {
-                let in_force = {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    alerts.iter().filter(|al| al.in_force(clock_t)).for_each(|al| al.id.hash(&mut h));
-                    h.finish()
-                };
-                let outlines_due = alerts_zones_new && (alerts_drawn.elapsed() >= Duration::from_secs(10) || alerts_zone_at.elapsed() >= Duration::from_millis(1500));
-                if alerts_list_new || in_force != alerts_in_force || outlines_due || selected_alert != alert_shown_selected {
-                    map.set_data(ALERTS, &mapterm::nws::features(&alerts, &alert_zones, clock_t, selected_alert.as_deref()))?;
-                    alert_tiles.set(mapterm::nws::shapes(&alerts, &alert_zones, clock_t, selected_alert.as_deref()));
-                    alert_shown_selected = selected_alert.clone();
-                    // Drawn again from the new areas as the view asks for them.
-                    map.put_raster_tile(ALERT_TILES, None, true);
-                    (alerts_list_new, alerts_zones_new, alerts_drawn, alerts_in_force) = (false, false, Instant::now(), in_force);
-                }
-            }
-            // The outages at the level the zoom shows: rebuilt when new figures or outlines
-            // arrive, the level changes, or another area is selected.
-            if a.outages {
-                let level = mapterm::outages::Level::at(draw_cam.zoom);
-                if outages_new || outage_level != Some(level) || selected_outage != outage_shown_selected {
-                    map.set_data(OUTAGES, &outages.features(level, selected_outage.as_deref()))?;
-                    outage_tiles.set(outages.shapes(level, selected_outage.as_deref()));
-                    map.put_raster_tile(OUTAGE_TILES, None, true);
-                    (outages_new, outage_level, outage_shown_selected) = (false, Some(level), selected_outage.clone());
+            map.set_prefetch(fetch);
+            // And their features in force then: drawn again when that changes.
+            for p in (0..plugin_docs.len()).filter(|p| plugin_timed[*p]) {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                let now = plugin_docs[p].iter().filter_map(|d| d["features"].as_array()).flatten().filter(|f| mapterm::plugin::in_force(f, clock_t));
+                let n = now.inspect(|f| feature_id(f).hash(&mut h)).count();
+                let force = (h.finish(), n);
+                if force != plugin_force[p] {
+                    plugin_force[p] = force;
+                    show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, Some(clock_t))?;
                 }
             }
             // Highlight the selected feature and the clicked spot.
@@ -6408,58 +3929,14 @@ async fn main() -> Result<()> {
                     overlays.push(Overlay::Line { pts: vec![vp.dot_to_lonlat(ax, ay), vp.dot_to_lonlat(bx, by)], color: cross });
                 }
             }
-            // The selected satellite: its ground track for the next orbit, and the satellite.
-            if let Some(s) = sats.iter().find(|s| Some(s.norad) == selected_sat)
-                && let Some(f) = s.at(unix_now())
+            // A plugin's moving thing selected: its symbol reversed, with its name, over the
+            // others (the image of dots rings it itself).
+            if let Some((i, id)) = plugin_picked.as_ref().filter(|(i, _)| selected_plugin.is_some() && !moving_shown[*i][1])
+                && let Some(at) = plugin_moving[*i].at(id, unix_now())
+                && let Some((glyph, name)) = plugin_moving[*i].mark(id)
             {
-                let dim = Color::Rgb(127, 178, 255);
-                // As an image with the trails where the terminal shows images; braille otherwise.
-                if !trails_kitty {
-                    for part in s.track(unix_now(), s.period_min()) {
-                        overlays.push(Overlay::Line { pts: part, color: dim });
-                    }
-                }
-                // While the satellites are an image, the image rings it and names it (smoothly);
-                // otherwise a text marker.
-                if !sat_dots {
-                    let st = TStyle::new().fg(Color::Black).bg(dim).add_modifier(ratatui::style::Modifier::BOLD);
-                    overlays.push(Overlay::Marker {
-                        lon: f.lon,
-                        lat: f.lat,
-                        glyph: s.glyph().into(),
-                        style: st,
-                        label: Some((s.name.clone(), st)),
-                        priority: 101,
-                    });
-                }
-            }
-            // The selected balloon, the same way, and where it's predicted to go and land.
-            if let Some((b, at)) = selected_balloon.as_deref().and_then(|s| balloons.get(s, unix_now() - SONDE_DELAY)) {
-                if let Some(p) = balloons.prediction(&b.latest.serial)
-                    && let Some((t, lon, lat)) = p.landing()
-                {
-                    let dim = Color::Rgb(127, 178, 255);
-                    // Where the terminal shows images, the path is drawn there, smooth, with the
-                    // satellite tracks; braille elsewhere.
-                    if !trails_kitty {
-                        overlays.push(Overlay::Line { pts: p.path.iter().map(|&(_, lon, lat, _)| (lon, lat)).collect(), color: dim });
-                    }
-                    // The label on a solid background, so it reads over any map or imagery.
-                    let when = format!(" lands {} ", hhmm(t));
-                    let tag = TStyle::new().fg(Color::Black).bg(dim).add_modifier(ratatui::style::Modifier::BOLD);
-                    overlays.push(Overlay::Marker { lon, lat, glyph: "✕".into(), style: TStyle::new().fg(dim), label: Some((when, tag)), priority: 100 });
-                }
                 let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(127, 178, 255)).add_modifier(ratatui::style::Modifier::BOLD);
-                overlays.push(Overlay::Marker { lon: at.lon, lat: at.lat, glyph: b.glyph().into(), style: st, label: Some((b.latest.serial.clone(), st)), priority: 101 });
-            }
-            // Where the street-level photo shown was taken, and which way it looks.
-            if let Some(p) = photos.get(photo_at)
-                && let Some((lon, lat)) = p.at
-            {
-                const ARROWS: [&str; 8] = ["↑", "↗", "→", "↘", "↓", "↙", "←", "↖"];
-                let glyph = if p.pano { "◎" } else { p.heading.map_or("◎", |h| ARROWS[((h.rem_euclid(360.0) + 22.5) / 45.0) as usize % 8]) };
-                let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0x05, 0xcb, 0x63)).add_modifier(ratatui::style::Modifier::BOLD);
-                overlays.push(Overlay::Marker { lon, lat, glyph: glyph.into(), style: st, label: Some((" photo ".into(), st)), priority: 102 });
+                overlays.push(Overlay::Marker { lon: at.lon, lat: at.lat, glyph: glyph.into(), style: st, label: Some((name.to_string(), st)), priority: 101 });
             }
             // The spot clicked on a plugin's path: ◉ there (between two reports), ○ the report
             // nearest it.
@@ -6481,24 +3958,6 @@ async fn main() -> Result<()> {
                         overlays.push(Overlay::Marker { lon, lat, glyph: "◉".into(), style: st, label: Some((format!(" {w} "), st)), priority: 104 });
                     }
                 }
-            }
-            // The selected ship, the same way.
-            if let Some((s, at)) = selected_ship.and_then(|m| fleet.get(m, unix_now() - AIS_DELAY)) {
-                let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(127, 178, 255)).add_modifier(ratatui::style::Modifier::BOLD);
-                overlays.push(Overlay::Marker { lon: at.lon, lat: at.lat, glyph: s.glyph().into(), style: st, label: Some((s.label(), st)), priority: 101 });
-            }
-            // The selected aircraft: its arrow reversed, with its callsign, over the others.
-            if let Some((a, at, _)) = selected.as_deref().and_then(|h| aircraft.get(h, unix_now() - adsb_delay)) {
-                let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(127, 178, 255)).add_modifier(ratatui::style::Modifier::BOLD);
-                let name = a.flight.clone().or_else(|| a.registration.clone()).unwrap_or_else(|| a.hex.clone());
-                overlays.push(Overlay::Marker {
-                    lon: at.lon,
-                    lat: at.lat,
-                    glyph: mapterm::adsb::arrow(a).into(),
-                    style: st,
-                    label: Some((name, st)),
-                    priority: 101,
-                });
             }
             // Where you are (--at here, g): a blue dot under the search markers.
             if let Some(fix) = &me {
@@ -6559,64 +4018,53 @@ async fn main() -> Result<()> {
                 spawn_view(plugin_progs[want.0].clone(), want, viewtx.clone());
             }
             term.draw(|f| {
-                let tl_rows = if timeline_on([&radar, &scenes, &sky], a.alerts) && f.area().height >= 12 { 2 } else { 0 };
+                let tl_rows = if (plugin_timed.iter().enumerate().any(|(p, t)| *t && !data_off.contains_key(&format!("plugin-{p}"))) || time_driver(&plugin_frames).is_some()) && f.area().height >= 12 { 2 } else { 0 };
                 let [main, tl, s] = Layout::vertical([Constraint::Min(1), Constraint::Length(tl_rows), Constraint::Length(status_rows)]).areas(f.area());
                 timeline_area = tl;
                 if tl_rows > 0 {
-                    // It follows the data until moved: the radar's two hours to a little past
-                    // now (alerts alone, an hour back to half a day ahead).
+                    // It follows the data until moved: the pictures' span (without any, an
+                    // hour back to half a day ahead).
                     let now = unix_now();
                     if !timeline_moved {
-                        let images = scenes.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span());
-                        match (radar.as_ref().and_then(|r| r.span()), images.or(sky.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span()))) {
-                            (Some((start, _)), _) => timeline.set_span(start, now + 900.0),
-                            // The pictures' span, with room past the newest.
-                            (None, Some((start, stop))) => timeline.set_span(start, (stop + (stop - start) * 0.08).max(now + (stop - start) * 0.05)),
-                            (None, None) => timeline.set_span(now - 3600.0, now + 12.0 * 3600.0),
+                        let pictures = plugin_frames.iter().flatten().map(|p| &p.raster).find(|r| !r.is_off()).and_then(|r| r.span());
+                        match pictures {
+                            // Their span, with room past the newest.
+                            Some((start, stop)) => timeline.set_span(start, (stop + (stop - start) * 0.08).max(now + ((stop - start) * 0.05).max(900.0))),
+                            None => timeline.set_span(now - 3600.0, now + 12.0 * 3600.0),
                         }
                     }
                     timeline.clear_highlights();
-                    // When each image was taken, brighter the clearer.
-                    if scenes.as_ref().is_some_and(|r| !r.is_off()) {
-                        for s in &scene_list {
-                            let (r, g, b) = mapterm::scenes::mark_rgb(s);
-                            timeline.mark(s.time, Color::Rgb(r, g, b));
+                    for p in plugin_frames.iter().flatten().filter(|p| !p.raster.is_off()) {
+                        if let (Some(c), Some((start, stop))) = (p.frames.highlight, p.raster.span()) {
+                            timeline.highlight(start, stop, c);
+                        }
+                        for f in &p.frames.frames {
+                            if let Some(c) = f.mark {
+                                timeline.mark(f.time, c);
+                            }
                         }
                     }
-                    // When each satellite picture was taken.
-                    if let Some(r) = sky.as_ref().filter(|r| !r.is_off()) {
-                        for f in r.frames().all() {
-                            timeline.mark(f.start, Color::Rgb(0xe8, 0x79, 0xf9));
-                        }
-                    }
-                    if let Some((start, stop)) = radar.as_ref().filter(|r| !r.is_off()).and_then(|r| r.span()) {
-                        timeline.highlight(start, stop, Color::Rgb(0x22, 0x36, 0x4d));
-                    }
-                    if let Some(al) = selected_alert.as_ref().and_then(|id| alerts.iter().find(|a| &a.id == id)) {
-                        let (r, g, b) = al.severity.rgb();
-                        timeline.highlight(al.from.unwrap_or(f64::MIN), al.to.unwrap_or(f64::MAX), Color::Rgb(r / 3, g / 3, b / 3));
+                    // When the feature picked is in force.
+                    if let (Some((_, f, _)), Some((p, _))) = (selected_plugin.as_ref(), plugin_picked.as_ref())
+                        && plugin_timed[*p]
+                    {
+                        let p = &f["properties"];
+                        let color = match p["color"].as_str().and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok()) {
+                            Some(c) => Color::Rgb((c >> 16) as u8 / 3, (c >> 8) as u8 / 3, c as u8 / 3),
+                            None => Color::Rgb(0x33, 0x33, 0x33),
+                        };
+                        timeline.highlight(p["from"].as_f64().unwrap_or(f64::MIN), p["to"].as_f64().unwrap_or(f64::MAX), color);
                     }
                     timeline.zone = zone();
                     timeline.render(f.buffer_mut(), tl, &clock, now);
                 }
                 let results = matches!(search, Search::Results { .. }) || finder.is_some();
-                let plane = selected.as_deref().and_then(|h| aircraft.get(h, unix_now() - adsb_delay));
-                let ship = selected_ship.and_then(|m| fleet.get(m, unix_now() - AIS_DELAY));
-                let balloon = selected_balloon.as_deref().and_then(|s| balloons.get(s, unix_now() - SONDE_DELAY));
-                let sat = sats.iter().find(|s| Some(s.norad) == selected_sat).and_then(|s| Some((s, s.at(unix_now())?)));
-                let alert = selected_alert.as_ref().and_then(|id| alerts.iter().find(|a| &a.id == id));
-                let outage = selected_outage.as_deref().and_then(|k| outages.find(k));
-                let quake = selected_quake.as_deref().and_then(|id| quakes.iter().find(|q| q.id == id));
-                let fire = selected_fire.as_deref().and_then(|id| fires.iter().find(|f| f.id == id));
                 let show_route = (route_panel && !routes.is_empty()).then_some(routes.as_slice());
-                let closure = selected_closure.as_deref().and_then(|k| closures.values().flatten().find(|c| c.key == k));
-                let tfr = selected_tfr.as_deref().and_then(|k| tfr_live.iter().chain(&tfr_standing).find(|r| r.key == k));
-                let gauge = selected_gauge.as_deref().and_then(|id| gauges.iter().find(|g| g.lid == id));
-                let site = selected_site.as_deref().and_then(|id| launch_sites.iter().find(|s| s.id == id));
                 let panel_w =
-                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || quake.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
-                        // Walking, the photo takes more of the screen.
-                        if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
+                    if results || (inspect && !picks.is_empty()) || show_route.is_some() || selected_plugin.is_some() {
+                        // Its picture may want more of the screen.
+                        let wide = selected_plugin.is_some() && plugin_panel.as_ref().is_some_and(|(_, p)| p.wide && plugin_picked.as_ref().is_some_and(|x| x.1 == p.id));
+                        if wide { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
                         0
                     };
@@ -6630,40 +4078,8 @@ async fn main() -> Result<()> {
                 // Legends for what's colored, stacked up from the map's lower left.
                 legend_rects.clear();
                 if show_legend {
-                    let mut legends: Vec<mapterm::legend::Legend> = Vec::new();
-                    legends.extend(sat_legend.clone().filter(|_| !sats.is_empty() && !live_off.contains_key("satellites")));
-                    if adsb_feed.is_some() && !aircraft.is_empty() && !live_off.contains_key("aircraft") {
-                        legends.push(mapterm::adsb::legend(&aircraft));
-                    }
-                    if ais_key.is_some() && !fleet.is_empty() && !live_off.contains_key("ships") {
-                        legends.push(mapterm::ais::legend(&fleet));
-                    }
-                    if let Some(lg) = cmap_legend.as_ref().filter(|_| a.census_map.is_some() && !live_off.contains_key("census-map")) {
-                        legends.push(lg.clone());
-                    }
-                    if a.outages && !live_off.contains_key("outages") {
-                        legends.extend(outages.legends(mapterm::outages::Level::at(cam.zoom)));
-                    }
-                    if a.floods && !gauges.is_empty() && !live_off.contains_key("gauges") {
-                        legends.push(mapterm::floods::legend(&gauges));
-                    }
-                    if a.closures && !closures.is_empty() && !live_off.contains_key("closures") {
-                        let all: Vec<mapterm::closures::Closure> = closures.values().flatten().cloned().collect();
-                        legends.push(mapterm::closures::legend(&all, unix_now()));
-                    }
-                    if a.tfrs && !(tfr_live.is_empty() && tfr_standing.is_empty()) && !live_off.contains_key("tfrs") {
-                        let all: Vec<mapterm::tfrs::Restriction> = tfr_standing.iter().chain(&tfr_live).cloned().collect();
-                        legends.push(mapterm::tfrs::legend(&all));
-                    }
-                    if a.fires && !fires.is_empty() && !live_off.contains_key("fires") {
-                        legends.push(mapterm::fires::legend(&fires));
-                    }
-                    if a.quakes.is_some() && !quakes.is_empty() && !live_off.contains_key("quakes") {
-                        legends.push(mapterm::quakes::legend(&quakes, unix_now()));
-                    }
-                    if a.traffic && !sensors.is_empty() && !live_off.contains_key("traffic") {
-                        legends.push(mapterm::traffic::legend(&sensors));
-                    }
+                    let legends: Vec<mapterm::legend::Legend> =
+                        (plugin_legends.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).flat_map(|(_, l)| l.clone())).collect();
                     let mut room = m;
                     for l in &legends {
                         let r = l.rect(room, mapterm::legend::Corner::BottomLeft);
@@ -6676,7 +4092,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 station_rows.clear();
-                photo_rect = Rect::default();
+                picture_rect = Rect::default();
                 list_rows = match &search {
                     _ if let Some(fd) = finder.as_ref() => {
                         draw_finder(f, panel, fd);
@@ -6684,81 +4100,20 @@ async fn main() -> Result<()> {
                     }
                     Search::Results { places, sel } if panel_w > 0 => draw_results(f, panel, places, *sel),
                     _ if inspect && !picks.is_empty() => draw_inspector(f, panel, &picks, sel),
-                    _ if let Some(p) = plane => {
-                        draw_aircraft(f, panel, p, unix_now(), follow, me.as_ref());
-                        Vec::new()
-                    }
-                    _ if let Some(s) = sat => {
-                        let pass = sat_pass.as_ref().filter(|p| p.0 == s.0.norad).map(|p| p.2);
-                        draw_sat(f, panel, s, sats_age, pass, unix_now(), follow, me.as_ref());
-                        Vec::new()
-                    }
-                    _ if let Some(b) = balloon => {
-                        let heard = balloons.heard_by(&b.0.latest.serial, unix_now());
-                        let from = launch_site(&launch_sites, b.0);
-                        station_rows = draw_balloon(f, panel, b, balloons.prediction(&b.0.latest.serial), &heard, from, unix_now(), follow, me.as_ref());
-                        Vec::new()
-                    }
-                    _ if !photos.is_empty() => {
-                        // The image held (the last photo's, until the new one is in).
-                        let dims = photo_img.as_ref().map(|(_, w, h, _)| (*w, *h));
-                        let loading = photos.get(photo_at).is_some_and(|p| photo_img.as_ref().is_none_or(|(id, ..)| *id != p.id));
-                        photo_rect = draw_photo(f, panel, &photos, photo_at, dims, loading, kitty, cpx, unix_now());
-                        Vec::new()
-                    }
-                    _ if let Some((place, profiles)) = census_pick.as_ref() => {
-                        draw_census(f, panel, place, profiles.as_ref(), census_key.is_some());
+                    _ if selected_plugin.is_some()
+                        && let Some((_, p)) = plugin_panel.as_ref().filter(|(i, p)| plugin_picked.as_ref().is_some_and(|(j, id)| i == j && *id == p.id)) =>
+                    {
+                        let moves = plugin_picked.as_ref().and_then(|(i, id)| plugin_moving[*i].at(id, unix_now()));
+                        let size = picture.as_ref().map(|(_, w, h, _)| (*w, *h));
+                        (station_rows, picture_rect) = draw_plugin_panel(f, panel, p, moves.map(|_| follow), kitty.then_some(size), cpx);
                         Vec::new()
                     }
                     _ if let Some((layer, feat, along)) = selected_plugin.as_ref() => {
                         draw_plugin_feature(f, panel, layer, feat, *along);
                         Vec::new()
                     }
-                    _ if let Some(s) = site => {
-                        // The balloons followed that went up from it.
-                        let launched: Vec<(String, f64)> = balloons
-                            .serials()
-                            .filter_map(|sn| balloons.get(sn, unix_now() - SONDE_DELAY))
-                            .filter(|(b, _)| launch_site(&launch_sites, b).is_some_and(|x| x.id == s.id))
-                            .map(|(b, at)| (b.latest.serial.clone(), at.alt.unwrap_or(0.0)))
-                            .collect();
-                        draw_site(f, panel, s, &launched, unix_now());
-                        Vec::new()
-                    }
-                    _ if let Some(s) = ship => {
-                        draw_ship(f, panel, s, unix_now(), follow, me.as_ref());
-                        Vec::new()
-                    }
-                    _ if let Some(g) = gauge => {
-                        draw_gauge(f, panel, g, gauge_details.get(&g.lid).and_then(Option::as_ref));
-                        Vec::new()
-                    }
-                    _ if let Some(c) = closure => {
-                        draw_closure(f, panel, c);
-                        Vec::new()
-                    }
-                    _ if let Some(r) = tfr => {
-                        draw_tfr(f, panel, r, r.notam.as_ref().and_then(|n| tfr_notams.get(n)).and_then(Option::as_ref));
-                        Vec::new()
-                    }
-                    _ if let Some(fi) = fire => {
-                        draw_fire(f, panel, fi, fire_perimeters.contains_key(&fi.id));
-                        Vec::new()
-                    }
-                    _ if let Some(q) = quake => {
-                        draw_quake(f, panel, q);
-                        Vec::new()
-                    }
-                    _ if let Some(al) = alert => {
-                        draw_alert(f, panel, al);
-                        Vec::new()
-                    }
-                    _ if let Some(o) = outage => {
-                        draw_outage(f, panel, o);
-                        Vec::new()
-                    }
                     _ if let Some(r) = show_route => {
-                        draw_route(f, panel, r, route_pick, &route_traffic);
+                        draw_route(f, panel, r, route_pick);
                         Vec::new()
                     }
                     _ => Vec::new(),
@@ -6768,11 +4123,9 @@ async fn main() -> Result<()> {
                 }
                 if show_help {
                     let on = HelpOn {
-                        radar: radar.is_some(),
-                        alerts: a.alerts,
-                        outages: a.outages,
-                        live: adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some(),
-                        sats: a.sats.is_some(),
+                        radar: plugin_frames.iter().any(Option::is_some),
+                        alerts: plugin_timed.contains(&true),
+                        live: plugin_moving.iter().any(|m| !m.is_empty()),
                     };
                     draw_help(f, main, on);
                 }
@@ -6860,164 +4213,27 @@ async fn main() -> Result<()> {
                         None => spans.push(Span::styled(format!("{name} "), dim)),
                     }
                 }
-                if a.sats.is_some() && !live_off.contains_key("satellites") {
-                    let st = TStyle::new().fg(Color::Rgb(127, 178, 255));
-                    let of = sat_filter.describe();
-                    spans.push(Span::styled(format!("◇ {} sats{of} ", sats.len()), st));
-                }
-                if a.towers && !live_off.contains_key("towers") {
-                    let text = if towers.is_empty() {
-                        "Ψ … ".to_string()
-                    } else if cam.zoom < TOWERS_MIN_ZOOM {
-                        "Ψ zoom in for towers ".to_string()
-                    } else {
-                        let vp = Viewport::new(&cam, map_area);
-                        let (w, n) = vp.cell_to_lonlat(0, 0);
-                        let (e, s) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                        let inview = towers.iter().filter(|t| t.lon >= w && t.lon <= e && t.lat >= s && t.lat <= n).count();
-                        format!("Ψ {} towers ", thousands(inview))
-                    };
-                    spans.push(Span::styled(text, TStyle::new().fg(Color::Rgb(0x8a, 0xa4, 0xc8))));
-                }
-                if a.nasa.is_some() && !live_off.contains_key("nasa") {
-                    let flying = nasa_flights.iter().filter(|f| unix_now() - f.t <= mapterm::csbf::RECENT).count();
-                    let text = match (flying, status.get("nasa").and_then(|s| s.updated)) {
-                        (_, None) => "◓ … ".to_string(),
-                        (0, _) => "◓ no NASA balloons flying ".to_string(),
-                        (n, _) => format!("◓ {n} NASA balloon{} ", if n == 1 { "" } else { "s" }),
-                    };
-                    spans.push(Span::styled(text, TStyle::new().fg(Color::Rgb(0xff, 0x6b, 0x6b))));
-                }
-                if a.sondes && !live_off.contains_key("balloons") {
-                    let st = TStyle::new().fg(Color::Rgb(127, 178, 255));
-                    spans.push(Span::styled(format!("▲ {} sondes{} ", balloons.len(), sonde_state), st));
-                }
-                if ais_key.is_some() && !live_off.contains_key("ships") {
-                    let st = TStyle::new().fg(Color::Rgb(127, 178, 255));
-                    let text = if cam.zoom < AIS_MIN_ZOOM { "⛴ zoom in for ships ".to_string() } else { format!("⛴ {}{} ", fleet.len(), ais_state) };
-                    spans.push(Span::styled(text, st));
-                }
-                if adsb_feed.is_some() && !live_off.contains_key("aircraft") {
-                    let st = TStyle::new().fg(Color::Rgb(127, 178, 255));
-                    let text = match aircraft_retry.map(|t| t.saturating_duration_since(Instant::now())) {
-                        _ if cam.zoom < ADSB_MIN_ZOOM => "✈ zoom in for aircraft ".to_string(),
-                        Some(w) if !w.is_zero() => format!("✈ paused {} s ", w.as_secs() + 1),
-                        _ => {
-                            // Balloons and airships in the feed, counted on their own.
-                            let lta_n = aircraft.all().filter(|a| a.is_balloon()).count();
-                            let lta = if lta_n > 0 { format!(" · ◓ {lta_n} lighter than air") } else { String::new() };
-                            match aircraft_quota {
-                                Some(q) => format!("✈ {}{lta} · {} left ", aircraft.len(), q.remaining),
-                                None => format!("✈ {}{lta} ", aircraft.len()),
-                            }
-                        }
-                    };
-                    spans.push(Span::styled(text, st));
-                }
-                if a.alerts {
-                    let now_in = alerts.iter().filter(|al| al.in_force(clock_t)).count();
-                    let want = alerts.iter().filter(|al| al.geometry.is_none()).flat_map(|al| &al.zones).collect::<std::collections::HashSet<_>>();
-                    let have = want.iter().filter(|z| alert_zones.contains_key(**z)).count();
-                    let more = if have < want.len() { format!(" (areas {have}/{})", want.len()) } else { String::new() };
-                    spans.push(Span::styled(format!("⚠ {now_in}{more} "), TStyle::new().fg(Color::Rgb(0xff, 0xa6, 0x4d))));
-                }
-                if a.floods {
-                    let st = TStyle::new().fg(Color::Rgb(0x4f, 0xa3, 0xff));
-                    let flooding = gauges.iter().filter(|g| g.worst() >= mapterm::floods::Category::Minor).count();
-                    let text = if cam.zoom < mapterm::floods::MIN_ZOOM {
-                        "◆ zoom in for gauges ".to_string()
-                    } else if gauges.is_empty() {
-                        "◆ … ".to_string()
-                    } else {
-                        format!("◆ {} gauges{} ", gauges.len(), if flooding > 0 { format!(" · {flooding} flooding") } else { String::new() })
-                    };
-                    spans.push(Span::styled(text, st));
-                }
                 if let Some(r) = &route {
                     let st = TStyle::new().fg(Color::Rgb(0x22, 0xd3, 0xee));
-                    let with = route_traffic.get(route_pick).cloned().flatten().map(|e| format!(" ({} with traffic)", mapterm::route::duration(e.seconds))).unwrap_or_default();
-                    spans.push(Span::styled(format!("⮕ {} · {}{with} ", mapterm::route::distance(r.miles), mapterm::route::duration(r.seconds)), st));
+                    spans.push(Span::styled(format!("⮕ {} · {} ", mapterm::route::distance(r.miles), mapterm::route::duration(r.seconds)), st));
                 } else if route_asking {
                     spans.push(Span::styled("⮕ routing… ", TStyle::new().fg(Color::Rgb(0x22, 0xd3, 0xee))));
                 }
-                if a.traffic && !live_off.contains_key("traffic") {
-                    let slow = sensors.iter().filter(|s| s.level() >= mapterm::traffic::Level::Heavy).count();
-                    let text = if sensors.is_empty() { "● traffic … ".to_string() } else { format!("● {} speed sensors · {slow} under 35 mph ", sensors.len()) };
-                    spans.push(Span::styled(text, TStyle::new().fg(Color::Rgb(0x22, 0xc5, 0x5e))));
+                for (p, said) in plugin_status.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))) {
+                    // The picture showing says what it is; else the plugin does.
+                    let picture = plugin_frames[p].as_ref().and_then(|x| x.frames.at(x.raster.shown_time()?)?.status.as_ref());
+                    if let Some(t) = picture {
+                        let when = t.time.map(|at| format!(" {} ({} old)", hhmm(at), mapterm::sources::span((unix_now() - at).max(0.0)))).unwrap_or_default();
+                        spans.push(Span::styled(format!("{}{when} ", t.text), text_style(t)));
+                    } else if let Some(t) = said {
+                        spans.push(Span::styled(format!("{} ", t.text.replace("{shown}", &thousands(plugin_force[p].1))), text_style(t)));
+                    }
                 }
-                if a.closures && !live_off.contains_key("closures") {
-                    let st = TStyle::new().fg(Color::Rgb(0xff, 0x7a, 0x32));
-                    let now = unix_now();
-                    let shown = closures.values().flatten().filter(|c| c.shown(now));
-                    let (planned, current): (Vec<_>, Vec<_>) = shown.partition(|c| c.planned(now));
-                    let text = if closures.is_empty() { "━ … ".to_string() } else { format!("━ {} closures · {} planned ", current.len(), planned.len()) };
-                    spans.push(Span::styled(text, st));
-                }
-                if a.tfrs && !live_off.contains_key("tfrs") {
-                    let st = TStyle::new().fg(Color::Rgb(0xc8, 0x4d, 0xe8));
-                    let text = if tfr_live.is_empty() { "⛔ … ".to_string() } else { format!("⛔ {} TFRs ", tfr_live.len()) };
-                    spans.push(Span::styled(text, st));
-                }
-                if a.fires && !live_off.contains_key("fires") {
-                    let st = TStyle::new().fg(Color::Rgb(0xff, 0x45, 0x3a));
-                    let wild = fires.iter().filter(|f| f.kind != "RX").count();
-                    let text = if fires.is_empty() { "✹ … ".to_string() } else { format!("✹ {wild} wildfires · {} perimeters ", fire_perimeters.len()) };
-                    spans.push(Span::styled(text, st));
-                }
-                if let Some(period) = a.quakes.filter(|_| !live_off.contains_key("quakes")) {
-                    let st = TStyle::new().fg(Color::Rgb(0xff, 0x9f, 0x0a));
-                    let biggest = quakes.iter().filter(|q| q.mag.is_some()).max_by(|a, b| a.mag.unwrap_or(0.0).total_cmp(&b.mag.unwrap_or(0.0)));
-                    let text = match biggest {
-                        Some(q) => format!("◉ {} quakes ({}) · {} ", quakes.len(), period.label(), mapterm::quakes::mag_text(q)),
-                        None => format!("◉ … ({}) ", period.label()),
-                    };
-                    spans.push(Span::styled(text, st));
-                }
-                if a.outages && !live_off.contains_key("outages") {
-                    let st = TStyle::new().fg(Color::Rgb(0xff, 0xb4, 0x46));
-                    let totals = outages.totals();
-                    let text = if totals.is_empty() {
-                        "⚡ … ".to_string()
-                    } else {
-                        let each: Vec<String> = totals.iter().map(|(st, n)| format!("{st} {}", thousands(*n as usize))).collect();
-                        format!("⚡ {} out ", each.join(" · "))
-                    };
-                    spans.push(Span::styled(text, st));
-                }
-                // The clock: live, or stopped (or playing) at a time; then the radar scan shown
-                // and how old it is (live, the latest scan is a few minutes old).
+                // The clock: live, or stopped (or playing) at a time.
                 if timeline_area.height > 0 {
                     let (badge, color) = timeline.badge(&clock);
                     let when = if clock.is_live() { String::new() } else { format!(" · {} ago", mapterm::sources::span((unix_now() - clock.time()).max(0.0))) };
                     spans.insert(0, Span::styled(format!(" {badge}{when}"), TStyle::new().fg(color).add_modifier(ratatui::style::Modifier::BOLD)));
-                }
-                if let Some(r) = scenes.as_ref().filter(|r| !r.is_off()) {
-                    let shown = r.shown_time().and_then(|t| scene_list.iter().find(|s| s.time == t));
-                    let text = match shown {
-                        Some(s) => {
-                            let cloud = s.cloud.map_or(String::new(), |c| format!(" · {c:.0}% cloud"));
-                            format!("▣ {} {}{cloud} ", s.label(), mapterm::gibs::day(s.time))
-                        }
-                        None if scenes_asking => "▣ searching… ".into(),
-                        None if draw_cam.zoom < mapterm::scenes::MIN_ZOOM as f64 => format!("▣ zoom to {} ", mapterm::scenes::MIN_ZOOM),
-                        None => format!("▣ {} images ", scene_list.len()),
-                    };
-                    spans.push(Span::styled(text, dim));
-                }
-                if let (Some(r), Some(kind)) = (sky.as_ref().filter(|r| !r.is_off()), sky_kind) {
-                    let when = r.shown_time().map_or("…".to_string(), |t| {
-                        if kind == mapterm::gibs::Sky::Viirs { mapterm::gibs::day(t) } else { format!("{} ({} old)", hhmm(t), mapterm::sources::span((unix_now() - t).max(0.0))) }
-                    });
-                    spans.push(Span::styled(format!("◐ {} {when} ", kind.label()), dim));
-                }
-                if let Some(r) = radar.as_ref().filter(|r| !r.is_off()) {
-                    match r.shown_time() {
-                        Some(t) => {
-                            let age = mapterm::sources::span((unix_now() - t).max(0.0));
-                            spans.push(Span::styled(format!("☂ scan {} ({age} old) ", hhmm(t)), dim));
-                        }
-                        None => spans.push(Span::styled("☂ … ", dim)),
-                    }
                 }
                 spans.push(Span::styled(format!("{frame_ms:.0} ms "), dim));
                 // The view tab over the map: a plugin's chart of the picked feature.
@@ -7053,47 +4269,25 @@ async fn main() -> Result<()> {
                     Some(sw) => {
                         let loading = style_loading.is_some() || imagery_loading.is_some() || want_base.is_some();
                         let ov: Vec<(bool, bool)> = overlay_on.iter().enumerate().map(|(i, on)| (*on, overlay_loading.contains(&i))).collect();
-                        let radar_on = radar.as_ref().is_some_and(|r| !r.is_off());
-                        let live_on = |i: usize| {
-                            let key = mapterm::basemaps::LIVE[i].key;
-                            if key == "radar" { radar_on } else { !live_off.contains_key(key) }
+                        // The data layers, then the plugins.
+                        let data_on = |i: usize| match i.checked_sub(legend.len()) {
+                            Some(p) => !data_off.contains_key(&format!("plugin-{p}")),
+                            None => !data_off.contains_key(&legend[i].0),
                         };
-                        // Not started (enter starts it), waiting for its first data, on, off.
-                        let live_state = |i: usize| -> (&'static str, Option<&'static str>) {
-                            let key = mapterm::basemaps::LIVE[i].key;
-                            if !live_running.contains(&i) {
-                                ("○", Some("not started · enter starts it"))
-                            } else if !live_on(i) {
-                                ("☐", None)
-                            } else if status.get(key).is_none_or(|s| s.updated.is_none()) && !matches!(key, "satellites" | "gauges" | "mapillary") {
-                                ("◌", Some("starting…"))
-                            } else {
-                                ("☑", None)
-                            }
-                        };
-                        let data_on = |i: usize| legend.get(i).is_none_or(|(id, _)| !data_off.contains_key(id));
                         let now = unix_now();
                         let source = |row: mapterm::basemaps::Row| -> Option<(String, String)> {
                             use mapterm::basemaps::Row;
                             match row {
-                                Row::Live(i) => {
-                                    let key = mapterm::basemaps::LIVE[i].key;
-                                    let d = mapterm::sources::live_desc(key)?;
-                                    let st = status.get(key).cloned().unwrap_or_default();
-                                    let n = st.features.map(|n| format!("{} · ", thousands(n))).unwrap_or_default();
-                                    let off = if live_on(i) { "" } else { "off · " };
-                                    // Tracks are drawn a little in the past, to move smoothly between reports.
-                                    let latency = match key {
-                                        "aircraft" => Some(adsb_delay),
-                                        "ships" => Some(AIS_DELAY),
-                                        "balloons" => Some(SONDE_DELAY),
-                                        _ => None,
-                                    };
-                                    let behind = latency.map(|l| format!(" · drawn {} behind", mapterm::sources::span(l))).unwrap_or_default();
-                                    Some((
-                                        format!("{off}{n}{}", st.describe(now)),
-                                        format!("{} {} · {}{behind} · {}", d.time.mark(), d.time.label(), d.origin, d.credit),
-                                    ))
+                                Row::Data(i) if i >= legend.len() => {
+                                    let p = i - legend.len();
+                                    let h = plugin_health.get(p)?;
+                                    let off = if data_on(i) { "" } else { "off · " };
+                                    let n = h.features.map(|n| format!("{} · ", thousands(n))).unwrap_or_default();
+                                    let credit = map.source(&format!("plugin-{p}")).and_then(MapSource::attribution).map(|c| format!(" · {c}")).unwrap_or_default();
+                                    // Things that move are drawn a little in the past, to glide between reports.
+                                    let delay = plugin_moving.get(p).map_or(0.0, |m| m.timing().delay);
+                                    let behind = if delay > 0.0 { format!(" · drawn {} behind", mapterm::sources::span(delay)) } else { String::new() };
+                                    Some((format!("{off}{n}{}", h.describe(now)), format!("· plugin · {}{behind}{credit}", short_path(&plugin_progs[p], 56))))
                                 }
                                 Row::Data(i) => {
                                     let (id, _) = legend.get(i)?;
@@ -7107,31 +4301,25 @@ async fn main() -> Result<()> {
                                 _ => None,
                             }
                         };
-                        draw_switcher(f, map_area, sw, &bases, base_at, loading, labels, vector, &ov, &live_state, &data_on, show_legend, &source)
+                        draw_switcher(f, map_area, sw, &bases, base_at, loading, labels, vector, &ov, &data_on, legend.len(), show_legend, &source)
                     }
                     None => (Rect::default(), Vec::new()),
                 };
                 // Credits of the sources being drawn, as the style or tiles give them.
                 let mut credits = map.attributions(cam.zoom);
-                // The aircraft feed's credit (ODbL for adsb.lol) first, where it isn't cut off.
-                if let Some(f) = &adsb_feed {
-                    credits.retain(|c| *c != f.attribution);
-                    credits.insert(0, f.attribution.clone());
-                }
-                // Satellites drawn as an image have their style layer hidden, but they're on
-                // the map all the same: their credit stays.
-                if sat_dots
-                    && let Some(c) = map.source(SATS).and_then(MapSource::attribution)
-                    && !credits.iter().any(|x| x == c)
-                {
-                    credits.push(c.to_string());
+                // The feeds of things that move first, where they aren't cut off (many ask for it).
+                for i in (0..plugin_moving.len()).rev().filter(|i| !plugin_moving[*i].is_empty() && !data_off.contains_key(&format!("plugin-{i}"))) {
+                    if let Some(c) = map.source(&format!("plugin-{i}-moving")).and_then(MapSource::attribution).map(str::to_string) {
+                        credits.retain(|x| *x != c);
+                        credits.insert(0, c);
+                    }
                 }
                 if route.is_some() && !credits.iter().any(|c| c == mapterm::route::CREDIT) {
                     credits.push(mapterm::route::CREDIT.to_string());
                 }
                 let mut credit_items = if credits.is_empty() { vec![basemap_name.clone()] } else { credits };
                 // With a live or hazard layer on, mapterm's disclaimer after the credits.
-                if live_data {
+                if plugin_live.contains(&true) {
                     credit_items.push(DISCLAIMER.to_string());
                 }
                 let credits = credit_items.join(" · ");
@@ -7163,13 +4351,6 @@ async fn main() -> Result<()> {
                     spans.insert(0, Span::styled(b.clone(), st));
                     let views = if plugin_views.iter().any(|v| !v.is_empty()) { "· 2 telemetry " } else { "" };
                     spans.insert(1, Span::styled(format!("{}{views}", if plugin_variants.iter().any(|v| v.len() > 1) { " { } flight · T track " } else { " { } step " }), dim));
-                }
-                // Walk mode says so, with its keys.
-                if walking {
-                    let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(0x05, 0xcb, 0x63)).add_modifier(ratatui::style::Modifier::BOLD);
-                    let busy = if walk.is_none() { " stepping…" } else { "" };
-                    spans.insert(0, Span::styled(format!(" ⇡ WALK {}{busy} ", mapterm::mapillary::compass8(facing)), st));
-                    spans.insert(1, Span::styled(" W/S step · A/D turn · Q/E older/newer · esc ", dim));
                 }
                 // While naming a place, the status line is its prompt.
                 if let Some(name) = &place_naming {
@@ -7247,18 +4428,18 @@ async fn main() -> Result<()> {
             frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
             if sync {
                 let mut out = std::io::stdout();
-                // The street-level photo, in the panel (taken down when it closes or changes).
-                let want = photo_img.as_ref().filter(|_| photo_rect.width > 0 && kitty).map(|(id, ..)| (id.clone(), photo_rect));
-                if want != photo_placed {
-                    // A new photo replaces the old one in place (same image id): taking it
+                // The picture in a panel (taken down when it closes or changes).
+                let want = picture.as_ref().filter(|_| picture_rect.width > 0 && kitty).map(|(id, ..)| (id.clone(), picture_rect));
+                if want != picture_placed {
+                    // A new one replaces the old in place (same image id): taking it
                     // down first would flash. Only taken down when there's none to show.
-                    if photo_placed.is_some() && want.is_none() {
-                        out.write_all(mapterm::kitty::free(PHOTO_IMAGE).as_bytes())?;
+                    if picture_placed.is_some() && want.is_none() {
+                        out.write_all(mapterm::kitty::free(PICTURE_IMAGE).as_bytes())?;
                     }
-                    if let (Some((_, w, h, rgba)), Some((_, r))) = (photo_img.as_ref(), want.as_ref()) {
-                        out.write_all(mapterm::kitty::show_rgba(PHOTO_IMAGE, *w, *h, rgba, r.x, r.y, r.width, r.height, 1, shm).as_bytes())?;
+                    if let (Some((_, w, h, rgba)), Some((_, r))) = (picture.as_ref(), want.as_ref()) {
+                        out.write_all(mapterm::kitty::show_rgba(PICTURE_IMAGE, *w, *h, rgba, r.x, r.y, r.width, r.height, 1, shm).as_bytes())?;
                     }
-                    photo_placed = want;
+                    picture_placed = want;
                 }
                 // The view tab's chart, sent once and placed over the tab, a pixel a pixel.
                 // (The last one drawn of the same feature stays up while a new one is drawn.)
@@ -7331,7 +4512,7 @@ async fn main() -> Result<()> {
                     last_panel = panel_area;
                     last_switcher = switcher_rect;
                     trails_dirty = true;
-                    sat_dots_drawn = Instant::now() - Duration::from_secs(10);
+                    dots_drawn = Instant::now() - Duration::from_secs(10);
                 }
                 if smooth_on {
                     // Declare after drawing, in the same synchronized update as the cells.
@@ -7347,25 +4528,14 @@ async fn main() -> Result<()> {
                     if trails_cam != Some(view) {
                         trails_cam = Some(view);
                         trails_moved = Instant::now();
-                        for (id, shown) in [(TRAIL_IMAGE, &mut trails_shown.0), (SHIP_TRAIL_IMAGE, &mut trails_shown.1), (PATH_IMAGE, &mut trails_shown.2), (BALLOON_TRAIL_IMAGE, &mut trails_shown.3)] {
-                            if std::mem::take(shown) {
-                                out.write_all(mapterm::kitty::free(id).as_bytes())?;
+                        for (i, shown) in moving_shown.iter_mut().enumerate() {
+                            if std::mem::take(&mut shown[0]) {
+                                out.write_all(mapterm::kitty::free(moving_images(i)[0]).as_bytes())?;
                             }
                         }
                     }
                     let settled = trails_moved.elapsed() >= Duration::from_millis(150) && !ctl.animating();
-                    // Paths: the selected satellite's ground track, and the selected balloon's
-                    // predicted flight to its landing.
-                    let mut path_lines: Vec<mapterm::timeseries::Line> = sats
-                        .iter()
-                        .find(|s| Some(s.norad) == selected_sat)
-                        .map(|s| s.track(unix_now(), s.period_min()).into_iter().map(|p| (p, (127, 178, 255))).collect())
-                        .unwrap_or_default();
-                    if let Some(p) = selected_balloon.as_deref().and_then(|s| balloons.prediction(s)) {
-                        path_lines.push((p.path.iter().map(|&(_, lon, lat, _)| (lon, lat)).collect(), (127, 178, 255)));
-                    }
-                    let hidden =
-                        (adsb_feed.is_some() && !trails_shown.0) || (ais_key.is_some() && !trails_shown.1) || (!path_lines.is_empty() && !trails_shown.2) || (a.sondes && !trails_shown.3);
+                    let hidden = plugin_moving.iter().zip(&moving_shown).any(|(m, s)| m.timing().trail > 0.0 && !m.is_empty() && !s[0]);
                     if settled && ((trails_dirty && trails_drawn.elapsed() >= Duration::from_secs(1)) || (hidden && trails_dirty)) {
                         trails_dirty = false;
                         trails_drawn = Instant::now();
@@ -7373,93 +4543,70 @@ async fn main() -> Result<()> {
                         let (w, h) = ((map_area.width as f64 * cpx.0).round() as u32, (map_area.height as f64 * cpx.1).round() as u32);
                         let vp = Viewport::new(&cam, map_area);
                         let now = unix_now();
-                        let sets: [TrailSet; 3] = [
-                            (a.sondes && !live_off.contains_key("balloons"), balloons.trail_paths().collect(), now - SONDE_DELAY, SONDE_TRAIL, BALLOON_TRAIL_IMAGE, -12, &mut trails_shown.3),
-                            (
-                                adsb_feed.is_some() && !live_off.contains_key("aircraft"),
-                                mapterm::adsb::trail_paths(&aircraft).collect(),
-                                now - adsb_delay,
-                                ADSB_TRAIL,
-                                TRAIL_IMAGE,
-                                -10,
-                                &mut trails_shown.0,
-                            ),
-                            (ais_key.is_some() && !live_off.contains_key("ships"), fleet.trail_paths().collect(), now - AIS_DELAY, AIS_TRAIL, SHIP_TRAIL_IMAGE, -11, &mut trails_shown.1),
-                        ];
-                        for (on, paths, t, secs, id, z, shown) in sets {
-                            let any = paths.iter().any(|(p, _)| p.trail_samples(t, secs).len() >= 2);
-                            if !on || !any {
-                                if std::mem::take(shown) {
+                        // Each plugin's under its things, the later over the earlier.
+                        for (i, m) in plugin_moving.iter().enumerate() {
+                            let paths = if data_off.contains_key(&format!("plugin-{i}")) { Vec::new() } else { m.trail_paths(now) };
+                            let id = moving_images(i)[0];
+                            if paths.is_empty() {
+                                if std::mem::take(&mut moving_shown[i][0]) {
                                     out.write_all(mapterm::kitty::free(id).as_bytes())?;
                                 }
                                 continue;
                             }
-                            let mut rgba = mapterm::timeseries::render_trails(paths, t, secs, &vp, w, h, cpx);
+                            let timing = m.timing();
+                            let mut rgba = mapterm::timeseries::render_trails(paths, now - timing.delay, timing.trail, &vp, w, h, cpx);
                             punch(&mut rgba, w, map_area, &holes, cpx);
-                            out.write_all(
-                                mapterm::kitty::show_rgba(id, w, h, &rgba, map_area.x, map_area.y, map_area.width, map_area.height, z, shm).as_bytes(),
-                            )?;
-                            *shown = true;
+                            let z = -100 + i.min(80) as i32;
+                            out.write_all(mapterm::kitty::show_rgba(id, w, h, &rgba, map_area.x, map_area.y, map_area.width, map_area.height, z, shm).as_bytes())?;
+                            moving_shown[i][0] = true;
                         }
-                        if path_lines.is_empty() {
-                            if std::mem::take(&mut trails_shown.2) {
-                                out.write_all(mapterm::kitty::free(PATH_IMAGE).as_bytes())?;
-                            }
-                        } else {
-                            let mut rgba = mapterm::timeseries::render_lines(&path_lines, &vp, w, h, cpx);
-                            punch(&mut rgba, w, map_area, &holes, cpx);
-                            out.write_all(
-                                mapterm::kitty::show_rgba(PATH_IMAGE, w, h, &rgba, map_area.x, map_area.y, map_area.width, map_area.height, -9, shm).as_bytes(),
-                            )?;
-                            trails_shown.2 = true;
-                        }
-                        dlog(|| format!("trails: {w}x{h} px, {:.1} ms, shown {trails_shown:?}", t_trails.elapsed().as_secs_f64() * 1000.0));
+                        dlog(|| format!("trails: {w}x{h} px, {:.1} ms, shown {moving_shown:?}", t_trails.elapsed().as_secs_f64() * 1000.0));
                     }
                     // (The images drawn here use the true camera, not the one on the cell grid:
                     // with smooth scrolling they land where the shifted text does.)
-                    // Satellites as dots with their names, five times a second once the map is
-                    // still; the cell glyphs and text names stand in while it moves. Full
-                    // resolution when there are names to draw (text needs it), else half,
-                    // scaled up by the terminal (dots don't).
-                    let want_dots = !sats.is_empty() && settled && !live_off.contains_key("satellites");
-                    if want_dots && sat_dots_drawn.elapsed() >= sat_every {
-                        sat_dots_drawn = Instant::now();
-                        // Full resolution when there's text to draw: names, or the selected one's.
-                        let named = sats.iter().any(|s| !s.is_starlink());
-                        let scale = if named || selected_sat.is_some() { 1.0 } else { 0.5 };
-                        let (w, h) = ((map_area.width as f64 * cpx.0 * scale).round() as u32, (map_area.height as f64 * cpx.1 * scale).round() as u32);
-                        let vp = Viewport::new(&cam, map_area);
-                        // Low orbit crosses the ground at about 7 km/s: redraw so it moves ~1 px a frame,
-                        // from 4 to 15 times a second (zoomed out it barely moves).
-                        let px_per_km = cpx.0 / vp.km_per_col(draw_cam.lat).max(1e-6);
-                        let fps = (7.0 * px_per_km).ceil().clamp(4.0, 15.0);
-                        sat_every = Duration::from_secs_f64(1.0 / fps);
-                        let at = ephemeris.positions(&sats, unix_now());
-                        let mut rgba = mapterm::satellites::render_dots_at(
-                            &sats,
-                            &at,
-                            &vp,
-                            w,
-                            h,
-                            (cpx.0 * scale, cpx.1 * scale),
-                            named,
-                            selected_sat,
-                            &sat_coloring,
-                        );
-                        punch(&mut rgba, w, map_area, &holes, (cpx.0 * scale, cpx.1 * scale));
-                        out.write_all(
-                            mapterm::kitty::show_rgba(SAT_IMAGE, w, h, &rgba, map_area.x, map_area.y, map_area.width, map_area.height, -8, shm).as_bytes(),
-                        )?;
-                        if !sat_dots {
-                            sat_dots = true;
-                            let _ = map.set_visibility(SATS, false);
+                    // Plugins' things as dots with their names, some times a second once the map
+                    // is still; the cell glyphs and text names stand in while it moves. Full
+                    // resolution when there are names to draw (text needs it), else half, scaled
+                    // up by the terminal (dots don't).
+                    let due = dots_drawn.elapsed() >= dots_every;
+                    let mut fastest = 0.0f64;
+                    for (i, m) in plugin_moving.iter().enumerate().filter(|(i, _)| plugin_dots[*i]) {
+                        let want = !m.is_empty() && settled && !data_off.contains_key(&format!("plugin-{i}"));
+                        let things = format!("plugin-{i}-moving");
+                        let layers: Vec<String> =
+                            map.layer_ids().into_iter().filter(|l| map.layer(l).is_some_and(|l| l.source.as_deref() == Some(&things))).map(str::to_string).collect();
+                        if want && due {
+                            let chosen = plugin_picked.as_ref().filter(|(p, _)| *p == i && selected_plugin.is_some()).map(|(_, id)| id.as_str());
+                            // Full resolution when there's text to draw.
+                            let named = m.labeled();
+                            let scale = if named || chosen.is_some() { 1.0 } else { 0.5 };
+                            let (w, h) = ((map_area.width as f64 * cpx.0 * scale).round() as u32, (map_area.height as f64 * cpx.1 * scale).round() as u32);
+                            let vp = Viewport::new(&cam, map_area);
+                            // Low orbit crosses the ground at about 7 km/s: redraw so it moves
+                            // ~1 px a frame, from 4 to 15 times a second.
+                            fastest = fastest.max((7.0 * cpx.0 / vp.km_per_col(draw_cam.lat).max(1e-6)).ceil().clamp(4.0, 15.0));
+                            let mut rgba = m.render_dots(unix_now(), &vp, w, h, (cpx.0 * scale, cpx.1 * scale), named, chosen);
+                            punch(&mut rgba, w, map_area, &holes, (cpx.0 * scale, cpx.1 * scale));
+                            out.write_all(
+                                mapterm::kitty::show_rgba(moving_images(i)[1], w, h, &rgba, map_area.x, map_area.y, map_area.width, map_area.height, -8, shm).as_bytes(),
+                            )?;
+                            if !std::mem::replace(&mut moving_shown[i][1], true) {
+                                for l in &layers {
+                                    let _ = map.set_visibility(l, false);
+                                }
+                            }
+                        } else if !want && std::mem::take(&mut moving_shown[i][1]) {
+                            out.write_all(mapterm::kitty::free(moving_images(i)[1]).as_bytes())?;
+                            for l in &layers {
+                                let _ = map.set_visibility(l, true);
+                            }
+                            // Bring the text layer up to date right away.
+                            moving_drawn[i] = Instant::now() - Duration::from_secs(10);
                         }
-                    } else if !want_dots && sat_dots {
-                        sat_dots = false;
-                        out.write_all(mapterm::kitty::free(SAT_IMAGE).as_bytes())?;
-                        let _ = map.set_visibility(SATS, true);
-                        // Bring the text layer up to date right away.
-                        sats_drawn = Instant::now() - Duration::from_secs(10);
+                    }
+                    if fastest > 0.0 {
+                        dots_drawn = Instant::now();
+                        dots_every = Duration::from_secs_f64(1.0 / fastest);
                     }
                 }
                 if kitty {
@@ -7591,11 +4738,9 @@ async fn main() -> Result<()> {
                 if req.source == raster_id && throttled_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
                     continue;
                 }
-                if radar.as_ref().is_some_and(|r| r.owns(&req.source)) && !radar_bucket.take() {
-                    held_back = true;
-                    continue;
-                }
-                if (sky.as_ref().is_some_and(|r| r.owns(&req.source)) || scenes.as_ref().is_some_and(|r| r.owns(&req.source))) && !sky_bucket.take() {
+                if let Some(p) = plugin_frames.iter_mut().flatten().find(|p| p.raster.owns(&req.source))
+                    && !p.bucket.take()
+                {
                     held_back = true;
                     continue;
                 }
@@ -7613,39 +4758,64 @@ async fn main() -> Result<()> {
                 spawn_load(req, tx.clone());
             }
 
-            // --sondes: follow a circle around the view (1.5 times the view, 100 to 800 km), a
-            // new one once the view leaves it, asking SondeHub's API at most once a minute.
-            if a.sondes && map_area.width > 0 && !ctl.animating() {
-                let (lon, lat, view_nm) = view_circle(&cam, map_area);
-                let view_m = view_nm * 1852.0;
-                let inside = sonde_area.is_some_and(|(_, (alat, alon, r))| mapterm::adsb::distance_nm((lon, lat), (alon, alat)) * 1852.0 + view_m <= r);
-                if !inside && sonde_area.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(60)) {
-                    let area = (lat, lon, (view_m * 1.5).clamp(100_000.0, 800_000.0));
-                    dlog(|| format!("sondes: area {area:?}"));
-                    sonde_area = Some((Instant::now(), area));
-                    let _ = sonde_area_tx.send(Some(area));
-                }
-                sonde_sel_tx.send_if_modified(|v| {
-                    let changed = *v != selected_balloon;
-                    if changed {
-                        v.clone_from(&selected_balloon);
+            // The serving plugins: what's selected, and the area in view once it's still.
+            if !plugin_send.is_empty() {
+                let want = plugin_picked.clone().filter(|(_, id)| selected_plugin.is_some() && !id.is_empty());
+                let width = plugin_panel_width(map_area.width);
+                if want != plugin_told {
+                    if let Some((i, _)) = plugin_told.as_ref().filter(|t| want.as_ref().is_none_or(|w| w.0 != t.0)) {
+                        let _ = plugin_send[*i].send(ToPlugin::Select(None, width));
                     }
-                    changed
-                });
-            }
-            // Quakes: again when the feed changes, another is selected, or a minute on (their
-            // colors go by age).
-            if a.quakes.is_some() && (quakes_new || selected_quake != quakes_shown_selected || quakes_drawn.elapsed() >= Duration::from_secs(60)) {
-                map.set_data(QUAKES, &mapterm::quakes::points(&quakes, unix_now(), selected_quake.as_deref()))?;
-                (quakes_new, quakes_drawn, quakes_shown_selected) = (false, Instant::now(), selected_quake.clone());
-            }
-            // Traffic: drawn when new readings come; each route's time with them again.
-            if sensors_new || route_new {
-                if sensors_new {
-                    map.set_data(TRAFFIC, &mapterm::traffic::points(&sensors))?;
+                    if let Some((i, id)) = &want {
+                        let _ = plugin_send[*i].send(picked_message(id, plugin_spot.as_ref(), width));
+                    }
+                    plugin_told = want;
+                    plugin_panel = None;
                 }
-                route_traffic = routes.iter().map(|r| mapterm::traffic::estimate(r, &sensors)).collect();
-                sensors_new = false;
+                if map_area.width > 0 && map_area.height > 0 {
+                    let vp = Viewport::new(&last_cam, map_area);
+                    let (west, north) = vp.cell_to_lonlat(0, 0);
+                    let (east, south) = vp.cell_to_lonlat(map_area.width - 1, map_area.height - 1);
+                    let v = Some(ToPlugin::View((west, south, east, north), last_cam.zoom));
+                    if v != plugin_view {
+                        (plugin_view, plugin_view_since) = (v, Instant::now());
+                    } else if v != plugin_view_told && plugin_view_since.elapsed() >= Duration::from_millis(300) {
+                        for tx in &plugin_send {
+                            let _ = tx.send(v.clone().expect("a view"));
+                        }
+                        plugin_view_told = v;
+                    }
+                }
+            }
+            // Plugins' things move on a few times a second (by the thousand, twice; while an
+            // image of dots shows them, the text is only for when the map moves).
+            for (i, m) in plugin_moving.iter().enumerate() {
+                let every = match () {
+                    _ if moving_shown[i][1] => Duration::from_secs(2),
+                    _ if m.len() > 2000 => Duration::from_millis(500),
+                    _ => Duration::from_millis(250),
+                };
+                if m.is_empty() || moving_drawn[i].elapsed() < every || data_off.contains_key(&format!("plugin-{i}")) {
+                    continue;
+                }
+                moving_drawn[i] = Instant::now();
+                let now = unix_now();
+                let [_, _, things, trails, ..] = plugin_sources(i);
+                map.set_data(&things, &m.points(now))?;
+                if trails_kitty {
+                    trails_dirty = true;
+                } else if m.timing().trail > 0.0 {
+                    map.set_data(&trails, &m.trails(now))?;
+                }
+            }
+            // Where you are, to those that ask, once it's known.
+            if let Some(fix) = &me {
+                for (i, told) in plugin_location.iter_mut().enumerate().filter(|(i, _)| plugin_wants_you[*i]) {
+                    if *told != Some((fix.lon, fix.lat)) {
+                        *told = Some((fix.lon, fix.lat));
+                        let _ = plugin_send[i].send(ToPlugin::You(fix.lon, fix.lat));
+                    }
+                }
             }
             // The route: drawn when a new one comes (or it's cleared).
             if route_new {
@@ -7669,12 +4839,11 @@ async fn main() -> Result<()> {
                 route_new = false;
             }
             // Asked again, avoiding the closed roads, once they've come in.
-            if route_avoid_pending && !route_asking && !closures.is_empty()
+            if route_avoid_pending && !route_asking && closed_roads(&plugin_docs).next().is_some()
                 && let Some((f, t)) = route_ends
             {
                 route_avoid_pending = false;
-                let all: Vec<mapterm::closures::Closure> = closures.values().flatten().cloned().collect();
-                let avoid = mapterm::route::avoid_closures(&all, unix_now(), f, t);
+                let avoid = mapterm::route::avoid_closed(closed_roads(&plugin_docs), f, t);
                 if !avoid.is_empty() {
                     route_asking = true;
                     let (tx, mode, server) = (routetx.clone(), route.as_ref().map_or(a.route_mode, |r| r.mode), router.clone());
@@ -7684,249 +4853,6 @@ async fn main() -> Result<()> {
                     });
                 }
             }
-            // Closures: again when new ones come, another is selected, or a minute on.
-            if a.closures && (closures_new || selected_closure != closures_shown_selected || closures_drawn.elapsed() >= Duration::from_secs(60)) {
-                let all: Vec<mapterm::closures::Closure> = closures.values().flatten().cloned().collect();
-                map.set_data(CLOSURES, &mapterm::closures::features(&all, unix_now(), selected_closure.as_deref()))?;
-                closure_tiles.set(mapterm::closures::shapes(&all, unix_now(), selected_closure.as_deref()));
-                map.put_raster_tile(CLOSURE_TILES, None, true);
-                (closures_new, closures_drawn, closures_shown_selected) = (false, Instant::now(), selected_closure.clone());
-            }
-            // Gauges: again when new ones come or another is selected.
-            if a.floods && (gauges_new || selected_gauge != gauges_shown_selected) {
-                map.set_data(GAUGES, &mapterm::floods::points(&gauges, selected_gauge.as_deref()))?;
-                (gauges_new, gauges_shown_selected) = (false, selected_gauge.clone());
-                // The selected gauge's details, once.
-                if let Some(lid) = selected_gauge.clone().filter(|l| !gauge_details.contains_key(l)) {
-                    gauge_details.insert(lid.clone(), None);
-                    let tx = gatx.clone();
-                    tokio::spawn(async move {
-                        let r = mapterm::floods::detail(&lid).await.map_err(|e| format!("{e:#}"));
-                        let _ = tx.send(GaugeMsg::Detail(lid, r));
-                    });
-                }
-            }
-            // Flight restrictions: again when new ones come or another is selected; the
-            // selected TFR's NOTAM once.
-            if a.tfrs && (tfrs_new || selected_tfr != tfrs_shown_selected) {
-                let all: Vec<mapterm::tfrs::Restriction> = tfr_standing.iter().chain(&tfr_live).cloned().collect();
-                map.set_data(TFRS, &mapterm::tfrs::features(&all, selected_tfr.as_deref()))?;
-                tfr_tiles.set(mapterm::tfrs::shapes(&all, selected_tfr.as_deref()));
-                map.put_raster_tile(TFR_TILES, None, true);
-                (tfrs_new, tfrs_shown_selected) = (false, selected_tfr.clone());
-                let notam = selected_tfr.as_deref().and_then(|k| all.iter().find(|r| r.key == k)).filter(|r| r.kind.is_tfr()).and_then(|r| r.notam.clone());
-                if let Some(n) = notam.filter(|n| !tfr_notams.contains_key(n)) {
-                    tfr_notams.insert(n.clone(), None);
-                    let tx = ttx.clone();
-                    tokio::spawn(async move {
-                        let r = mapterm::tfrs::notam_detail(&n).await.map_err(|e| format!("{e:#}"));
-                        let _ = tx.send(TfrMsg::Notam(n, r));
-                    });
-                }
-            }
-            // Fires: again when new data comes or another is selected.
-            if a.fires && (fires_new || selected_fire != fires_shown_selected) {
-                map.set_data(FIRES, &mapterm::fires::points(&fires, selected_fire.as_deref()))?;
-                map.set_data(FIRE_AREAS, &mapterm::fires::perimeter_features(&fires, &fire_perimeters, selected_fire.as_deref()))?;
-                fire_tiles.set(mapterm::fires::shapes(&fires, &fire_perimeters, selected_fire.as_deref()));
-                map.put_raster_tile(FIRE_TILES, None, true);
-                (fires_new, fires_shown_selected) = (false, selected_fire.clone());
-            }
-            // Towers around the view, drawn again when it moves a quarter of its width (or the
-            // zoom changes); none zoomed out.
-            if a.towers && !towers.is_empty() && map_area.width > 0 {
-                let vp = Viewport::new(&cam, map_area);
-                let (west, north) = vp.cell_to_lonlat(0, 0);
-                let (east, south) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                let step = ((east - west).abs() / 4.0).max(1e-9);
-                let key = if cam.zoom >= TOWERS_MIN_ZOOM { (cam.zoom.floor() as i32, (cam.lon / step).round() as i64, (cam.lat / step).round() as i64) } else { (-1, 0, 0) };
-                if towers_drawn != Some(key) {
-                    towers_drawn = Some(key);
-                    let (dx, dy) = ((east - west).abs() / 2.0, (north - south).abs() / 2.0);
-                    let pts = if key.0 < 0 { serde_json::json!({"type": "FeatureCollection", "features": []}) } else { mapterm::towers::points(&towers, (west - dx, south - dy, east + dx, north + dy)) };
-                    map.set_data(TOWERS, &pts)?;
-                }
-            }
-            if let (Some(all), true) = (a.nasa, nasa_new) {
-                nasa_new = false;
-                let now = unix_now();
-                map.set_data(NASA, &mapterm::csbf::points(&nasa_flights, now, all))?;
-                let shown: HashSet<&String> = nasa_flights.iter().filter(|f| all || now - f.t <= mapterm::csbf::RECENT).map(|f| &f.id).collect();
-                map.set_data(NASA_TRACKS, &mapterm::csbf::track_lines(nasa_tracks.iter().filter(|(id, _)| shown.contains(id))))?;
-            }
-            if a.sondes && !balloons.is_empty() && balloons_drawn.elapsed() >= Duration::from_millis(250) {
-                balloons_drawn = Instant::now();
-                balloons.prune(unix_now());
-                if selected_balloon.as_deref().is_some_and(|s| balloons.get(s, unix_now()).is_none()) {
-                    selected_balloon = None;
-                    follow = false;
-                }
-                map.set_data(BALLOONS, &balloons.points(unix_now() - SONDE_DELAY))?;
-                map.set_data(STATIONS, &balloons.station_points(unix_now()))?;
-                map.set_data(STATION_AREAS, &balloons.station_areas(unix_now()))?;
-                let links = match selected_balloon.as_deref() {
-                    Some(sn) => balloons.links(sn, unix_now() - SONDE_DELAY, unix_now()),
-                    None => serde_json::json!({"type": "FeatureCollection", "features": []}),
-                };
-                map.set_data(STATION_LINKS, &links)?;
-                // The image lines again only when they'd look different: another balloon,
-                // other stations, or the balloon a kilometer on.
-                let key = links["features"]
-                    .as_array()
-                    .map(|fs| {
-                        fs.iter()
-                            .map(|f| {
-                                let c = &f["geometry"]["coordinates"][0];
-                                format!("{}@{:.2},{:.2}", f["properties"]["callsign"], c[0].as_f64().unwrap_or(0.0), c[1].as_f64().unwrap_or(0.0))
-                            })
-                            .collect::<Vec<_>>()
-                            .join(";")
-                    })
-                    .unwrap_or_default();
-                if key != links_drawn {
-                    let mut shape = mapterm::areas::Shape::lines(STATION_LINK_RGB, 2.0, false);
-                    for f in links["features"].as_array().into_iter().flatten() {
-                        shape.add(&f["geometry"]);
-                    }
-                    link_tiles.set(vec![shape]);
-                    map.put_raster_tile(STATION_LINK_TILES, None, true);
-                    links_drawn = key;
-                }
-                // New or moved stations, kept for next time (at most every 5 minutes).
-                if balloons.stations_changed() && stations_saved.elapsed() >= Duration::from_secs(300) {
-                    stations_saved = Instant::now();
-                    if let Err(e) = balloons.save_stations(&mapterm::sondehub::stations_file()) {
-                        dlog(|| format!("sondes: saving stations: {e:#}"));
-                    }
-                }
-                trails_dirty = true;
-            }
-            // Go easy on the free feed: nothing when zoomed out past ADSB_MIN_ZOOM, a circle of
-            // at most --adsb-radius, and a growing pause after errors.
-            let adsb_waiting = aircraft_retry.is_some_and(|t| Instant::now() < t);
-            if let Some(feed) = adsb_feed.as_ref().filter(|_| !aircraft_inflight && !adsb_waiting && map_area.width > 0 && cam.zoom >= ADSB_MIN_ZOOM) {
-                // Ask every adsb_every (longer when the day's quota runs low), or sooner (but
-                // not more than three times as often) once the view has left the circle last
-                // asked for, and not mid-animation. A little more than the view, so short
-                // pans have planes already.
-                let every = aircraft_quota.map_or(adsb_every, |q| q.pace(adsb_every));
-                let (lon, lat, view_nm) = view_circle(&cam, map_area);
-                let nm = (view_nm * 1.3).min(a.adsb_radius).min(feed.max_nm);
-                let due = match aircraft_asked {
-                    None => true,
-                    Some((at, (alon, alat, anm))) => {
-                        // The capped circle, so a view wider than the cap isn't always "moved".
-                        let moved = mapterm::adsb::distance_nm((lon, lat), (alon, alat)) + view_nm.min(nm) > anm * 1.1;
-                        at.elapsed() >= every || (moved && at.elapsed() >= (every / 3).max(Duration::from_secs(2)) && !ctl.animating())
-                    }
-                };
-                if due {
-                    aircraft_asked = Some((Instant::now(), (lon, lat, nm)));
-                    aircraft_inflight = true;
-                    dlog(|| format!("adsb: asking for {nm:.0} nm at z{:.1}", cam.zoom));
-                    let (feed, atx) = (feed.clone(), atx.clone());
-                    tokio::spawn(async move {
-                        let _ = atx.send(mapterm::adsb::fetch(&feed, lon, lat, nm).await);
-                    });
-                }
-            }
-            // --floods: the gauges in a box around the view (half a view more on each side),
-            // again when the view leaves it or every 10 minutes; none when zoomed out.
-            if a.floods && map_area.width > 0 && !ctl.animating() && !gauges_asking && cam.zoom >= mapterm::floods::MIN_ZOOM {
-                let vp = Viewport::new(&cam, map_area);
-                let (w, n) = vp.cell_to_lonlat(0, 0);
-                let (e, s) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                let inside = gauges_area.is_some_and(|(_, b)| w >= b.0 && s >= b.1 && e <= b.2 && n <= b.3);
-                let stale = gauges_area.is_some_and(|(at, _)| at.elapsed() >= Duration::from_secs(mapterm::floods::REFRESH));
-                if !inside || stale {
-                    let (dx, dy) = ((e - w) / 2.0, (n - s) / 2.0);
-                    let b = ((w - dx).max(-180.0), (s - dy).max(-90.0), (e + dx).min(180.0), (n + dy).min(90.0));
-                    gauges_area = Some((Instant::now(), b));
-                    gauges_asking = true;
-                    let tx = gatx.clone();
-                    tokio::spawn(async move {
-                        let _ = tx.send(GaugeMsg::Gauges(mapterm::floods::gauges(b).await.map_err(|e| format!("{e:#}"))));
-                    });
-                }
-            }
-            // --ais: stream a box around the view (half a view more on each side, at most 12° a
-            // side), a new one once the view leaves it; none when zoomed out.
-            if ais_key.is_some() && map_area.width > 0 && !ctl.animating() {
-                let want = (cam.zoom >= AIS_MIN_ZOOM).then(|| {
-                    let vp = Viewport::new(&cam, map_area);
-                    let (w, n) = vp.cell_to_lonlat(0, 0);
-                    let (e, s) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                    let (dx, dy) = (((e - w) / 2.0).min(6.0 - (e - w) / 2.0).max(0.0), ((n - s) / 2.0).min(6.0 - (n - s) / 2.0).max(0.0));
-                    let view: mapterm::ais::BBox = [(s, w), (n, e)];
-                    (view, [((s - dy).max(-90.0), (w - dx).max(-180.0)), ((n + dy).min(90.0), (e + dx).min(180.0))])
-                });
-                let current = ais_area.map(|(_, b)| b);
-                let change = match (want, current) {
-                    (None, Some(_)) => Some(None),
-                    (Some((view, wide)), cur) => {
-                        let inside = cur.is_some_and(|[(cs, cw), (cn, ce)]| view[0].0 >= cs && view[0].1 >= cw && view[1].0 <= cn && view[1].1 <= ce);
-                        // Reconnect at most every 3 s.
-                        (!inside && ais_area.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(3))).then_some(Some(wide))
-                    }
-                    _ => None,
-                };
-                if let Some(b) = change {
-                    dlog(|| format!("ais: area {b:?}"));
-                    ais_area = b.map(|b| (Instant::now(), b));
-                    let _ = area_tx.send(b);
-                }
-            }
-            // --sats: positions straight from the orbits, a few times a second; the selected
-            // one's next pass over you, once a minute.
-            // Big groups (Starlink's 11,000 take ~30 ms) twice a second: half a second is a few
-            // km of orbit, under a cell at the zooms they're watched at.
-            // While the dots image draws them, this text layer is only for when the map moves:
-            // every 2 s is plenty (it catches up as soon as the image comes down).
-            let every = if sat_dots {
-                Duration::from_secs(2)
-            } else if sats.len() > 2000 {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_millis(250)
-            };
-            if !sats.is_empty() && sats_drawn.elapsed() >= every {
-                sats_drawn = Instant::now();
-                // The selected one's ground track moves on with it (or goes, when deselected).
-                if selected_sat.is_some() || trails_shown.2 {
-                    trails_dirty = true;
-                }
-                map.set_data(SATS, &mapterm::satellites::points(&sats, unix_now(), &sat_coloring))?;
-            }
-            if let (Some(norad), Some(me)) = (selected_sat, me.as_ref())
-                && sat_pass.as_ref().is_none_or(|p| p.0 != norad || p.1.elapsed() >= Duration::from_secs(60))
-                && let Some(s) = sats.iter().find(|s| s.norad == norad)
-            {
-                let observer = (me.lon, me.lat, 0.0);
-                sat_pass = Some((norad, Instant::now(), s.next_pass(observer, unix_now(), 24.0, 10.0)));
-            }
-            if ais_key.is_some() && !fleet.is_empty() && ships_drawn.elapsed() >= Duration::from_millis(250) {
-                ships_drawn = Instant::now();
-                fleet.prune(unix_now(), None);
-                if selected_ship.is_some_and(|m| fleet.get(m, unix_now()).is_none()) {
-                    selected_ship = None;
-                    follow = false;
-                }
-                map.set_data(SHIPS, &fleet.points(unix_now() - AIS_DELAY))?;
-                trails_dirty = true;
-            }
-            // Move the aircraft a few times a second, drawn adsb_delay in the past so they glide
-            // between real fixes (and follow turns) rather than guess ahead.
-            if adsb_feed.is_some() && !aircraft.is_empty() && aircraft_drawn.elapsed() >= Duration::from_millis(250) {
-                aircraft_drawn = Instant::now();
-                let t = unix_now() - adsb_delay;
-                map.set_data(AIRCRAFT, &aircraft.points(t))?;
-                if trails_kitty {
-                    trails_dirty = true;
-                } else {
-                    map.set_data(TRAILS, &aircraft.trails(t, ADSB_TRAIL))?;
-                }
-            }
-
             if let Some(g) = google.as_ref().filter(|_| !credit_pending) {
                 let vp = Viewport::new(&cam, map_area);
                 let (west, north) = vp.cell_to_lonlat(0, 0);
@@ -7949,6 +4875,59 @@ async fn main() -> Result<()> {
                 }
             }
 
+            // Plugins to start: at launch, or picked in L.
+            for spec in std::mem::take(&mut plugin_start) {
+                let (name, layer) = match spec.split_once(':') {
+                    Some((n, l)) => (n.to_string(), Some(l.to_string())),
+                    None => (spec.clone(), None),
+                };
+                let i = plugin_docs.len();
+                let color = mapterm::geojson::PALETTE[(a.geojson.len() + i) % mapterm::geojson::PALETTE.len()];
+                let tiles = add_plugin(&mut map, i, color)?;
+                // What the toggles (n, v) leave as it is now.
+                base.extend(base_visibility(&map).into_iter().filter(|(l, _)| l.starts_with(&format!("plugin-{i}-"))));
+                if tiles.is_some() && !kitty {
+                    kitty = true;
+                    map.raster_mode = RasterMode::Kitty { cell_px: cpx };
+                    kstate.shm = shm;
+                }
+                plugin_tiles.push(tiles);
+                plugin_colors.push(color);
+                plugin_docs.push(None);
+                plugin_show.push(Show::All);
+                plugin_single.push(false);
+                plugin_variants.push(Vec::new());
+                plugin_variant.push(None);
+                plugin_titles.push(name.clone());
+                plugin_progs.push(plugin_program(&name).unwrap_or_default());
+                plugin_views.push(Vec::new());
+                plugin_layer_titles.push(String::new());
+                let (sendtx, sendrx) = mpsc::unbounded_channel();
+                plugin_send.push(sendtx);
+                plugin_legends.push(Vec::new());
+                plugin_status.push(None);
+                plugin_health.push(mapterm::sources::Status::default());
+                plugin_areas.push(false);
+                plugin_clicks.push(false);
+                plugin_moving.push(mapterm::moving::Moving::default());
+                plugin_dots.push(false);
+                moving_shown.push([false; 2]);
+                moving_drawn.push(Instant::now());
+                plugin_choices.push(Vec::new());
+                plugin_location.push(None);
+                plugin_wants_you.push(false);
+                plugin_timed.push(false);
+                plugin_force.push((0, 0));
+                plugin_frames.push(None);
+                plugin_live.push(false);
+                plugin_steps.push((Vec::new(), 0, 0));
+                spawn_plugin(i, name, layer, a.plugin_keys.clone(), a.plugin_sets.clone(), plugtx.clone(), sendrx);
+            }
+            // L and D keep up with the plugins started, and the titles they give.
+            if let Some(sw) = switcher.as_mut().filter(|s| matches!(s.kind, mapterm::basemaps::Picker::Layers | mapterm::basemaps::Picker::Sources)) {
+                let installed = if sw.kind == mapterm::basemaps::Picker::Layers { plugins_running(&plugins_installed, &plugin_progs) } else { Vec::new() };
+                sw.update(legend.iter().map(|(id, _)| id).chain(&plugin_titles).cloned().collect(), installed);
+            }
             // A session opened in place: the view, then the rest as switcher picks.
             if let Some(sn) = session_open.take() {
                 use mapterm::basemaps::{OVERLAYS, Row};
@@ -7958,15 +4937,14 @@ async fn main() -> Result<()> {
                 {
                     want_base = Some(i);
                 }
+                for (p, name) in a.plugins.iter().enumerate() {
+                    if data_off.contains_key(&format!("plugin-{p}")) != sn.plugins_off.contains(name) {
+                        switcher_picks.push(Row::Data(legend.len() + p));
+                    }
+                }
                 for (i, o) in OVERLAYS.iter().enumerate() {
                     if overlay_on[i] != sn.overlays.iter().any(|x| x == o.preset) && !overlay_loading.contains(&i) {
                         switcher_picks.push(Row::Overlay(i));
-                    }
-                }
-                for &i in &live_running {
-                    let key = mapterm::basemaps::LIVE[i].key;
-                    if key != "radar" && live_off.contains_key(key) != sn.live_off.iter().any(|k| k == key) {
-                        switcher_picks.push(Row::Live(i));
                     }
                 }
                 vector = sn.vector;
@@ -8015,7 +4993,7 @@ async fn main() -> Result<()> {
                                     }
                                     _ => None,
                                 };
-                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[p].then(|| clock.time())) {
                                     note = Some((Instant::now(), format!("{e:#}")));
                                 }
                             }
@@ -8035,6 +5013,45 @@ async fn main() -> Result<()> {
                         }
                     }
                     Row::Legends => show_legend = !show_legend,
+                    // A plugin installed: started as --plugin would, and in sessions saved from here.
+                    Row::Plugin(i) => {
+                        if let Some(name) = plugins_installed.get(i).filter(|n| !a.plugins.contains(n)) {
+                            a.plugins.push(name.clone());
+                            a.kept.extend(["--plugin".to_string(), name.clone()]);
+                            plugin_start.push(name.clone());
+                            note = Some((Instant::now(), format!("starting {name}…")));
+                        }
+                    }
+                    Row::Data(i) if i >= legend.len() => {
+                        let p = i - legend.len();
+                        let id = format!("plugin-{p}");
+                        if let Some(x) = plugin_frames[p].as_mut() {
+                            x.raster.set_off(&mut map, !data_off.contains_key(&id));
+                            // Nothing left to follow the clock: back to now.
+                            if time_driver(&plugin_frames).is_none() {
+                                clock.go_live(unix_now());
+                            }
+                        }
+                        match data_off.remove(&id) {
+                            Some(saved) => {
+                                if let Err(e) = show_live(&mut map, saved) {
+                                    note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[p])));
+                                }
+                            }
+                            None => {
+                                let saved = hide_sources(&mut map, &plugin_sources(p).each_ref().map(String::as_str));
+                                data_off.insert(id, saved);
+                                // Its layers go back as they are now, so the dots come up anew.
+                                free_images.extend(moving_images(p));
+                                moving_shown[p] = [false; 2];
+                                moving_drawn[p] = Instant::now() - Duration::from_secs(10);
+                                // Nothing hidden stays chosen.
+                                if plugin_picked.as_ref().is_some_and(|x| x.0 == p) {
+                                    (plugin_picked, selected_plugin) = (None, None);
+                                }
+                            }
+                        }
+                    }
                     Row::Data(i) => {
                         if let Some((id, _)) = legend.get(i) {
                             match data_off.remove(id) {
@@ -8052,239 +5069,6 @@ async fn main() -> Result<()> {
                     }
                     Row::Labels => labels = !labels,
                     Row::Vector => vector = (vector + 1) % 3,
-                    // A live layer not running: start it, as its option would have at launch.
-                    Row::Live(i) if !live_running.contains(&i) => {
-                        let key = mapterm::basemaps::LIVE[i].key;
-                        let started = (|| -> Result<()> {
-                            match key {
-                                "aircraft" => {
-                                    let mut feed = mapterm::adsb::Feed::named("lol")?;
-                                    feed.key = mapterm::raster::find_key(a.adsb_key_cmd.as_deref(), &["ADSB_LOL_KEY"])?;
-                                    adsb_every = feed.every();
-                                    adsb_delay = adsb_every.as_secs_f64() + 1.0;
-                                    let before = under(&map, &[SATS]);
-                                    add_aircraft(&mut map, &feed, before.as_deref())?;
-                                    if mapterm::kitty::supported() {
-                                        trails_kitty = true;
-                                        let _ = map.set_visibility(TRAILS, false);
-                                    }
-                                    adsb_feed = Some(feed);
-                                }
-                                "census-map" => {
-                                    a.census_map = Some(0);
-                                    add_census_map(&mut map, &cmap_tiles)?;
-                                    if !a.census {
-                                        a.census = true;
-                                        add_census(&mut map)?;
-                                    }
-                                }
-                                "census" => {
-                                    a.census = true;
-                                    add_census(&mut map)?;
-                                    census_key = mapterm::raster::find_key(a.census_key_cmd.as_deref(), &["CENSUS_API_KEY"]).ok().flatten();
-                                }
-                                "mapillary" => {
-                                    let token = mapterm::raster::find_key(a.mapillary_key_cmd.as_deref(), &["MAPILLARY_TOKEN"])?.context(
-                                        "street view needs your Mapillary token: set MAPILLARY_TOKEN or pass --mapillary-key-cmd",
-                                    )?;
-                                    add_mapillary(&mut map, &token)?;
-                                    mapillary_token = Some(token);
-                                    a.streetview = true;
-                                }
-                                "towers" => {
-                                    a.towers = true;
-                                    let before = under(&map, MOVING);
-                                    add_points(&mut map, TOWERS, mapterm::towers::CREDIT, mapterm::towers::layer(TOWERS, TOWERS), before.as_deref())?;
-                                    load_towers(towertx.clone());
-                                }
-                                "nasa" => {
-                                    a.nasa = Some(false);
-                                    let before = under(&map, &[TRAILS, AIRCRAFT, SATS]);
-                                    add_nasa(&mut map, before.as_deref())?;
-                                    spawn_nasa(nasatx.clone(), false);
-                                }
-                                "balloons" => {
-                                    a.sondes = true;
-                                    let before = under(&map, &[TRAILS, AIRCRAFT, SATS]);
-                                    add_balloons(&mut map, &link_tiles, before.as_deref())?;
-                                    load_sites(sitetx.clone());
-                                    balloons.load_stations(&mapterm::sondehub::stations_file(), unix_now());
-                                    if balloons.stations_changed() {
-                                        let _ = balloons.save_stations(&mapterm::sondehub::stations_file());
-                                    }
-                                    map.set_data(STATIONS, &balloons.station_points(unix_now()))?;
-                                    map.set_data(STATION_AREAS, &balloons.station_areas(unix_now()))?;
-                                    tokio::spawn(mapterm::sondehub::stream(sonde_area_rx.clone(), sonde_sel_rx.clone(), btx.clone()));
-                                    trails_kitty |= mapterm::kitty::supported();
-                                }
-                                "alerts" => {
-                                    a.alerts = true;
-                                    let before = under(&map, OVER_AREAS);
-                                    add_alerts(&mut map, before.as_deref())?;
-                                    if let Some(rx) = nzreq_rx.take() {
-                                        spawn_alerts(natx.clone(), rx, nztx.clone());
-                                    }
-                                }
-                                "quakes" => {
-                                    let period = mapterm::quakes::Period::default();
-                                    a.quakes = Some(period);
-                                    let before = under(&map, MOVING);
-                                    add_points(&mut map, QUAKES, mapterm::quakes::CREDIT, mapterm::quakes::layer(QUAKES, QUAKES), before.as_deref())?;
-                                    spawn_quakes(qtx.clone(), period);
-                                }
-                                "fires" => {
-                                    a.fires = true;
-                                    let below = under(&map, OVER_AREAS);
-                                    add_fire_areas(&mut map, below.as_deref())?;
-                                    let before = under(&map, MOVING);
-                                    add_points(&mut map, FIRES, mapterm::fires::CREDIT, mapterm::fires::layer(FIRES, FIRES), before.as_deref())?;
-                                    spawn_fires(ftx.clone());
-                                }
-                                "gauges" => {
-                                    a.floods = true;
-                                    let before = under(&map, MOVING);
-                                    add_points(&mut map, GAUGES, mapterm::floods::CREDIT, mapterm::floods::layer(GAUGES, GAUGES), before.as_deref())?;
-                                }
-                                "tfrs" => {
-                                    a.tfrs = true;
-                                    let before = under(&map, OVER_AREAS);
-                                    add_tfrs(&mut map, before.as_deref())?;
-                                    spawn_tfrs(ttx.clone());
-                                }
-                                "closures" => {
-                                    let token = mapterm::raster::find_key(a.vdot_key_cmd.as_deref(), &["VDOT_SMARTERROADS_TOKEN"])?;
-                                    a.closures = true;
-                                    let before = under(&map, MOVING);
-                                    add_closures(&mut map, &closure_tiles, before.as_deref(), before.as_deref())?;
-                                    spawn_closures(cltx.clone(), token);
-                                }
-                                "traffic" => {
-                                    a.traffic = true;
-                                    add_traffic(&mut map)?;
-                                    spawn_traffic(traffictx.clone());
-                                }
-                                "scenes" => {
-                                    a.scenes = Some(mapterm::scenes::named("optical").expect("a set").to_vec());
-                                    scenes = Some(mapterm::timelayer::TimeRaster::new("scenes", 1.0));
-                                    scenes_at = None;
-                                }
-                                "sky" => {
-                                    a.sky = Some(None);
-                                    sky = Some(mapterm::timelayer::TimeRaster::new("sky", 0.8));
-                                    sky_newest = 0.0;
-                                }
-                                "radar" => {
-                                    a.radar = true;
-                                    radar = Some(mapterm::timelayer::TimeRaster::new("radar", 0.8));
-                                    spawn_radar(rvtx.clone());
-                                }
-                                "satellites" => {
-                                    let groups = vec!["active".to_string()];
-                                    a.sats = Some(groups.clone());
-                                    let before = under(&map, &[]);
-                                    add_points(&mut map, SATS, "CelesTrak", mapterm::satellites::layer(SATS, SATS), before.as_deref())?;
-                                    spawn_sats(groups, otx.clone(), mtx.clone(), rtx.clone());
-                                    trails_kitty |= mapterm::kitty::supported();
-                                }
-                                "ships" => {
-                                    let key = mapterm::raster::find_key(a.ais_key_cmd.as_deref(), &["AISSTREAM_API_KEY"])?.context(
-                                        "ships need a free aisstream.io API key: sign up at aisstream.io, then set AISSTREAM_API_KEY or start with --ais-key-cmd",
-                                    )?;
-                                    a.ais = true;
-                                    let before = under(&map, &[BALLOONS, TRAILS, AIRCRAFT, SATS]);
-                                    add_points(&mut map, SHIPS, "aisstream.io", mapterm::ais::layer(SHIPS, SHIPS), before.as_deref())?;
-                                    tokio::spawn(mapterm::ais::stream(key.clone(), area_rx.clone(), stx_ais.clone()));
-                                    ais_key = Some(key);
-                                    trails_kitty |= mapterm::kitty::supported();
-                                }
-                                "outages" => {
-                                    a.outages = true;
-                                    let before = under(&map, OVER_AREAS);
-                                    add_outages(&mut map, before.as_deref())?;
-                                    spawn_outages(outx.clone());
-                                }
-                                _ => bail!("{key} can't be started yet: start mapterm with it"),
-                            }
-                            Ok(())
-                        })();
-                        match started {
-                            Ok(()) => {
-                                live_running.push(i);
-                                // Sessions saved from here start it too.
-                                if let Some((_, flag)) = STARTABLE.iter().find(|(k, _)| *k == key)
-                                    && !a.kept.iter().any(|x| x == flag)
-                                {
-                                    a.kept.push(flag.to_string());
-                                }
-                                // Area tiles and trails show as images where the terminal can.
-                                if !kitty && mapterm::kitty::supported() {
-                                    kitty = true;
-                                    map.raster_mode = RasterMode::Kitty { cell_px: cpx };
-                                    kstate.shm = shm;
-                                }
-                                note = Some((Instant::now(), format!("started {}", mapterm::basemaps::LIVE[i].label)));
-                            }
-                            Err(e) => note = Some((Instant::now(), format!("{}: {e:#}", mapterm::basemaps::LIVE[i].label))),
-                        }
-                    }
-                    Row::Live(i) if mapterm::basemaps::LIVE[i].key == "scenes" => {
-                        if let Some(r) = scenes.as_mut() {
-                            let off = !r.is_off();
-                            r.set_off(&mut map, off);
-                            if off && radar.as_ref().is_none_or(|r| r.is_off()) {
-                                clock.go_live(unix_now());
-                            }
-                        }
-                    }
-                    Row::Live(i) if mapterm::basemaps::LIVE[i].key == "sky" => {
-                        if let Some(r) = sky.as_mut() {
-                            let off = !r.is_off();
-                            r.set_off(&mut map, off);
-                            if off && radar.as_ref().is_none_or(|r| r.is_off()) {
-                                clock.go_live(unix_now());
-                            }
-                        }
-                    }
-                    Row::Live(i) if mapterm::basemaps::LIVE[i].key == "radar" => {
-                        if let Some(r) = radar.as_mut() {
-                            let off = !r.is_off();
-                            r.set_off(&mut map, off);
-                            if off {
-                                clock.go_live(unix_now());
-                            }
-                        }
-                    }
-                    Row::Live(i) => {
-                        let key = mapterm::basemaps::LIVE[i].key;
-                        match live_off.remove(key) {
-                            Some(saved) => {
-                                if let Err(e) = show_live(&mut map, saved) {
-                                    note = Some((Instant::now(), format!("{key}: {e:#}")));
-                                }
-                            }
-                            None => {
-                                live_off.insert(key, hide_live(&mut map, key));
-                                free_images.extend(live_images(key));
-                                // Nothing hidden stays chosen.
-                                match key {
-                                    "aircraft" => selected = None,
-                                    "ships" => selected_ship = None,
-                                    "satellites" => selected_sat = None,
-                                    "balloons" => selected_balloon = None,
-                                    "alerts" => selected_alert = None,
-                                    "quakes" => selected_quake = None,
-                                    "fires" => selected_fire = None,
-                                    "gauges" => selected_gauge = None,
-                                    "outages" => selected_outage = None,
-                                    "tfrs" => selected_tfr = None,
-                                    "closures" => selected_closure = None,
-                                    _ => {}
-                                }
-                            }
-                        }
-                        trails_dirty = true;
-                        sat_dots_drawn = Instant::now() - Duration::from_secs(10);
-                    }
                     Row::Overlay(i) if overlay_on[i] => {
                         let id = overlay_id(i);
                         map.remove_layers(&[id.as_str()]);
@@ -8361,11 +5145,10 @@ async fn main() -> Result<()> {
             // ~60 fps while animating, otherwise wake only for input, tiles, or a slow tick.
             let idle = if ctl.animating() || pixels_pending > 0 || !demo.is_empty() || clock.is_playing() || stitching {
                 Duration::from_millis(16)
-            } else if sat_dots {
-                // Satellite dots redraw up to 15 times a second (see sat_every).
-                (sat_every / 2).max(Duration::from_millis(16))
-            } else if !aircraft.is_empty() || !fleet.is_empty() || !sats.is_empty() || !balloons.is_empty() {
-                // Aircraft and ships keep moving.
+            } else if moving_shown.iter().any(|s| s[1]) {
+                (dots_every / 2).max(Duration::from_millis(16))
+            } else if plugin_moving.iter().any(|m| !m.is_empty()) {
+                // Things keep moving.
                 Duration::from_millis(250)
             } else {
                 Duration::from_millis(500)
@@ -8413,65 +5196,6 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                Some(r) = narx.recv() => {
-                    match r {
-                        Ok(list) => {
-                            status.entry("alerts").or_default().ok(unix_now(), Some(list.len()));
-                            dlog(|| format!("alerts: {} active", list.len()));
-                            alerts = list;
-                            let _ = nzreq.send(mapterm::nws::zones_needed(&alerts, &alert_zones));
-                            alerts_list_new = true;
-                            if selected_alert.as_ref().is_some_and(|id| !alerts.iter().any(|a| &a.id == id)) {
-                                selected_alert = None;
-                            }
-                        }
-                        Err(e) => {
-                            status.entry("alerts").or_default().fail(unix_now(), format!("{e:#}"));
-                            dlog(|| format!("alerts: {e:#}"));
-                            note = Some((Instant::now(), format!("alerts: {e:#}")));
-                        }
-                    }
-                }
-                Some(m) = garx.recv() => {
-                    match m {
-                        GaugeMsg::Gauges(Ok(g)) => {
-                            status.entry("gauges").or_default().ok(unix_now(), Some(g.len()));
-                            dlog(|| format!("floods: {} gauges", g.len()));
-                            gauges = g;
-                            gauges_new = true;
-                            gauges_asking = false;
-                        }
-                        GaugeMsg::Gauges(Err(e)) => {
-                            status.entry("gauges").or_default().fail(unix_now(), e.to_string());
-                            dlog(|| format!("floods: {e}"));
-                            note = Some((Instant::now(), format!("gauges: {e}")));
-                            gauges_asking = false;
-                        }
-                        GaugeMsg::Detail(lid, Ok(d)) => {
-                            gauge_details.insert(lid, Some(d));
-                        }
-                        GaugeMsg::Detail(lid, Err(e)) => {
-                            dlog(|| format!("floods: {lid}: {e}"));
-                            gauge_details.remove(&lid);
-                            note = Some((Instant::now(), format!("gauge {lid}: {e}")));
-                        }
-                    }
-                }
-                Some(r) = trafficrx.recv() => {
-                    match r {
-                        Ok(s) => {
-                            status.entry("traffic").or_default().ok(unix_now(), Some(s.len()));
-                            dlog(|| format!("traffic: {} sensors", s.len()));
-                            sensors = s;
-                            sensors_new = true;
-                        }
-                        Err(e) => {
-                            status.entry("traffic").or_default().fail(unix_now(), format!("{e:#}"));
-                            dlog(|| format!("traffic: {e:#}"));
-                            note = Some((Instant::now(), format!("traffic: {e:#}")));
-                        }
-                    }
-                }
                 Some(r) = routerx.recv() => {
                     route_asking = false;
                     match r {
@@ -8508,271 +5232,6 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                Some((i, r)) = clrx.recv() => {
-                    let feed = &mapterm::closures::FEEDS[i];
-                    match r {
-                        Ok(c) => {
-                            dlog(|| format!("closures: {}: {}", feed.id, c.len()));
-                            closures.insert(i, c);
-                            closure_errors.remove(&i);
-                            status.entry("closures").or_default().ok(unix_now(), Some(closures.values().map(Vec::len).sum()));
-                            closures_new = true;
-                        }
-                        Err(e) => {
-                            dlog(|| format!("closures: {}: {e}", feed.id));
-                            status.entry("closures").or_default().fail(unix_now(), format!("{}: {e}", feed.source));
-                            // Once per feed until it works again, not every 5 minutes.
-                            if closure_errors.insert(i) {
-                                note = Some((Instant::now(), format!("closures: {}: {e}", feed.source)));
-                            }
-                        }
-                    }
-                }
-                Some(m) = trx.recv() => {
-                    match m {
-                        TfrMsg::Live(t) => {
-                            dlog(|| format!("tfrs: {}", t.len()));
-                            tfr_live = t;
-                            tfrs_new = true;
-                            status.entry("tfrs").or_default().ok(unix_now(), Some(tfr_live.len() + tfr_standing.len()));
-                        }
-                        TfrMsg::Standing(s) => {
-                            dlog(|| format!("tfrs: {} standing", s.len()));
-                            tfr_standing = s;
-                            tfrs_new = true;
-                        }
-                        TfrMsg::Notam(n, Ok(d)) => {
-                            tfr_notams.insert(n, Some(d));
-                        }
-                        TfrMsg::Notam(n, Err(e)) => {
-                            tfr_notams.remove(&n);
-                            note = Some((Instant::now(), format!("NOTAM {n}: {e}")));
-                        }
-                        TfrMsg::Error(e) => {
-                            status.entry("tfrs").or_default().fail(unix_now(), e.to_string());
-                            dlog(|| format!("tfrs: {e}"));
-                            note = Some((Instant::now(), format!("flight restrictions: {e}")));
-                        }
-                    }
-                }
-                Some(m) = frx.recv() => {
-                    match m {
-                        FireMsg::Incidents(f) => {
-                            dlog(|| format!("fires: {} incidents", f.len()));
-                            fires = f;
-                            status.entry("fires").or_default().ok(unix_now(), Some(fires.len()));
-                            if selected_fire.as_ref().is_some_and(|id| !fires.iter().any(|f| &f.id == id)) {
-                                selected_fire = None;
-                            }
-                        }
-                        FireMsg::Perimeters(p) => {
-                            dlog(|| format!("fires: {} perimeters", p.len()));
-                            fire_perimeters = p;
-                        }
-                        FireMsg::Error(e) => {
-                            status.entry("fires").or_default().fail(unix_now(), e.to_string());
-                            dlog(|| format!("fires: {e}"));
-                            note = Some((Instant::now(), format!("fires: {e}")));
-                        }
-                    }
-                    fires_new = true;
-                }
-                Some(r) = qrx.recv() => {
-                    match r {
-                        Ok(q) => {
-                            status.entry("quakes").or_default().ok(unix_now(), Some(q.len()));
-                            dlog(|| format!("quakes: {}", q.len()));
-                            quakes = q;
-                            quakes_new = true;
-                            if selected_quake.as_ref().is_some_and(|id| !quakes.iter().any(|q| &q.id == id)) {
-                                selected_quake = None;
-                            }
-                        }
-                        Err(e) => {
-                            status.entry("quakes").or_default().fail(unix_now(), format!("{e:#}"));
-                            dlog(|| format!("quakes: {e:#}"));
-                            note = Some((Instant::now(), format!("quakes: {e:#}")));
-                        }
-                    }
-                }
-                Some(m) = outrx.recv() => {
-                    match m {
-                        OutageMsg::Outlines(f, level, o) => outages.set_outlines(f, level, o),
-                        OutageMsg::Counts(f, level, v) => {
-                            status.entry("outages").or_default().ok(unix_now(), None);
-                            dlog(|| format!("outages: {} {:?}: {} areas, {} out", mapterm::outages::FEEDS[f].state, level, v.len(), v.iter().map(|c| c.out).sum::<u64>()));
-                            outages.set_counts(f, level, v);
-                        }
-                        OutageMsg::Error(e) => {
-                            status.entry("outages").or_default().fail(unix_now(), e.to_string());
-                            dlog(|| format!("outages: {e}"));
-                            note = Some((Instant::now(), format!("outages: {e}")));
-                        }
-                    }
-                    outages_new = true;
-                }
-                Some((z, g)) = nzrx.recv() => {
-                    alert_zones.insert(z, g);
-                    alerts_zones_new = true;
-                    alerts_zone_at = Instant::now();
-                }
-                Some(r) = rvrx.recv() => {
-                    match r {
-                        Ok(scans) if scans.generated != radar_generated || radar_generated == 0 => {
-                            radar_generated = scans.generated;
-                            let frames: Vec<(f64, std::sync::Arc<mapterm::raster::RasterSource>)> = scans
-                                .past
-                                .iter()
-                                .filter_map(|s| Some((s.time as f64, mapterm::rainviewer::frame_source(s).ok()?)))
-                                .collect();
-                            status.entry("radar").or_default().ok(unix_now(), Some(frames.len()));
-                            dlog(|| format!("radar: {} scans, the latest {}", frames.len(), scans.past.last().map_or(0, |s| s.time)));
-                            if let Some(r) = radar.as_mut() {
-                                // Under the alert areas, where they're tiles.
-                                let before = map.source(ALERT_TILES).is_some().then_some(ALERT_TILES);
-                                r.set_frames(&mut map, frames, mapterm::rainviewer::SCAN_SECS, before)?;
-                            }
-                        }
-                        Ok(_) => status.entry("radar").or_default().heard(unix_now(), None),
-                        Err(e) => {
-                            status.entry("radar").or_default().fail(unix_now(), format!("{e:#}"));
-                            dlog(|| format!("radar: {e:#}"));
-                            note = Some((Instant::now(), format!("radar: {e:#}")));
-                        }
-                    }
-                }
-                Some(r) = rrx.recv() => {
-                    match r {
-                        Ok((by, age, why)) => {
-                            dlog(|| format!("sats: radio for {} satellites from SatNOGS DB, {:.0} h old; {why:?}", by.len(), age / 3600.0));
-                            radio = by;
-                            for s in sats.iter_mut().chain(sats_hidden.iter_mut()) {
-                                s.radio = radio.get(&s.norad).cloned().unwrap_or_default();
-                            }
-                            if sat_filter.radio_on() {
-                                filter_sats(&mut sats, &mut sats_hidden, &sat_filter);
-                            }
-                            map.set_attribution(SATS, "CelesTrak · SatNOGS DB (CC BY-SA 4.0)")?;
-                        }
-                        // No radio section; the rest works as before.
-                        Err(e) => dlog(|| format!("sats: no radio from SatNOGS DB: {e}")),
-                    }
-                }
-                Some((missions, notes)) = mrx.recv() => {
-                    dlog(|| format!("sats: {} missions from groups; {notes:?}", missions.len()));
-                    for s in sats.iter_mut().chain(sats_hidden.iter_mut()) {
-                        s.group_mission = missions.get(&s.norad).copied();
-                    }
-                    if !sat_filter.missions.is_empty() {
-                        filter_sats(&mut sats, &mut sats_hidden, &sat_filter);
-                    }
-                    (sat_coloring, sat_legend) = recolor(&sats, sat_color);
-                }
-                Some((loaded, age, notes)) = orx.recv() => {
-                    dlog(|| format!("sats: {} loaded, {:.0} min old; {notes:?}", loaded.len(), age / 60.0));
-                    if !notes.is_empty() {
-                        note = Some((Instant::now(), notes.join("; ")));
-                    }
-                    if !loaded.is_empty() {
-                        status.entry("satellites").or_default().ok(unix_now(), Some(loaded.len()));
-                        let known: std::collections::HashMap<u64, mapterm::satellites::Mission> =
-                            sats.iter().chain(sats_hidden.iter()).filter_map(|s| s.group_mission.map(|m| (s.norad, m))).collect();
-                        sats = loaded;
-                        for s in &mut sats {
-                            s.group_mission = known.get(&s.norad).copied();
-                            s.radio = radio.get(&s.norad).cloned().unwrap_or_default();
-                        }
-                        sats_hidden.clear();
-                        sats_age = age;
-                        filter_sats(&mut sats, &mut sats_hidden, &sat_filter);
-                        (sat_coloring, sat_legend) = recolor(&sats, sat_color);
-                    }
-                }
-                Some(r) = siterx.recv() => {
-                    match r {
-                        Ok(v) => {
-                            dlog(|| format!("launch sites: {}", v.len()));
-                            map.set_data(LAUNCH_SITES, &mapterm::upperair::points(&v))?;
-                            launch_sites = v;
-                        }
-                        Err(e) => note = Some((Instant::now(), format!("launch sites: {e:#}"))),
-                    }
-                }
-                Some(ev) = cmaprx.recv() => {
-                    let fail = |what: &str, e: anyhow::Error| Some((Instant::now(), format!("census map {what}: {e:#}")));
-                    match ev {
-                        CmapEvent::Counties(Ok(v)) => cmap_counties = Some(Arc::new(v)),
-                        CmapEvent::States(Ok(v)) => cmap_states = Some(Arc::new(v)),
-                        CmapEvent::Tracts(f, Ok(v)) => {
-                            cmap_tracts.insert(f, Arc::new(v));
-                        }
-                        CmapEvent::Table(t, Ok(v)) => {
-                            cmap_tables.insert(t, v);
-                        }
-                        CmapEvent::Counties(Err(e)) => note = fail("counties", e),
-                        CmapEvent::States(Err(e)) => note = fail("states", e),
-                        CmapEvent::Tracts(f, Err(e)) => note = fail(&format!("tracts of {f}"), e),
-                        CmapEvent::Table(t, Err(e)) => note = fail(&format!("table {t}"), e),
-                        CmapEvent::BlockGroups(Ok(src)) => {
-                            // Fills and outlines from zoom 12, under the tract outline; colored
-                            // when the classes are known.
-                            map.add_source(CMAP_BG, MapSource::vector(src))?;
-                            map.set_attribution(CMAP_BG, mapterm::census::BLOCKGROUP_CREDIT)?;
-                            let z = mapterm::census::BLOCKGROUP_ZOOM;
-                            let docs = [
-                                serde_json::json!({"id": format!("{CMAP_BG}-fill"), "type": "fill", "source": CMAP_BG, "source-layer": "blockgroup", "minzoom": z, "paint": {"fill-color": "rgba(0,0,0,0)", "fill-opacity": 0.55}}),
-                                serde_json::json!({"id": format!("{CMAP_BG}-line"), "type": "line", "source": CMAP_BG, "source-layer": "blockgroup", "minzoom": z, "paint": {"line-color": "rgba(0,0,0,0)", "line-width": 1}}),
-                            ];
-                            let layers: Vec<StyleLayer> = docs.iter().map(|d| StyleLayer::from_json(d).map(|l| l.0)).collect::<Result<_>>()?;
-                            let before = under(&map, &[CENSUS]).or_else(|| under(&map, MOVING));
-                            map.add_layers(layers, before.as_deref())?;
-                            cmap_drawn = None;
-                        }
-                        CmapEvent::BlockGroups(Err(e)) => note = fail("block groups", e),
-                    }
-                }
-                Some(ev) = censusrx.recv() => {
-                    match ev {
-                        CensusEvent::Place(Ok(place)) => {
-                            census_asking = false;
-                            let geoid = place.tract.geoid.clone();
-                            let tx = censustx.clone();
-                            let g = geoid.clone();
-                            tokio::spawn(async move {
-                                let _ = tx.send(CensusEvent::Outline(g.clone(), mapterm::census::outline(8, &g).await));
-                            });
-                            if let Some(key) = census_key.clone() {
-                                let (tx, p, g) = (censustx.clone(), place.clone(), geoid.clone());
-                                tokio::spawn(async move {
-                                    let _ = tx.send(CensusEvent::Profiles(g, mapterm::census::profiles(&p, &key).await));
-                                });
-                            }
-                            note = Some((Instant::now(), format!("{} · {}", place.tract.name, place.county.name)));
-                            census_pick = Some((place, None));
-                        }
-                        CensusEvent::Place(Err(e)) => {
-                            census_asking = false;
-                            note = Some((Instant::now(), format!("census: {e:#}")));
-                        }
-                        CensusEvent::Outline(g, r) => {
-                            if census_pick.as_ref().is_some_and(|(p, _)| p.tract.geoid == g) {
-                                match r {
-                                    Ok(geom) => {
-                                        map.set_data(CENSUS, &serde_json::json!({"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": geom, "properties": {}}]}))?;
-                                    }
-                                    Err(e) => note = Some((Instant::now(), format!("census outline: {e:#}"))),
-                                }
-                            }
-                        }
-                        CensusEvent::Profiles(g, r) => {
-                            if let Some((p, slot)) = census_pick.as_mut()
-                                && p.tract.geoid == g
-                            {
-                                *slot = Some(r.map_err(|e| format!("{e:#}")));
-                            }
-                        }
-                    }
-                }
                 Some((key, r)) = viewrx.recv() => {
                     if view_asking.as_ref() == Some(&key) {
                         view_asking = None;
@@ -8795,7 +5254,47 @@ async fn main() -> Result<()> {
                             let id = format!("plugin-{i}");
                             let _ = map.set_attribution(&id, &info.attribution);
                             note = Some((Instant::now(), format!("{}: every {} s", info.title, info.refresh_secs.max(15))));
+                            let mut moving_layers = Vec::new();
+                            // Its own look, in place of the one for any data.
+                            if !info.style.is_empty() {
+                                match mapterm::plugin::style_layers(&id, &info.style) {
+                                    Ok((layers, warnings)) => {
+                                        for w in warnings {
+                                            dlog(|| format!("plugin {}: style: {w}", i + 1));
+                                        }
+                                        let (moving, layers): (Vec<_>, Vec<_>) = layers.into_iter().partition(|l| l.source.as_deref().is_some_and(moves));
+                                        moving_layers = moving;
+                                        plugin_areas[i] = info.areas;
+                                        if !info.areas {
+                                            plugin_tiles[i] = None;
+                                        }
+                                        if let Err(e) = restyle_plugin(&mut map, i, layers, info.areas, info.lines) {
+                                            note = Some((Instant::now(), format!("{}: style: {e:#}", info.title)));
+                                        }
+                                        // Turned off before it said how it looks: these stay off.
+                                        if data_off.contains_key(&id) {
+                                            let saved = hide_sources(&mut map, &plugin_sources(i).each_ref().map(String::as_str));
+                                            data_off.insert(id.clone(), saved);
+                                        }
+                                    }
+                                    Err(e) => note = Some((Instant::now(), format!("{}: style: {e:#}", info.title))),
+                                }
+                            }
+                            if info.moving {
+                                if let Err(e) = add_moving(&mut map, i, moving_layers, &info.attribution) {
+                                    note = Some((Instant::now(), format!("{}: {e:#}", info.title)));
+                                }
+                                base.extend(base_visibility(&map).into_iter().filter(|(l, _)| l.starts_with(&format!("plugin-{i}-"))));
+                                trails_kitty |= mapterm::kitty::supported();
+                                plugin_dots[i] = info.dots;
+                                hide_again(&mut map, i, &mut data_off)?;
+                            }
+                            plugin_wants_you[i] = info.location;
                             plugin_views[i] = info.views.clone();
+                            plugin_clicks[i] = info.clicks;
+                            plugin_timed[i] = info.timed;
+                            plugin_live[i] = !info.reference;
+                            plugin_steps[i] = (info.steps.clone(), info.step, info.step);
                             plugin_layer_titles[i] = info.layer_title.clone();
                             if let Some(first) = info.variants.first() {
                                 plugin_variant[i] = Some(first.clone());
@@ -8811,194 +5310,166 @@ async fn main() -> Result<()> {
                             }
                         }
                         PluginEvent::Data(i, doc) => {
+                            plugin_health[i].ok(unix_now(), doc["features"].as_array().map(Vec::len));
                             if let Some(d) = plugin_docs.get_mut(i) {
                                 *d = Some(doc);
                             }
-                            if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                            if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[i].then(|| clock.time())) {
                                 note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str))));
                             }
                         }
-                        PluginEvent::Failed(i, e) => note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str)))),
-                    }
-                }
-                Some((lon, lat, r)) = scenerx.recv() => {
-                    scenes_asking = false;
-                    match r {
-                        Ok(mut list) => {
-                            let found = list.len();
-                            list.retain(|s| s.cloud.is_none_or(|c| c <= a.scenes_cloud));
-                            dlog(|| format!("scenes: {found} images of {lat:.3},{lon:.3}, {} clear enough", list.len()));
-                            status.entry("scenes").or_default().ok(unix_now(), Some(list.len()));
-                            let frames: Vec<(f64, Arc<mapterm::raster::RasterSource>)> = list.iter().filter_map(|s| Some((s.time, s.source().ok()?))).collect();
-                            if let Some(r) = scenes.as_mut() {
-                                // The newest stays up until now.
-                                let last_for = list.last().map_or(86400.0, |s| (unix_now() - s.time).max(0.0) + 86400.0);
-                                let before = under(&map, MOVING);
-                                r.set_frames(&mut map, frames, last_for, before.as_deref())?;
+                        PluginEvent::Started(i) => {
+                            let (steps, at, first) = &plugin_steps[i];
+                            if at != first {
+                                let _ = plugin_send[i].send(ToPlugin::Layer(steps[*at].0.clone()));
                             }
-                            // Start at the newest clear one (live, the newest is often cloud).
-                            if clock.is_live()
-                                && let Some(s) = list.iter().rev().find(|s| s.cloud.is_some_and(|c| c < 10.0))
-                            {
-                                clock.seek(s.time);
+                            plugin_location[i] = None;
+                            if let Some(v) = &plugin_view_told {
+                                let _ = plugin_send[i].send(v.clone());
                             }
-                            let left = found - list.len();
-                            let cloudy = if left > 0 { format!(" ({left} cloudier left out)") } else { String::new() };
-                            note = Some((Instant::now(), format!("{} satellite images of this spot in the last year{cloudy} · , and . step through them", list.len())));
-                            scene_list = list;
-                        }
-                        Err(e) => {
-                            status.entry("scenes").or_default().fail(unix_now(), format!("{e:#}"));
-                            note = Some((Instant::now(), format!("{e:#}")));
-                            scenes_at = None;
-                        }
-                    }
-                }
-                Some((w, r)) = walkrx.recv() => {
-                    walk = Some(w);
-                    match r {
-                        Ok(Some((p, face))) => {
-                            facing = face;
-                            if let Some((lon, lat)) = p.at {
-                                ctl.fly_to(beside_panel(Camera::new(lon, lat, ctl.cam.zoom.max(18.0)), map_area, panel_area));
+                            if let Some((_, id)) = plugin_told.as_ref().filter(|t| t.0 == i) {
+                                let _ = plugin_send[i].send(picked_message(id, plugin_spot.as_ref(), plugin_panel_width(map_area.width)));
                             }
-                            // The last photo stays up until this one's in: no gap, no jump.
-                            photos = vec![p];
-                            photo_at = 0;
-                            fetch_image(photos[0].clone(), imgtx.clone());
                         }
-                        Ok(None) => note = Some((Instant::now(), "no photo that way".into())),
-                        Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
-                    }
-                }
-                Some(r) = photosrx.recv() => {
-                    photos_asking = false;
-                    match r {
-                        Ok(v) if v.is_empty() => note = Some((Instant::now(), format!("no street-level photos within {} m", mapterm::mapillary::RADIUS))),
-                        Ok(v) => {
-                            photos = v;
-                            photo_at = 0;
-                            fetch_image(photos[0].clone(), imgtx.clone());
+                        PluginEvent::Said(i, said) => match said {
+                            FromPlugin::Data(doc) => {
+                                plugin_health[i].ok(unix_now(), doc["features"].as_array().map(|f| f.len() + plugin_moving[i].len()));
+                                plugin_docs[i] = Some(doc);
+                                if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[i].then(|| clock.time())) {
+                                    note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i])));
+                                }
+                            }
+                            FromPlugin::Moving(u) => {
+                                let m = &mut plugin_moving[i];
+                                let was = m.len();
+                                m.apply(u);
+                                plugin_health[i].ok(unix_now(), Some(m.len()));
+                                // The one selected has gone: nothing to show or follow.
+                                if let Some((_, id)) = plugin_picked.as_ref().filter(|(p, _)| *p == i && selected_plugin.is_some())
+                                    && was > 0
+                                    && selected_moves
+                                    && m.at(id, unix_now()).is_none()
+                                {
+                                    (plugin_picked, selected_plugin) = (None, None);
+                                    follow = false;
+                                }
+                                if let Some((_, id)) = moving_wanted.clone().filter(|(p, _)| *p == i)
+                                    && let (Some(f), Some(at)) = (m.feature(&id, unix_now()), m.at(&id, unix_now()))
+                                {
+                                    moving_wanted = None;
+                                    plugin_picked = Some((i, id));
+                                    selected_plugin = Some((plugin_titles[i].clone(), f, None));
+                                    (selected_moves, follow) = (true, false);
+                                    ctl.fly_to(Camera::new(at.lon, at.lat, ctl.cam.zoom.max(3.0)));
+                                }
+                                // New ones show at once, and those gone go.
+                                if was == 0 || m.is_empty() {
+                                    moving_drawn[i] = Instant::now() - Duration::from_secs(10);
+                                }
+                                if m.is_empty() {
+                                    let [_, _, things, trails, ..] = plugin_sources(i);
+                                    let none = serde_json::json!({"type": "FeatureCollection", "features": []});
+                                    for id in [things, trails] {
+                                        if map.source(&id).is_some() {
+                                            map.set_data(&id, &none)?;
+                                        }
+                                    }
+                                    trails_dirty = true;
+                                }
+                            }
+                            FromPlugin::Choices(c) => plugin_choices[i] = c,
+                            FromPlugin::Credit(c) => {
+                                for id in plugin_sources(i).iter().filter(|id| !id.ends_with("-trails") && !id.ends_with("tiles")) {
+                                    if map.source(id).is_some() {
+                                        map.set_attribution(id, &c)?;
+                                    }
+                                }
+                            }
+                            FromPlugin::Legends(l) => plugin_legends[i] = l,
+                            FromPlugin::Status(t) => plugin_status[i] = Some(t),
+                            FromPlugin::Frames(f) => match f.sources() {
+                                Ok(sources) => {
+                                    plugin_health[i].ok(unix_now(), Some(sources.len()));
+                                    let new = || Pictures {
+                                        raster: mapterm::timelayer::TimeRaster::new(format!("plugin-{i}-frames"), f.opacity),
+                                        frames: f.clone(),
+                                        bucket: Bucket::new(f.per_minute),
+                                    };
+                                    let before = over_pictures(&map);
+                                    let x = plugin_frames[i].get_or_insert_with(new);
+                                    x.raster.set_frames(&mut map, sources, f.last_for, before.as_deref())?;
+                                    if data_off.contains_key(&format!("plugin-{i}")) {
+                                        x.raster.set_off(&mut map, true);
+                                    } else if let Some(t) = f.start.filter(|_| clock.is_live()) {
+                                        clock.seek(t);
+                                    }
+                                    if let Some(n) = &f.note {
+                                        note = Some((Instant::now(), n.clone()));
+                                    }
+                                    x.frames = f;
+                                    tokio::task::spawn_blocking(mapterm::frames::prune);
+                                }
+                                Err(e) => {
+                                    plugin_health[i].fail(unix_now(), format!("{e:#}"));
+                                    note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i])));
+                                }
+                            },
+                            FromPlugin::Panel(p) => {
+                                // Its picture; the last one stays up until that's in.
+                                match p.image.clone() {
+                                    // One that's coming.
+                                    Some(path) if path.is_empty() => picture = None,
+                                    Some(path) if picture.as_ref().is_none_or(|x| x.0 != path) => {
+                                        let tx = imgtx.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            let _ = tx.send((path.clone(), read_picture(&path)));
+                                        });
+                                    }
+                                    Some(_) => {}
+                                    None => picture = None,
+                                }
+                                plugin_panel = Some((i, p));
+                            }
+                            FromPlugin::Tiles(t) => {
+                                let credit = map.source(&format!("plugin-{i}")).and_then(MapSource::attribution).unwrap_or_default().to_string();
+                                match add_cover(&mut map, i, &t, &credit) {
+                                    Ok(()) => {
+                                        plugin_health[i].ok(unix_now(), None);
+                                        hide_again(&mut map, i, &mut data_off)?;
+                                    }
+                                    Err(e) => note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i]))),
+                                }
+                                base.extend(base_visibility(&map).into_iter().filter(|(l, _)| l.starts_with(&format!("plugin-{i}-"))));
+                                if !kitty && mapterm::kitty::supported() {
+                                    kitty = true;
+                                    map.raster_mode = RasterMode::Kitty { cell_px: cpx };
+                                    kstate.shm = shm;
+                                }
+                            }
+                            // Only about what's selected: the map stays the user's.
+                            FromPlugin::Fly(lon, lat, zoom) => {
+                                if selected_plugin.is_some() && plugin_picked.as_ref().is_some_and(|x| x.0 == i) {
+                                    ctl.fly_to(beside_panel(Camera::new(lon, lat, ctl.cam.zoom.max(zoom)), map_area, panel_area));
+                                }
+                            }
+                            FromPlugin::Error(e) => {
+                                plugin_health[i].fail(unix_now(), e.clone());
+                                dlog(|| format!("plugin {}: {e}", i + 1));
+                                note = Some((Instant::now(), format!("{}: {e}", plugin_titles[i])));
+                            }
+                        },
+                        PluginEvent::Failed(i, e) => {
+                            plugin_health[i].fail(unix_now(), format!("{e:#}"));
+                            note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str))));
                         }
-                        Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
                     }
                 }
                 Some((id, r)) = imgrx.recv() => {
-                    // Only the photo still shown.
-                    if photos.get(photo_at).is_some_and(|p| p.id == id) {
+                    // Only the picture still wanted.
+                    if plugin_panel.as_ref().is_some_and(|(_, p)| p.image.as_ref() == Some(&id)) {
                         match r {
-                            Ok((w, h, rgba)) => photo_img = Some((id, w, h, rgba)),
+                            Ok((w, h, rgba)) => picture = Some((id, w, h, rgba)),
                             Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
-                        }
-                    }
-                }
-                Some(r) = towerrx.recv() => {
-                    match r {
-                        Ok(v) => {
-                            status.entry("towers").or_default().ok(unix_now(), Some(v.len()));
-                            dlog(|| format!("towers: {}", v.len()));
-                            towers = v;
-                            towers_drawn = None;
-                        }
-                        Err(e) => {
-                            status.entry("towers").or_default().fail(unix_now(), format!("{e:#}"));
-                            note = Some((Instant::now(), format!("towers: {e:#}")));
-                        }
-                    }
-                }
-                Some(m) = nasarx.recv() => {
-                    match m {
-                        NasaMsg::Flights(f) => {
-                            let flying = f.iter().filter(|f| unix_now() - f.t <= mapterm::csbf::RECENT).count();
-                            status.entry("nasa").or_default().ok(unix_now(), Some(flying));
-                            dlog(|| format!("nasa: {} flights, {flying} recent", f.len()));
-                            nasa_flights = f;
-                        }
-                        NasaMsg::Track(id, pts) => {
-                            nasa_tracks.insert(id, pts);
-                        }
-                        NasaMsg::Error(e) => {
-                            dlog(|| format!("nasa: {e}"));
-                            status.entry("nasa").or_default().fail(unix_now(), e);
-                        }
-                    }
-                    nasa_new = true;
-                }
-                Some(ev) = brx.recv() => {
-                    match ev {
-                        mapterm::sondehub::Event::Snapshot(list) => {
-                            dlog(|| format!("sondes: {} near", list.len()));
-                            let now = unix_now();
-                            for t in list {
-                                balloons.apply(t, now);
-                            }
-                            status.entry("balloons").or_default().heard(now, Some(balloons.len()));
-                        }
-                        mapterm::sondehub::Event::Update(t) => {
-                            balloons.apply(*t, unix_now());
-                            status.entry("balloons").or_default().heard(unix_now(), Some(balloons.len()));
-                        }
-                        mapterm::sondehub::Event::Prediction(p) => balloons.set_prediction(p),
-                        mapterm::sondehub::Event::Following(n) => {
-                            dlog(|| format!("sondes: following {n}"));
-                            sonde_state.clear();
-                        }
-                        mapterm::sondehub::Event::Retrying(e, wait) => {
-                            dlog(|| format!("sondes: {e}; again in {} s", wait.as_secs()));
-                            sonde_state = format!(" · reconnecting in {} s", wait.as_secs());
-                            status.entry("balloons").or_default().fail(unix_now(), e.to_string());
-                            note = Some((Instant::now(), format!("SondeHub: {e}")));
-                        }
-                    }
-                }
-                Some(ev) = srx_ais.recv() => {
-                    match ev {
-                        mapterm::ais::Event::Update(u) => {
-                            fleet.apply(u, unix_now());
-                            status.entry("ships").or_default().heard(unix_now(), Some(fleet.len()));
-                        }
-                        mapterm::ais::Event::Connected(b) => {
-                            ais_state.clear();
-                            fleet.prune(unix_now(), Some(b));
-                            dlog(|| format!("ais: streaming {b:?}"));
-                        }
-                        mapterm::ais::Event::Retrying(e, wait) => {
-                            dlog(|| format!("ais: {e}; again in {} s", wait.as_secs()));
-                            ais_state = format!(" · reconnecting in {} s", wait.as_secs());
-                            status.entry("ships").or_default().fail(unix_now(), e.to_string());
-                            note = Some((Instant::now(), format!("aisstream.io: {e}")));
-                        }
-                        mapterm::ais::Event::Stopped(e) => {
-                            dlog(|| format!("ais: stopped: {e}"));
-                            ais_state = " · stopped".into();
-                            status.entry("ships").or_default().fail(unix_now(), e.clone());
-                            note = Some((Instant::now(), e));
-                        }
-                    }
-                }
-                Some(r) = arx.recv() => {
-                    aircraft_inflight = false;
-                    match r {
-                        Ok(answer) => {
-                            aircraft_quota = answer.quota.or(aircraft_quota);
-                            aircraft.update(answer.aircraft, unix_now());
-                            status.entry("aircraft").or_default().ok(unix_now(), Some(aircraft.len()));
-                            aircraft_failures = 0;
-                            aircraft_retry = None;
-                            if let Some(h) = selected.as_deref().filter(|h| aircraft.get(h, unix_now()).is_none()) {
-                                note = Some((Instant::now(), format!("lost contact with {h}")));
-                                selected = None;
-                                follow = false;
-                            }
-                        }
-                        Err(e) => {
-                            // Wait before asking again: what the feed said, else 30 s doubling.
-                            aircraft_failures += 1;
-                            let wait = mapterm::adsb::backoff(&e, aircraft_failures);
-                            aircraft_retry = Some(Instant::now() + wait);
-                            status.entry("aircraft").or_default().fail(unix_now(), format!("{e:#} (again in {} s)", wait.as_secs()));
-                            dlog(|| format!("adsb: {e:#}; next try in {} s", wait.as_secs()));
-                            note = Some((Instant::now(), format!("{e:#} · trying again in {} s", wait.as_secs())));
                         }
                     }
                 }
@@ -9178,7 +5649,7 @@ async fn main() -> Result<()> {
                                         KeyCode::Esc => naming = None,
                                         KeyCode::Enter => {
                                             let base_spec = bases.get(base_at).map(|e| e.base.spec().to_string());
-                                            let sn = session_now(name.trim(), &a.kept, &ctl.cam, base_spec, &overlay_on, &live_off, vector, unix_now());
+                                            let sn = session_now(name.trim(), &a.kept, &ctl.cam, base_spec, &overlay_on, &plugins_off(&a.plugins, &data_off), vector, unix_now());
                                             match sn.save() {
                                                 Ok(_) => {
                                                     note = Some((Instant::now(), format!("saved session {} · mapterm --session {:?}", sn.name, sn.name)));
@@ -9195,8 +5666,6 @@ async fn main() -> Result<()> {
                                     }
                                     continue;
                                 }
-                                // Walk mode: WASD and the arrows step and turn, Q/E older and newer
-                                // photos of the spot, esc leaves it. Other keys work as usual.
                                 // The view tab: ← → step the cursor report by report; 1 or esc
                                 // back to the map. Other keys work as on the map.
                                 if tab == 1 {
@@ -9250,34 +5719,24 @@ async fn main() -> Result<()> {
                                         _ => {}
                                     }
                                 }
-                                if walking {
-                                    use mapterm::mapillary::Step;
-                                    let step = match k.code {
-                                        KeyCode::Char('w' | 'W') | KeyCode::Up => Some(Step::Forward),
-                                        KeyCode::Char('s' | 'S') | KeyCode::Down => Some(Step::Back),
-                                        KeyCode::Char('a' | 'A') | KeyCode::Left => Some(Step::Left),
-                                        KeyCode::Char('d' | 'D') | KeyCode::Right => Some(Step::Right),
-                                        KeyCode::Char('q' | 'Q') => Some(Step::Older),
-                                        KeyCode::Char('e' | 'E') => Some(Step::Newer),
-                                        _ => None,
-                                    };
-                                    if k.code == KeyCode::Esc {
-                                        walking = false;
-                                        note = Some((Instant::now(), "left walk mode".into()));
-                                        continue;
+                                // Keys the plugin's panel takes.
+                                if switcher.is_none()
+                                    && finder.is_none()
+                                    && matches!(search, Search::Off)
+                                    && !inspect
+                                    && !show_help
+                                    && tab == 0
+                                    && selected_plugin.is_some()
+                                    && let Some((i, p)) = plugin_panel.as_mut().filter(|(i, p)| plugin_picked.as_ref().is_some_and(|x| x.0 == *i && x.1 == p.id))
+                                    && let Some(key) = key_name(&k)
+                                    && let Some(at) = p.keys.iter().position(|x| x.0 == key)
+                                {
+                                    // Going back a step is the plugin's to do once: the next esc closes.
+                                    if key == "esc" {
+                                        p.keys.remove(at);
                                     }
-                                    if let Some(step) = step {
-                                        // One step at a time: keys while one is under way wait their turn.
-                                        if let (Some(mut w), Some(cur), Some(token)) = (walk.take(), photos.get(photo_at).cloned(), mapillary_token.clone()) {
-                                            let tx = walktx.clone();
-                                            let face = facing;
-                                            tokio::spawn(async move {
-                                                let r = w.step(&cur, face, step, &token).await;
-                                                let _ = tx.send((w, r));
-                                            });
-                                        }
-                                        continue;
-                                    }
+                                    let _ = plugin_send[*i].send(ToPlugin::Key(p.id.clone(), key));
+                                    continue;
                                 }
                                 // The base map switcher takes every key while it's open, as fzf:
                                 // typing filters, up/down (ctrl-n/p, ctrl-j/k) choose and preview,
@@ -9339,7 +5798,7 @@ async fn main() -> Result<()> {
                                             let typed = sw.query.trim().to_string();
                                             let base_spec = bases.get(base_at).map(|e| e.base.spec().to_string());
                                             if mapterm::sessions::valid_name(&typed) {
-                                                let sn = session_now(&typed, &a.kept, &ctl.cam, base_spec, &overlay_on, &live_off, vector, unix_now());
+                                                let sn = session_now(&typed, &a.kept, &ctl.cam, base_spec, &overlay_on, &plugins_off(&a.plugins, &data_off), vector, unix_now());
                                                 note = Some((Instant::now(), match sn.save() {
                                                     Ok(_) => format!("saved session {} · mapterm --session {:?}", sn.name, sn.name),
                                                     Err(e) => format!("{e:#}"),
@@ -9404,84 +5863,26 @@ async fn main() -> Result<()> {
                                             if let Some(hit) = fd.hits.get(fd.sel) {
                                                 let target = hit.target.clone();
                                                 let now = unix_now();
-                                                // A country: filter the satellites to it (or show them all again).
-                                                if let Target::Missions(ms) = &target {
-                                                    sat_filter.missions = ms.clone();
-                                                    filter_sats(&mut sats, &mut sats_hidden, &sat_filter);
-                                                    (sat_coloring, sat_legend) = recolor(&sats, sat_color);
-                                                    if selected_sat.is_some_and(|n| !sats.iter().any(|s| s.norad == n)) {
-                                                        selected_sat = None;
-                                                    }
-                                                    note = Some((Instant::now(), format!("{} satellites:{}", sats.len(), sat_filter.describe())));
+                                                // A plugin's: it's told of a choice; a thing is selected and flown to.
+                                                if let Target::Choice(p, id) = &target {
+                                                    let _ = plugin_send[*p].send(ToPlugin::Choose(id.clone()));
                                                     finder = None;
                                                     continue;
                                                 }
-                                                if matches!(target, Target::Radio(_) | Target::Uplink | Target::Usage(_)) {
-                                                    match &target {
-                                                        Target::Radio(m) => sat_filter.radio = Some(m.clone()),
-                                                        Target::Usage(u) => sat_filter.usage = Some(*u),
-                                                        _ => sat_filter.uplink = true,
+                                                if let Target::Thing(p, id) = &target {
+                                                    // One its plugin hides: selected once it's back.
+                                                    if plugin_moving[*p].at(id, now).is_none() {
+                                                        let _ = plugin_send[*p].send(ToPlugin::Choose(id.clone()));
+                                                        moving_wanted = Some((*p, id.clone()));
                                                     }
-                                                    filter_sats(&mut sats, &mut sats_hidden, &sat_filter);
-                                                    (sat_coloring, sat_legend) = recolor(&sats, sat_color);
-                                                    if selected_sat.is_some_and(|n| !sats.iter().any(|s| s.norad == n)) {
-                                                        selected_sat = None;
+                                                    if let (Some(f), Some(at)) = (plugin_moving[*p].feature(id, now), plugin_moving[*p].at(id, now)) {
+                                                        plugin_picked = Some((*p, id.clone()));
+                                                        selected_plugin = Some((plugin_titles[*p].clone(), f, None));
+                                                        (selected_moves, follow) = (true, false);
+                                                        ctl.fly_to(Camera::new(at.lon, at.lat, ctl.cam.zoom.max(3.0)));
                                                     }
-                                                    note = Some((Instant::now(), format!("{} satellites:{}", sats.len(), sat_filter.describe())));
                                                     finder = None;
                                                     continue;
-                                                }
-                                                if let Target::Operator(op) = &target {
-                                                    sat_filter.operator = Some(op);
-                                                    filter_sats(&mut sats, &mut sats_hidden, &sat_filter);
-                                                    (sat_coloring, sat_legend) = recolor(&sats, sat_color);
-                                                    if selected_sat.is_some_and(|n| !sats.iter().any(|s| s.norad == n)) {
-                                                        selected_sat = None;
-                                                    }
-                                                    note = Some((Instant::now(), format!("{} satellites:{}", sats.len(), sat_filter.describe())));
-                                                    finder = None;
-                                                    continue;
-                                                }
-                                                if let Target::Country(code) = &target {
-                                                    // A country filters to it; "Show all satellites" clears both filters.
-                                                    if code.is_none() {
-                                                        sat_filter = SatFilter::default();
-                                                    }
-                                                    sat_filter.countries = code.iter().cloned().collect();
-                                                    filter_sats(&mut sats, &mut sats_hidden, &sat_filter);
-                                                    (sat_coloring, sat_legend) = recolor(&sats, sat_color);
-                                                    if selected_sat.is_some_and(|n| !sats.iter().any(|s| s.norad == n)) {
-                                                        selected_sat = None;
-                                                    }
-                                                    let what = code.as_deref().map_or("all".to_string(), country_short);
-                                                    note = Some((Instant::now(), format!("{} satellites: {what}", sats.len())));
-                                                    finder = None;
-                                                    continue;
-                                                }
-                                                // A satellite set aside by the filter: show everything again first.
-                                                if let Target::Sat(n) = &target
-                                                    && sats_hidden.iter().any(|s| s.norad == *n)
-                                                {
-                                                    sat_filter = SatFilter::default();
-                                                    filter_sats(&mut sats, &mut sats_hidden, &sat_filter);
-                                                    (sat_coloring, sat_legend) = recolor(&sats, sat_color);
-                                                }
-                                                let at = match &target {
-                                                    Target::Sat(n) => sats.iter().find(|s| s.norad == *n).and_then(|s| s.at(now)).map(|f| (f.lon, f.lat)),
-                                                    Target::Ship(m) => fleet.get(*m, now - AIS_DELAY).map(|(_, p)| (p.lon, p.lat)),
-                                                    Target::Plane(h) => aircraft.get(h, now - adsb_delay).map(|(_, p, _)| (p.lon, p.lat)),
-                                                    Target::Country(_) | Target::Missions(_) | Target::Operator(_) | Target::Radio(_) | Target::Uplink | Target::Usage(_) => None,
-                                                };
-                                                (selected, selected_ship, selected_sat) = (None, None, None);
-                                                match target {
-                                                    Target::Country(_) | Target::Missions(_) | Target::Operator(_) | Target::Radio(_) | Target::Uplink | Target::Usage(_) => {}
-                                                    Target::Sat(n) => selected_sat = Some(n),
-                                                    Target::Ship(m) => selected_ship = Some(m),
-                                                    Target::Plane(h) => selected = Some(h),
-                                                }
-                                                follow = false;
-                                                if let Some((lon, lat)) = at {
-                                                    ctl.fly_to(Camera::new(lon, lat, ctl.cam.zoom.max(3.0)));
                                                 }
                                             }
                                             finder = None;
@@ -9489,7 +5890,7 @@ async fn main() -> Result<()> {
                                         _ => {}
                                     }
                                     if refilter && let Some(fd) = finder.as_mut() {
-                                        fd.hits = find(&fd.query, &sats, &sats_hidden, &sat_filter, &aircraft, &fleet);
+                                        fd.hits = find(&fd.query, &offers(&plugin_moving, &plugin_choices, &data_off));
                                         fd.sel = 0;
                                     }
                                     continue;
@@ -9555,39 +5956,27 @@ async fn main() -> Result<()> {
                                     show_help = false;
                                     // The images it hid come back on the next frames.
                                     trails_dirty = true;
-                                    sats_drawn = Instant::now() - Duration::from_secs(10);
+                                    dots_drawn = Instant::now() - Duration::from_secs(10);
                                     continue;
                                 }
                                 if ctl.key(k) {
                                     continue;
                                 }
                                 match k.code {
-                                    KeyCode::Char('o') if !sats.is_empty() => {
-                                        sat_color = match sat_color {
-                                            SatColor::Orbit => SatColor::Country,
-                                            SatColor::Country => SatColor::Mission,
-                                            SatColor::Mission => SatColor::Orbit,
-                                        };
-                                        (sat_coloring, sat_legend) = recolor(&sats, sat_color);
-                                        let by = ["orbit", "country", "mission"][sat_color as usize];
-                                        note = Some((Instant::now(), format!("satellites colored by {by}")));
-                                    }
-                                    KeyCode::Char(' ') if time_driver([&radar, &scenes, &sky]).is_some() => {
-                                        let r = time_driver([&radar, &scenes, &sky]).expect("checked");
-                                        let what = if r.owns_id("radar") { "radar" } else { "images" };
-                                        let span = r.span();
+                                    KeyCode::Char(' ') if time_driver(&plugin_frames).is_some() => {
+                                        let span = time_driver(&plugin_frames).and_then(|r| r.span());
                                         if clock.is_playing() {
                                             clock.pause();
-                                            note = Some((Instant::now(), format!("{what} paused · space plays · . to now")));
+                                            note = Some((Instant::now(), "paused · space plays · . to now".into()));
                                         } else if let Some((start, stop)) = span {
                                             // The span in about six seconds (pictures: as fast for their span).
                                             let speed = SPEEDS[speed_i] * ((stop - start) / 7200.0).max(1.0);
                                             clock.play(start, stop, mapterm::clock::Range::Loop, speed);
-                                            note = Some((Instant::now(), format!("{what} playing · space pauses")));
+                                            note = Some((Instant::now(), "playing · space pauses".into()));
                                         }
                                     }
-                                    KeyCode::Char(c @ (',' | '.')) if time_driver([&radar, &scenes, &sky]).is_some() => {
-                                        let r = time_driver([&radar, &scenes, &sky]).expect("checked");
+                                    KeyCode::Char(c @ (',' | '.')) if time_driver(&plugin_frames).is_some() => {
+                                        let r = time_driver(&plugin_frames).expect("checked");
                                         // From the clock's frame, not the one on screen, which waits
                                         // for its tiles: quick presses each count.
                                         let last = r.frames().all().last().map(|f| f.start);
@@ -9600,10 +5989,10 @@ async fn main() -> Result<()> {
                                             clock.seek(t);
                                         }
                                     }
-                                    KeyCode::Char(c @ ('<' | '>')) if time_driver([&radar, &scenes, &sky]).is_some() => {
+                                    KeyCode::Char(c @ ('<' | '>')) if time_driver(&plugin_frames).is_some() => {
                                         // Play backward or forward (Cesium's reverse button).
                                         let back = c == '<';
-                                        if let Some((start, stop)) = time_driver([&radar, &scenes, &sky]).and_then(|r| r.span()) {
+                                        if let Some((start, stop)) = time_driver(&plugin_frames).and_then(|r| r.span()) {
                                             let speed = SPEEDS[speed_i] * ((stop - start) / 7200.0).max(1.0) * if back { -1.0 } else { 1.0 };
                                             if clock.is_live() {
                                                 clock.seek(stop);
@@ -9612,20 +6001,19 @@ async fn main() -> Result<()> {
                                             note = Some((Instant::now(), format!("playing {} · space pauses", if back { "backward" } else { "forward" })));
                                         }
                                     }
-                                    KeyCode::Char(c @ ('[' | ']')) if radar.is_some() || sky.is_some() || scenes.is_some() => {
+                                    KeyCode::Char(c @ ('[' | ']')) if plugin_frames.iter().any(Option::is_some) => {
                                         // Slower or faster (Cesium's shuttle ring).
                                         speed_i = if c == '[' { speed_i.saturating_sub(1) } else { (speed_i + 1).min(SPEEDS.len() - 1) };
                                         clock.set_speed(SPEEDS[speed_i]);
                                         note = Some((Instant::now(), format!("speed {}× (two hours in {:.0} s)", SPEEDS[speed_i], 7200.0 / SPEEDS[speed_i])));
                                     }
-                                    KeyCode::Char('R') if radar.is_some() => {
-                                        let r = radar.as_mut().expect("checked");
-                                        let off = !r.is_off();
-                                        r.set_off(&mut map, off);
-                                        if off {
-                                            clock.go_live(unix_now());
-                                        }
-                                        note = Some((Instant::now(), if off { "radar off · R shows it" } else { "radar on" }.into()));
+                                    // R: plugins' pictures (radar, satellites) off, or on again.
+                                    KeyCode::Char('R') if plugin_frames.iter().any(Option::is_some) => {
+                                        let theirs: Vec<usize> = (0..plugin_frames.len()).filter(|p| plugin_frames[*p].is_some()).collect();
+                                        let on: Vec<usize> = theirs.iter().copied().filter(|p| !data_off.contains_key(&format!("plugin-{p}"))).collect();
+                                        let off = !on.is_empty();
+                                        switcher_picks.extend((if off { on } else { theirs }).into_iter().map(|p| mapterm::basemaps::Row::Data(legend.len() + p)));
+                                        note = Some((Instant::now(), if off { "pictures off · R shows them" } else { "pictures on" }.into()));
                                     }
                                     KeyCode::Char('?') => show_help = true,
                                     // K: the legends on or off (also a row in L).
@@ -9636,21 +6024,19 @@ async fn main() -> Result<()> {
                                     // D: the data sources, how each is doing.
                                     KeyCode::Char('D') => {
                                         finder = None;
-                                        let data: Vec<String> = legend.iter().map(|(id, _)| id.clone()).collect();
-                                        switcher = Some(mapterm::basemaps::Switcher::sources(&live_running, data));
+                                        let data: Vec<String> = legend.iter().map(|(id, _)| id).chain(&plugin_titles).cloned().collect();
+                                        switcher = Some(mapterm::basemaps::Switcher::sources(data));
                                     }
                                     // L: what's over the base map, on and off.
                                     KeyCode::Char('L') => {
                                         finder = None;
-                                        let data: Vec<String> = legend.iter().map(|(id, _)| id.clone()).collect();
-                                        // The live layers running, and those that can be started.
-                                        let listed: Vec<usize> = (0..mapterm::basemaps::LIVE.len())
-                                            .filter(|i| live_running.contains(i) || STARTABLE.iter().any(|(k, _)| *k == mapterm::basemaps::LIVE[*i].key))
-                                            .collect();
-                                        switcher = Some(mapterm::basemaps::Switcher::layers(&listed, data));
+                                        let data: Vec<String> = legend.iter().map(|(id, _)| id).chain(&plugin_titles).cloned().collect();
+                                        plugins_installed = std::env::var_os("PATH").map(|p| mapterm::plugin::installed(&p)).unwrap_or_default();
+                                        let plugins = plugins_running(&plugins_installed, &plugin_progs);
+                                        switcher = Some(mapterm::basemaps::Switcher::layers(data, plugins));
                                     }
-                                    KeyCode::Char('p') if !sats.is_empty() || !aircraft.is_empty() || !fleet.is_empty() => {
-                                        finder = Some(Finder { query: String::new(), sel: 0, hits: find("", &sats, &sats_hidden, &sat_filter, &aircraft, &fleet) });
+                                    KeyCode::Char('p') if plugin_moving.iter().any(|m| !m.is_empty()) || plugin_choices.iter().any(|c| !c.is_empty()) => {
+                                        finder = Some(Finder { query: String::new(), sel: 0, hits: find("", &offers(&plugin_moving, &plugin_choices, &data_off)) });
                                     }
                                     KeyCode::Char('/') => {
                                         search = Search::Typing(String::new());
@@ -9660,8 +6046,7 @@ async fn main() -> Result<()> {
                                     KeyCode::Char('d') if found.is_some() && !route_asking => {
                                         let to = found.as_ref().map(|p| (p.lon, p.lat)).expect("found");
                                         let from = me.as_ref().map_or((cam.lon, cam.lat), |m| (m.lon, m.lat));
-                                        let all: Vec<mapterm::closures::Closure> = closures.values().flatten().cloned().collect();
-                                        let avoid = mapterm::route::avoid_closures(&all, unix_now(), from, to);
+                                        let avoid = mapterm::route::avoid_closed(closed_roads(&plugin_docs), from, to);
                                         route_asking = true;
                                         note = Some((Instant::now(), format!("routing from {}…", if me.is_some() { "your location" } else { "the map's center" })));
                                         let (tx, mode, server) = (routetx.clone(), a.route_mode, router.clone());
@@ -9683,23 +6068,12 @@ async fn main() -> Result<()> {
                                         route_ends = None;
                                         route_new = true;
                                     }
-                                    KeyCode::Esc if selected_site.is_some() && !inspect => selected_site = None,
-                                    KeyCode::Esc if selected_plugin.is_some() && !inspect => selected_plugin = None,
-                                    KeyCode::Esc if census_pick.is_some() && !inspect => {
-                                        census_pick = None;
-                                        let _ = map.set_data(CENSUS, &serde_json::json!({"type": "FeatureCollection", "features": []}));
+                                    KeyCode::Esc if selected_plugin.is_some() && !inspect => (selected_plugin, follow) = (None, false),
+                                    KeyCode::Char('f') if selected_moves && selected_plugin.is_some() => {
+                                        follow = !follow;
+                                        note = Some((Instant::now(), if follow { "following" } else { "not following" }.into()));
                                     }
-                                    KeyCode::Esc if !photos.is_empty() && !inspect => {
-                                        (photos, photo_img) = (Vec::new(), None);
-                                        walking = false;
-                                    }
-                                    // Tab, shift-tab: the next or previous photo nearby.
-                                    KeyCode::Tab | KeyCode::BackTab if photos.len() > 1 && !inspect => {
-                                        let n = photos.len();
-                                        photo_at = if k.code == KeyCode::Tab { (photo_at + 1) % n } else { (photo_at + n - 1) % n };
-                                        fetch_image(photos[photo_at].clone(), imgtx.clone());
-                                    }
-                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_outage.is_none() && selected_quake.is_none() && selected_fire.is_none() && selected_gauge.is_none() && selected_tfr.is_none() && selected_closure.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
+                                    KeyCode::Esc if route.is_some() && route_panel && !inspect && !matches!(search, Search::Results { .. }) => {
                                         route_panel = false;
                                     }
                                     KeyCode::Char('g') if !locating => {
@@ -9709,24 +6083,6 @@ async fn main() -> Result<()> {
                                         tokio::task::spawn_blocking(move || {
                                             let _ = tx.send(mapterm::locate::locate(cmd.as_deref()));
                                         });
-                                    }
-                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_outage.is_some() || selected_quake.is_some() || selected_fire.is_some() || selected_gauge.is_some() || selected_tfr.is_some() || selected_closure.is_some() || selected_balloon.is_some()) && !inspect => {
-                                        selected_gauge = None;
-                                        selected_tfr = None;
-                                        selected_closure = None;
-                                        selected_fire = None;
-                                        selected_quake = None;
-                                        selected_alert = None;
-                                        selected_outage = None;
-                                        selected_balloon = None;
-                                        selected = None;
-                                        selected_ship = None;
-                                        selected_sat = None;
-                                        follow = false;
-                                    }
-                                    KeyCode::Char('f') if selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_balloon.is_some() => {
-                                        follow = !follow;
-                                        note = Some((Instant::now(), if follow { "following" } else { "not following" }.into()));
                                     }
                                     KeyCode::Esc if found.is_some() && picks.is_empty() => found = None,
                                     KeyCode::Esc if !picks.is_empty() => {
@@ -9757,64 +6113,33 @@ async fn main() -> Result<()> {
                                             set_pixel_mouse(true)?;
                                         }
                                     }
+                                    // Tab / shift+Tab step through the things that move, from the
+                                    // middle of the map outward: the first plugin's that has any.
+                                    KeyCode::Tab | KeyCode::BackTab
+                                        if !inspect
+                                            && plugin_moving.iter().enumerate().any(|(p, m)| !m.is_empty() && !data_off.contains_key(&format!("plugin-{p}"))) =>
+                                    {
+                                        let p = (0..plugin_moving.len())
+                                            .find(|p| !plugin_moving[*p].is_empty() && !data_off.contains_key(&format!("plugin-{p}")))
+                                            .expect("checked");
+                                        let now = unix_now();
+                                        let order = plugin_moving[p].by_distance(now, ctl.cam.lon, ctl.cam.lat);
+                                        let at = plugin_picked.as_ref().filter(|(i, _)| *i == p && selected_plugin.is_some()).and_then(|(_, id)| order.iter().position(|x| x == id));
+                                        let next = match (at, k.code) {
+                                            (None, _) => 0,
+                                            (Some(i), KeyCode::BackTab) => (i + order.len() - 1) % order.len(),
+                                            (Some(i), _) => (i + 1) % order.len(),
+                                        };
+                                        if let Some(id) = order.get(next)
+                                            && let Some(f) = plugin_moving[p].feature(id, now)
+                                        {
+                                            follow &= at == Some(next);
+                                            plugin_picked = Some((p, id.clone()));
+                                            selected_plugin = Some((plugin_titles[p].clone(), f, None));
+                                            selected_moves = true;
+                                        }
+                                    }
                                     KeyCode::Tab if !picks.is_empty() => sel = (sel + 1) % picks.len(),
-                                    // --adsb: Tab / shift+Tab step through the aircraft from the
-                                    // middle of the map outward.
-                                    // --sats alone: Tab steps through the satellites the same way.
-                                    // --sondes alone: Tab steps through the balloons the same way.
-                                    KeyCode::Tab | KeyCode::BackTab if !inspect && aircraft.is_empty() && fleet.is_empty() && sats.is_empty() && !balloons.is_empty() => {
-                                        let order = balloons.by_distance(unix_now() - SONDE_DELAY, ctl.cam.lon, ctl.cam.lat);
-                                        let at = selected_balloon.as_ref().and_then(|s| order.iter().position(|x| x == s));
-                                        let next = match (at, k.code) {
-                                            (None, _) => 0,
-                                            (Some(i), KeyCode::BackTab) => (i + order.len() - 1) % order.len(),
-                                            (Some(i), _) => (i + 1) % order.len(),
-                                        };
-                                        if order.get(next) != selected_balloon.as_ref() {
-                                            follow = false;
-                                        }
-                                        selected_balloon = order.get(next).cloned();
-                                    }
-                                    KeyCode::Tab | KeyCode::BackTab if !inspect && aircraft.is_empty() && fleet.is_empty() && !sats.is_empty() => {
-                                        let order = mapterm::satellites::by_distance(&sats, unix_now(), ctl.cam.lon, ctl.cam.lat);
-                                        let at = selected_sat.and_then(|n| order.iter().position(|x| *x == n));
-                                        let next = match (at, k.code) {
-                                            (None, _) => 0,
-                                            (Some(i), KeyCode::BackTab) => (i + order.len() - 1) % order.len(),
-                                            (Some(i), _) => (i + 1) % order.len(),
-                                        };
-                                        if order.get(next).copied() != selected_sat {
-                                            follow = false;
-                                        }
-                                        selected_sat = order.get(next).copied();
-                                    }
-                                    // --ais alone: Tab steps through the ships the same way.
-                                    KeyCode::Tab | KeyCode::BackTab if !inspect && aircraft.is_empty() && !fleet.is_empty() => {
-                                        let order = fleet.by_distance(unix_now() - AIS_DELAY, ctl.cam.lon, ctl.cam.lat);
-                                        let at = selected_ship.and_then(|m| order.iter().position(|x| *x == m));
-                                        let next = match (at, k.code) {
-                                            (None, _) => 0,
-                                            (Some(i), KeyCode::BackTab) => (i + order.len() - 1) % order.len(),
-                                            (Some(i), _) => (i + 1) % order.len(),
-                                        };
-                                        if order.get(next).copied() != selected_ship {
-                                            follow = false;
-                                        }
-                                        selected_ship = order.get(next).copied();
-                                    }
-                                    KeyCode::Tab | KeyCode::BackTab if !inspect && !aircraft.is_empty() => {
-                                        let order = aircraft.by_distance(unix_now() - adsb_delay, ctl.cam.lon, ctl.cam.lat);
-                                        let at = selected.as_ref().and_then(|h| order.iter().position(|x| x == h));
-                                        let next = match (at, k.code) {
-                                            (None, _) => 0,
-                                            (Some(i), KeyCode::BackTab) => (i + order.len() - 1) % order.len(),
-                                            (Some(i), _) => (i + 1) % order.len(),
-                                        };
-                                        if order.get(next) != selected.as_ref() {
-                                            follow = false;
-                                        }
-                                        selected = order.get(next).cloned();
-                                    }
                                     KeyCode::BackTab if !picks.is_empty() => sel = (sel + picks.len() - 1) % picks.len(),
                                     KeyCode::Char('y') if !picks.is_empty() => {
                                         if let Some(p) = picks.get(sel) {
@@ -9881,7 +6206,7 @@ async fn main() -> Result<()> {
                                                 };
                                                 let (group, name, b) = list[next].clone();
                                                 plugin_show[p] = Show::Group(group);
-                                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                                if let Err(e) = show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[p].then(|| clock.time())) {
                                                     note = Some((Instant::now(), format!("{e:#}")));
                                                 } else {
                                                     note = None;
@@ -9896,12 +6221,15 @@ async fn main() -> Result<()> {
                                             }
                                         }
                                     }
-                                    // C: the census map's next measure.
-                                    KeyCode::Char('C') if a.census_map.is_some() => {
-                                        let next = (a.census_map.unwrap_or(0) + 1) % mapterm::census::MAP_MEASURES.len();
-                                        a.census_map = Some(next);
-                                        let m = &mapterm::census::MAP_MEASURES[next];
-                                        note = Some((Instant::now(), format!("census map: {} (downloading its table the first time)", m.label)));
+                                    // C: a plugin's next layer, where they're looks at the same thing.
+                                    KeyCode::Char('C') if (0..plugin_steps.len()).any(|p| plugin_steps[p].0.len() > 1 && !data_off.contains_key(&format!("plugin-{p}"))) => {
+                                        for (p, (steps, at, _)) in plugin_steps.iter_mut().enumerate() {
+                                            if steps.len() > 1 && !data_off.contains_key(&format!("plugin-{p}")) {
+                                                *at = (*at + 1) % steps.len();
+                                                note = Some((Instant::now(), steps[*at].1.clone()));
+                                                let _ = plugin_send[p].send(ToPlugin::Layer(steps[*at].0.clone()));
+                                            }
+                                        }
                                     }
                                     // 2: the view tab (a plugin's chart of the picked feature).
                                     KeyCode::Char('2') if plugin_views.iter().any(|v| !v.is_empty()) => {
@@ -9924,7 +6252,7 @@ async fn main() -> Result<()> {
                                                 let list = plugin_docs[p].as_ref().map(plugin_groups).unwrap_or_default();
                                                 plugin_badge = list.iter().position(|(x, ..)| x == g).map(|k| badge(&list[k].1, k + 1, list.len(), Some(&next)));
                                             }
-                                            match show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
+                                            match show_plugin(&mut map, p, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[p].then(|| clock.time())) {
                                                 Ok(()) => {
                                                     let colors: Vec<String> = next.split('+').map(|v| format!("{v} {}", variant_color_name(&plugin_variants[p], v))).collect();
                                                     note = Some((Instant::now(), format!("track: {}", colors.join(" · "))));
@@ -9997,16 +6325,6 @@ async fn main() -> Result<()> {
                                         place_list = mapterm::places::load();
                                         place_forget = None;
                                         switcher = Some(mapterm::basemaps::Switcher::places(place_rows(&place_list)));
-                                    }
-                                    // w: walk mode, from the street-level photo shown.
-                                    KeyCode::Char('w') if !photos.is_empty() && mapillary_token.is_some() => {
-                                        walking = true;
-                                        walk.get_or_insert_with(Default::default);
-                                        facing = photos.get(photo_at).and_then(|p| p.heading).unwrap_or(0.0);
-                                        if let Some((lon, lat)) = photos.get(photo_at).and_then(|p| p.at) {
-                                            ctl.fly_to(Camera::new(lon, lat, ctl.cam.zoom.max(18.0)));
-                                        }
-                                        note = Some((Instant::now(), "walk mode: W/S step · A/D turn · Q/E older/newer · esc leaves".into()));
                                     }
                                     // S: the sessions, to open one or save this.
                                     KeyCode::Char('S') => {
@@ -10132,6 +6450,7 @@ async fn main() -> Result<()> {
                                                     })
                                                 });
                                                 if let Some(f) = path {
+                                                    plugin_picked = Some((*p, feature_id(f)));
                                                     selected_plugin = Some((plugin_titles.get(*p).cloned().unwrap_or_default(), f.clone(), along_at(f, t)));
                                                     note = Some((Instant::now(), format!("marked {} on the map · 1 to see it", hms(t))));
                                                 }
@@ -10218,7 +6537,7 @@ async fn main() -> Result<()> {
                                     {
                                         follow = false;
                                         ctl.fly_to(beside_panel(Camera::new(st.lon, st.lat, ctl.cam.zoom.max(9.0)), map_area, panel_area));
-                                        note = Some((Instant::now(), format!("⌂ {} · receiving station", st.callsign)));
+                                        note = Some((Instant::now(), st.callsign.trim().to_string()));
                                         continue;
                                     }
                                     if m.kind == event::MouseEventKind::Down(event::MouseButton::Left)
@@ -10271,188 +6590,48 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.quakes.is_some() || a.fires || a.floods || a.tfrs || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
-                                        // A click on (or next to) an aircraft, else a balloon, else a
-                                        // ship, selects it.
+                                    } else if !plugin_send.is_empty() {
                                         let vp = Viewport::new(&last_cam, map_area);
                                         let dot = vp.dot_ll(k.lon, k.lat);
-                                        selected_site = None;
                                         // Layers turned off in L don't catch clicks.
-                                        let off = |k: &str| live_off.contains_key(k);
-                                        if let Some(hex) = aircraft.nearest(unix_now() - adsb_delay, &vp, dot, 6.0).filter(|_| !off("aircraft")) {
-                                            if selected.as_deref() != Some(hex.as_str()) {
-                                                follow = false;
-                                            }
-                                            selected = Some(hex);
-                                            selected_ship = None;
-                                            selected_sat = None;
-                                            selected_balloon = None;
-                                        } else if let Some(serial) = balloons.nearest(unix_now() - SONDE_DELAY, &vp, dot, 6.0).filter(|_| !off("balloons")) {
-                                            if selected_balloon.as_deref() != Some(serial.as_str()) {
-                                                follow = false;
-                                            }
-                                            selected_balloon = Some(serial);
-                                            selected = None;
-                                            selected_ship = None;
-                                            selected_sat = None;
-                                        } else if let Some((_, mmsi)) = fleet.nearest(unix_now() - AIS_DELAY, &vp, dot, 6.0).filter(|_| !off("ships")) {
-                                            if selected_ship != Some(mmsi) {
-                                                follow = false;
-                                            }
-                                            selected_ship = Some(mmsi);
-                                            selected_sat = None;
-                                            selected = None;
-                                            selected_balloon = None;
-                                        } else if let Some(norad) = mapterm::satellites::nearest(&sats, unix_now(), &vp, dot, 6.0).filter(|_| !off("satellites")) {
-                                            if selected_sat != Some(norad) {
-                                                follow = false;
-                                            }
-                                            selected_sat = Some(norad);
-                                            selected = None;
-                                            selected_ship = None;
-                                            selected_alert = None;
-                                        } else if let Some(id) = mapterm::floods::nearest(&gauges, &vp, dot, 4.0).filter(|_| !off("gauges")) {
-                                            selected_gauge = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake, selected_fire) =
-                                                (None, None, None, None, None, None, None, None);
-                                            follow = false;
-                                        } else if let Some(id) = mapterm::fires::nearest(&fires, &vp, dot, 4.0)
-                                            .or_else(|| {
-                                                // Or the perimeter under the click.
-                                                map.query_features(&last_cam, map_area, dot)
-                                                    .iter()
-                                                    .filter(|p| p.source.as_deref() == Some(FIRE_AREAS))
-                                                    .find_map(|p| p.prop("id").and_then(|v| v.as_str()).map(str::to_string))
-                                            })
-                                            .filter(|_| !off("fires"))
-                                        {
-                                            selected_fire = Some(id);
-                                            selected_gauge = None;
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake) =
-                                                (None, None, None, None, None, None, None);
-                                            follow = false;
-                                        } else if let Some(id) = mapterm::quakes::nearest(&quakes, unix_now(), &vp, dot, 4.0).filter(|_| !off("quakes")) {
-                                            selected_fire = None;
-                                            selected_quake = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage) = (None, None, None, None, None, None);
-                                            follow = false;
-                                        } else if let Some(id) = (a.sondes && !off("balloons"))
-                                            .then(|| mapterm::upperair::nearest(&launch_sites, &vp, dot, 4.0).map(|s| s.id.clone()))
-                                            .flatten()
-                                        {
-                                            // A weather balloon launch site.
-                                            selected_site = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake, selected_fire) =
-                                                (None, None, None, None, None, None, None, None);
-                                            follow = false;
-                                        } else if let Some(k) = (a.closures && !off("closures"))
-                                            .then(|| map.query_features(&last_cam, map_area, dot))
-                                            .and_then(|hits| hits.iter().filter(|p| p.source.as_deref() == Some(CLOSURES)).find_map(|p| p.prop("key").and_then(|v| v.as_str()).map(str::to_string)))
-                                        {
-                                            selected_closure = Some(k);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake, selected_fire, selected_tfr) =
-                                                (None, None, None, None, None, None, None, None, None);
-                                            follow = false;
-                                        } else if a.alerts || a.outages || a.tfrs {
-                                            selected_closure = None;
-                                            selected_quake = None;
-                                            selected_fire = None;
-                                            let hits = map.query_features(&last_cam, map_area, dot);
-                                            // A flight restriction under the click (TFRs over standing airspace;
-                                            // its outline, braille or not, is what's picked).
-                                            selected_tfr = hits
-                                                .iter()
-                                                .filter(|_| !off("tfrs"))
-                                                .filter(|p| p.source.as_deref() == Some(TFRS))
-                                                .filter_map(|p| p.prop("key").and_then(|v| v.as_str()))
-                                                .max_by_key(|k| !k.starts_with("stadium:") && !k.starts_with("rules:"))
-                                                .map(str::to_string)
-                                                .or_else(|| {
-                                                    // Inside an area (its outline isn't under the click): the
-                                                    // smallest restriction containing the spot.
-                                                    let (lon, lat) = (k.lon, k.lat);
-                                                    tfr_live
-                                                        .iter()
-                                                        .chain(&tfr_standing)
-                                                        .filter(|_| !off("tfrs"))
-                                                        .filter(|r| mapterm::tfrs::contains(&r.geometry, lon, lat))
-                                                        .min_by(|a, b| mapterm::tfrs::extent(&a.geometry).total_cmp(&mapterm::tfrs::extent(&b.geometry)))
-                                                        .map(|r| r.key.clone())
-                                                });
-                                            // An alert area under the click: the most severe.
-                                            selected_alert = hits
-                                                .iter()
-                                                .filter(|_| !off("alerts"))
-                                                .filter(|p| p.source.as_deref() == Some(ALERTS))
-                                                .filter_map(|p| p.prop("id").and_then(|v| v.as_str()))
-                                                .filter_map(|id| alerts.iter().find(|a| a.id == id))
-                                                .max_by_key(|a| a.severity)
-                                                .map(|a| a.id.clone());
-                                            // Else the outage area under it, at the level shown.
-                                            let level = mapterm::outages::Level::at(last_cam.zoom);
-                                            selected_outage = if selected_alert.is_some() {
-                                                None
-                                            } else {
-                                                hits.iter()
-                                                    .filter(|_| !off("outages"))
-                                                    .filter(|p| p.source.as_deref() == Some(OUTAGES))
-                                                    .filter(|p| p.prop("level").and_then(|v| v.as_str()) == Some(level.name()))
-                                                    .filter_map(|p| p.prop("key").and_then(|v| v.as_str()))
-                                                    .next()
-                                                    .map(str::to_string)
-                                            };
-                                            if selected_alert.is_some() || selected_outage.is_some() {
-                                                (selected, selected_ship, selected_sat) = (None, None, None);
-                                            }
-                                        }
-                                        // Nothing else there: the street-level photos nearest it.
-                                        let picked = selected.is_some()
-                                            || selected_ship.is_some()
-                                            || selected_sat.is_some()
-                                            || selected_balloon.is_some()
-                                            || selected_alert.is_some()
-                                            || selected_outage.is_some()
-                                            || selected_quake.is_some()
-                                            || selected_fire.is_some()
-                                            || selected_gauge.is_some()
-                                            || selected_tfr.is_some()
-                                            || selected_closure.is_some()
-                                            || selected_site.is_some();
-                                        // A plugin's feature drawn there (a balloon flight's path or end).
-                                        selected_plugin = if picked { None } else { plugin_near(&plugin_docs, &plugin_show, &plugin_variant, &plugin_titles, &vp, dot, 6.0) };
+                                        // The plugin feature there (a balloon flight's path or end, a fire).
+                                        let shown: Vec<Show> = plugin_show
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(p, s)| if plugin_clicks[p] || data_off.contains_key(&format!("plugin-{p}")) { Show::None } else { s.clone() })
+                                            .collect();
+                                        // One that moves first.
+                                        let now = unix_now();
+                                        let moving_hit = (0..plugin_moving.len())
+                                            .filter(|p| !data_off.contains_key(&format!("plugin-{p}")))
+                                            .filter_map(|p| plugin_moving[p].nearest(now, &vp, dot, 6.0).map(|(d, id)| (d, p, id)))
+                                            .min_by(|a, b| a.0.total_cmp(&b.0))
+                                            .and_then(|(_, p, id)| Some((p, (plugin_titles[p].clone(), plugin_moving[p].feature(&id, now)?, None))));
+                                        let hit_moves = moving_hit.is_some();
+                                        let hit = moving_hit.or_else(|| plugin_near(&plugin_docs, &shown, &plugin_variant, &plugin_titles, &vp, dot, 6.0, &plugin_areas, (k.lon, k.lat), Some(clock.time())));
+                                        let same = hit.as_ref().zip(plugin_picked.as_ref()).is_some_and(|((i, h), (j, id))| i == j && feature_id(&h.1) == *id);
+                                        follow &= same && hit_moves;
+                                        selected_moves = hit_moves && hit.is_some();
+                                        (plugin_picked, selected_plugin) = match hit {
+                                            Some((i, h)) => (Some((i, feature_id(&h.1))), Some(h)),
+                                            // Nothing there: a plugin that takes any spot.
+                                            None => match (0..plugin_clicks.len()).find(|p| plugin_clicks[*p] && !data_off.contains_key(&format!("plugin-{p}"))) {
+                                                Some(p) => {
+                                                    plugin_spots += 1;
+                                                    let id = format!("spot-{plugin_spots}");
+                                                    let spot = serde_json::json!({"type": "Feature", "id": id, "geometry": {"type": "Point", "coordinates": [k.lon, k.lat]}, "properties": {}});
+                                                    plugin_spot = Some((id.clone(), k.lon, k.lat));
+                                                    (Some((p, id)), Some((plugin_titles[p].clone(), spot, None)))
+                                                }
+                                                None => (None, None),
+                                            },
+                                        };
                                         // The spot clicked on a path is the view tab's cursor too.
                                         if let Some((_, f, Some((k, fr)))) = selected_plugin.as_ref()
                                             && let Some(ts) = f["properties"]["samples"]["time"].as_array()
                                             && let (Some(a), Some(b)) = (ts.get(*k).and_then(serde_json::Value::as_f64), ts.get(*k + 1).and_then(serde_json::Value::as_f64))
                                         {
                                             view_cursor = Some(a + (b - a) * fr);
-                                        }
-                                        let picked = picked || selected_plugin.is_some();
-                                        // Census: the tract there (before street view, which wants the same click).
-                                        let census_click = a.census && !picked && !off("census") && !census_asking;
-                                        if census_click {
-                                            census_asking = true;
-                                            let tx = censustx.clone();
-                                            let (lon, lat) = (k.lon, k.lat);
-                                            note = Some((Instant::now(), "looking up the census tract here…".into()));
-                                            tokio::spawn(async move {
-                                                let _ = tx.send(CensusEvent::Place(mapterm::census::locate(lon, lat).await));
-                                            });
-                                        } else if picked {
-                                            census_pick = None;
-                                        }
-                                        let picked = picked || census_click;
-                                        if let Some(token) = mapillary_token.clone().filter(|_| !picked && !photos_asking && !off("mapillary")) {
-                                            photos_asking = true;
-                                            (photos, photo_at, photo_img) = (Vec::new(), 0, None);
-                                            let tx = photostx.clone();
-                                            let (lon, lat) = (k.lon, k.lat);
-                                            note = Some((Instant::now(), "looking for street-level photos…".into()));
-                                            tokio::spawn(async move {
-                                                let _ = tx.send(mapterm::mapillary::near(lon, lat, &token).await);
-                                            });
-                                        } else if picked {
-                                            (photos, photo_img) = (Vec::new(), None);
                                         }
                                     }
                                 }
@@ -10476,10 +6655,6 @@ async fn main() -> Result<()> {
     }
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     ratatui::restore();
-    // The balloon stations heard this run, for next time.
-    if a.sondes && balloons.stations_changed() {
-        let _ = balloons.save_stations(&mapterm::sondehub::stations_file());
-    }
     // Keep this run in the history, for --continue and --resume.
     let sn = session_now(
         a.session.as_ref().map_or("run", |s| s.name.as_str()),
@@ -10487,7 +6662,7 @@ async fn main() -> Result<()> {
         &ctl.cam,
         bases.get(base_at).map(|e| e.base.spec().to_string()),
         &overlay_on,
-        &live_off,
+        &plugins_off(&a.plugins, &data_off),
         vector,
         run_started,
     );
@@ -10507,6 +6682,11 @@ async fn main() -> Result<()> {
     result
 }
 
+/// The plugins turned off in L, of those started (`plugins`, in order).
+fn plugins_off<T>(plugins: &[String], off: &std::collections::HashMap<String, T>) -> Vec<String> {
+    plugins.iter().enumerate().filter(|(p, _)| off.contains_key(&format!("plugin-{p}"))).map(|(_, name)| name.clone()).collect()
+}
+
 /// What the viewer shows now, as a session called `name`.
 #[allow(clippy::too_many_arguments)]
 fn session_now(
@@ -10515,12 +6695,10 @@ fn session_now(
     cam: &Camera,
     base: Option<String>,
     overlay_on: &[bool],
-    live_off: &std::collections::HashMap<&'static str, (Vec<StyleLayer>, Option<String>)>,
+    plugins_off: &[String],
     vector: u8,
     created: f64,
 ) -> mapterm::sessions::Session {
-    let mut off: Vec<String> = live_off.keys().map(|k| k.to_string()).collect();
-    off.sort();
     mapterm::sessions::Session {
         name: name.to_string(),
         args: kept.to_vec(),
@@ -10529,7 +6707,7 @@ fn session_now(
         zoom: cam.zoom,
         base,
         overlays: overlay_on.iter().zip(mapterm::basemaps::OVERLAYS).filter(|(on, _)| **on).map(|(_, o)| o.preset.to_string()).collect(),
-        live_off: off,
+        plugins_off: plugins_off.to_vec(),
         vector,
         saved_at: unix_now(),
         created_at: created,

@@ -1,5 +1,5 @@
 //! Areas (polygons) drawn as map tiles here, for terminals that show images: weather alerts
-//! and power outages. Each area is a fill and a smooth outline in its own color, drawn in
+//! and the areas of plugins (power outages, wildfires). Each area is a fill and a smooth outline in its own color, drawn in
 //! the order given (the last on top), with one optionally highlighted. Shown and moved like
 //! imagery, so panning and zooming stay images; a tile draws only the areas it touches.
 
@@ -67,6 +67,49 @@ impl Shape {
     }
 }
 
+/// Whether (lon, lat) is inside a GeoJSON Polygon or MultiPolygon (even-odd over all rings).
+pub fn contains(g: &Value, lon: f64, lat: f64) -> bool {
+    let polys: Vec<&Value> = match g["type"].as_str() {
+        Some("Polygon") => vec![&g["coordinates"]],
+        Some("MultiPolygon") => g["coordinates"].as_array().map(|a| a.iter().collect()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    polys.into_iter().any(|p| {
+        let mut inside = false;
+        for ring in p.as_array().into_iter().flatten() {
+            let pts: Vec<(f64, f64)> = ring.as_array().into_iter().flatten().filter_map(|c| Some((c[0].as_f64()?, c[1].as_f64()?))).collect();
+            for i in 0..pts.len() {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                if (a.1 > lat) != (b.1 > lat) && lon < a.0 + (lat - a.1) / (b.1 - a.1) * (b.0 - a.0) {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    })
+}
+
+/// A rough size of a geometry: its bounding box's area in square degrees.
+pub fn extent(g: &Value) -> f64 {
+    let mut b = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    let mut walk = |c: &Value| {
+        fn go(c: &Value, b: &mut (f64, f64, f64, f64)) {
+            match c.as_array() {
+                Some(a) if a.first().is_some_and(Value::is_number) => {
+                    if let (Some(x), Some(y)) = (a[0].as_f64(), a.get(1).and_then(Value::as_f64)) {
+                        *b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                    }
+                }
+                Some(a) => a.iter().for_each(|x| go(x, b)),
+                None => {}
+            }
+        }
+        go(c, &mut b);
+    };
+    walk(&g["coordinates"]);
+    if b.0 > b.2 { 0.0 } else { (b.2 - b.0) * (b.3 - b.1) }
+}
+
 /// A shape ready to draw, with its bounds.
 struct Area {
     shape: Shape,
@@ -84,6 +127,8 @@ pub fn world(lon: f64, lat: f64) -> (f64, f64) {
 #[derive(Default)]
 pub struct AreaTiles {
     areas: RwLock<Vec<Area>>,
+    /// How many times they've been set.
+    version: std::sync::atomic::AtomicU64,
 }
 
 impl AreaTiles {
@@ -103,6 +148,7 @@ impl AreaTiles {
             })
             .collect();
         *self.areas.write().unwrap_or_else(|e| e.into_inner()) = areas;
+        self.version.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Tile `z/x/y` as RGBA, `size` pixels square plus [`BLEED`] past its right and bottom
@@ -167,6 +213,10 @@ impl crate::raster::TileRender for AreaTiles {
     fn render(&self, z: u8, x: u32, y: u32, size: u32) -> Option<Vec<u8>> {
         crate::raster::encode_png(&self.draw(z, x, y, size)?, size + BLEED, size + BLEED).ok()
     }
+
+    fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Area tiles as an overlay image source named `name`: 512-pixel tiles, drawn to zoom 14
@@ -187,4 +237,49 @@ pub fn tile_source_to(tiles: Arc<dyn crate::raster::TileRender>, name: &str, cre
     s.name = name.into();
     s.attribution = credit.into();
     Ok(Arc::new(s))
+}
+
+/// The lines of a layer of vector tiles drawn as image tiles, smooth: each from the vector tile
+/// there (the same tiles and disk cache as a vector layer's).
+pub struct LineTiles {
+    /// The vector tiles.
+    pub src: crate::Source,
+    /// Which of their layers.
+    pub layer: String,
+    /// The lines' color.
+    pub color: (u8, u8, u8),
+    /// The zooms drawn, no deeper than the vector tiles go: closer in, drawing a tile per view
+    /// tile would fetch and stroke dozens at once.
+    pub zooms: std::ops::RangeInclusive<u8>,
+}
+
+impl crate::raster::TileRender for LineTiles {
+    fn render(&self, z: u8, x: u32, y: u32, size: u32) -> Option<Vec<u8>> {
+        if !self.zooms.contains(&z) {
+            return None;
+        }
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let bytes = handle.block_on(self.src.tile(z, x, y)).ok()??;
+        let tile = crate::mvt::decode(&bytes).ok()?;
+        let n = (1u64 << z) as f64;
+        // Wider lines closer in.
+        let width = match z {
+            ..=10 => 1.2,
+            11..=14 => 1.8,
+            _ => 2.6,
+        };
+        let mut shape = Shape::lines(self.color, width, false);
+        for layer in tile.layers.iter().filter(|l| l.name == self.layer) {
+            let e = layer.extent.max(1) as f64;
+            for part in layer.features.iter().flat_map(|f| &f.geometry) {
+                let line: Vec<(f64, f64)> = part.iter().map(|p| ((x as f64 + p[0] as f64 / e) / n, (y as f64 + p[1] as f64 / e) / n)).collect();
+                if line.len() >= 2 {
+                    shape.add_world(line);
+                }
+            }
+        }
+        let areas = AreaTiles::default();
+        areas.set(vec![shape]);
+        crate::raster::TileRender::render(&areas, z, x, y, size)
+    }
 }

@@ -1,7 +1,7 @@
 {
   "bytes": {
     "live_layers": {
-      "per refresh frame": 2307.0
+      "per refresh frame": 2068.0
     },
     "render_path": {
       "largest frame": 71248.0,
@@ -9,34 +9,29 @@
       "total over the path": 8788561.0
     },
     "viewer_pans": {
-      "sent to the terminal over the run": 3318716.0
+      "sent to the terminal over the run": 2580397.0
     }
   },
   "ms": {
+    "linux-x86_64": {
+      "render_path": {
+        "frame p50": 3.04,
+        "frame p95": 4.52
+      }
+    },
     "macos-aarch64": {
       "live_layers": {
-        "GeoJSON refresh p50": 1.91,
-        "aircraft trail image": 28.26,
-        "frame with live layers p95": 2.0,
-        "ship trail image": 20.97,
-        "update 300 aircraft + 500 ships": 0.38
+        "17,000 satellites as dots p50": 4.34,
+        "300 fast trails image": 17.04,
+        "500 slow trails image": 5.69,
+        "GeoJSON refresh p50": 1.63,
+        "frame with live layers p95": 1.95,
+        "take in 17,000 satellites": 35.52,
+        "update 300 + 500 things": 1.05
       },
       "render_path": {
         "frame p50": 1.51,
         "frame p95": 1.96
-      }
-    },
-    "linux-x86_64": {
-      "live_layers": {
-        "GeoJSON refresh p50": 4.3,
-        "aircraft trail image": 71.58,
-        "frame with live layers p95": 4.74,
-        "ship trail image": 60.37,
-        "update 300 aircraft + 500 ships": 0.65
-      },
-      "render_path": {
-        "frame p50": 3.04,
-        "frame p95": 4.52
       }
     }
   }

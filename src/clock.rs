@@ -66,6 +66,36 @@ fn local(_t: f64) -> (i64, String) {
     (0, "UTC".into())
 }
 
+/// `t` (Unix seconds, UTC) as `Nov 26`.
+pub fn day(t: f64) -> String {
+    let (date, ..) = civil(t);
+    let m: usize = date[5..7].parse().unwrap_or(1);
+    let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m.clamp(1, 12) - 1];
+    format!("{mon} {}", date[8..].trim_start_matches('0'))
+}
+
+/// `t` (Unix seconds) as a UTC date, `2026-11-26`.
+pub fn day_iso(t: f64) -> String {
+    civil(t).0
+}
+
+/// `t` (Unix seconds) as a UTC date, hour and minute.
+fn civil(t: f64) -> (String, i64, i64) {
+    let days = (t / 86400.0).floor() as i64;
+    let secs = t.rem_euclid(86400.0) as i64;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (format!("{y:04}-{m:02}-{d:02}"), secs / 3600, secs / 60 % 60)
+}
+
 /// What a playing clock does when it reaches the end of its range (Cesium's `ClockRange`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Range {
@@ -286,6 +316,11 @@ impl<T> Intervals<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!((day(1_795_817_902.0), day_iso(1_795_817_902.0)), ("Nov 27".to_string(), "2026-11-27".to_string()));
+    }
 
     #[test]
     fn zones() {
