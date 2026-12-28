@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 const USAGE: &str = "mapterm -- a map in your terminal
 
-usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--plugin NAME[:LAYER]] [--fires] [--floods] [--tfrs] [--closures] [--traffic] [--route FROM TO] [--radar] [--alerts] [--outages] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
+usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--plugin NAME[:LAYER]] [--floods] [--closures] [--route FROM TO] [--radar] [--alerts] [--outages] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
 
   SOURCE        .pmtiles file or URL, .mbtiles file, XYZ template with {z}/{x}/{y}, or
                 TileJSON URL, drawn with mapterm's terminal style (default: OpenFreeMap planet)
@@ -150,27 +150,16 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 or ZIP codes from zoom 9. Shaded by the share of customers out, or by
                 how many where that isn't given; click one for its numbers.
                 Asked for every 5 minutes; no key
-  --fires       US wildfires from NIFC's WFIGS service (no key): current incidents, ✹
-                colored by containment (◇ prescribed burns), and the perimeters of those
-                still burning; click one for its size, containment, cause and dates.
-                Asked for every 5 minutes
   --floods      river and creek levels from NOAA's National Water Prediction Service (no
                 key): every gauge in view from zoom 8, ◆ colored by NWS flood category
                 (green none, yellow action, orange minor, red moderate, purple major), ↑
                 when the forecast is worse. Click one for its stage, flood stages, record
                 crests and the stage over the last days with the forecast. Every 10 minutes
-  --tfrs        flight restrictions from the FAA (no key): temporary flight restrictions
-                (VIP, security, hazards, space launches, air shows and sports) colored by
-                kind, the DC SFRA and FRZ, prohibited areas, and stadiums' 3 NM event
-                circles; click one for its areas, floors and ceilings, times and NOTAM
   --closures    road closures and work zones (no key): Maryland's county and city closures
                 (construction, accidents, parades, special events; planned ones a week
                 ahead), Montgomery County, Prince William County, Fairfax County, and
                 MD, DE and NJ work zones; red closed, orange restricted, amber lanes,
                 purple planned. Click one for its road, reason, times and source
-  --traffic     traffic speeds: Maryland's CHART speed sensors (no key, each minute),
-                a dot per sensor in its slowest direction's color, speeds from zoom 10.
-                With a route, its time with traffic beside the free-flow time
   --route FROM TO
                 directions, each end `here`, LAT,LON or a place to search for: the
                 route drawn on the map, its distance and time (no traffic) on the status
@@ -298,7 +287,7 @@ pickers, in the middle of the map, fzf-style (typing filters, matched letters li
       providers once their key is set): space picks it, enter picks it and closes
   L   what's over it, each on or off (enter or space): the live layers (○ not started yet:
       enter starts it, as its option would at launch: aircraft from adsb.lol, balloons,
-      alerts, plugins, fires, river levels, TFRs, closures, traffic), imagery
+      alerts, river levels, closures) and the plugins installed, imagery
       overlays (hillshade, Esri roads and places, NASA's daily picture), data layers,
       labels, the vector map over imagery, legends
   D   the data sources (live feeds and data files): how many features, when each last
@@ -391,20 +380,14 @@ struct Args {
     alerts: bool,
     /// --floods: river and creek gauges from NOAA NWPS.
     floods: bool,
-    /// --tfrs: FAA flight restrictions.
-    tfrs: bool,
     /// --closures: road closures and work zones.
     closures: bool,
-    /// --traffic: traffic speeds.
-    traffic: bool,
     /// --route FROM TO: directions.
     route: Option<(String, String)>,
     /// --route-mode: car, bike or walk.
     route_mode: mapterm::route::Mode,
     /// --router: a Valhalla server of your own.
     router: Option<String>,
-    /// --fires: US wildfires from NIFC.
-    fires: bool,
     /// --outages: power outages (Pennsylvania, Maryland).
     outages: bool,
     /// --utc: show times in UTC rather than the computer's time zone.
@@ -484,11 +467,8 @@ fn args() -> Result<Args> {
         mapillary_key_cmd: None,
         alerts: false,
         outages: false,
-        fires: false,
         floods: false,
-        tfrs: false,
         closures: false,
-        traffic: false,
         route: None,
         route_mode: mapterm::route::Mode::Car,
         router: None,
@@ -696,11 +676,11 @@ fn args() -> Result<Args> {
             }
             "--alerts" => a.alerts = true,
             "--outages" => a.outages = true,
-            "--fires" | "--wildfires" => a.fires = true,
+            "--fires" | "--wildfires" => bail!("wildfires are a plugin now: --plugin fires, from mapterm-plugins"),
             "--floods" | "--rivers" | "--gauges" => a.floods = true,
-            "--tfrs" | "--tfr" | "--restrictions" => a.tfrs = true,
+            "--tfrs" | "--tfr" | "--restrictions" => bail!("flight restrictions are a plugin now: --plugin tfrs, from mapterm-plugins"),
             "--closures" | "--roads" | "--workzones" => a.closures = true,
-            "--traffic" | "--speeds" => a.traffic = true,
+            "--traffic" | "--speeds" => bail!("the Maryland traffic speeds are gone from mapterm"),
             "--route" | "--directions" => {
                 let from = it.next().context("--route FROM TO")?;
                 let to = it.next().context("--route FROM TO")?;
@@ -860,12 +840,9 @@ fn live_sources(key: &str) -> &'static [&'static str] {
         "census" => &[CENSUS],
         "census-map" => &[CMAP, CMAP_TILES, CMAP_BG],
         "alerts" => &[ALERTS, ALERT_TILES],
-        "fires" => &[FIRES, FIRE_AREAS, FIRE_TILES],
         "gauges" => &[GAUGES],
         "outages" => &[OUTAGES, OUTAGE_TILES],
-        "tfrs" => &[TFRS, TFR_TILES],
         "closures" => &[CLOSURES, CLOSURE_TILES],
-        "traffic" => &[TRAFFIC],
         _ => &[],
     }
 }
@@ -1356,25 +1333,13 @@ const STATION_LINK_TILES: &str = "balloon-link-tiles";
 const LAUNCH_SITES: &str = "balloon-launch-sites";
 /// Their color: violet, apart from the stations' green and the predicted path's blue.
 const STATION_LINK_RGB: (u8, u8, u8) = (0xc0, 0x84, 0xfc);
-const FIRES: &str = "fires";
 const GAUGES: &str = "gauges";
 const CLOSURES: &str = "closures";
 const ROUTE: &str = "route";
-const TRAFFIC: &str = "traffic";
 /// The route as an image tile layer (where the terminal shows images).
 const ROUTE_TILES: &str = "route-tiles";
 /// The closures' lines as image tiles drawn here (where the terminal shows images).
 const CLOSURE_TILES: &str = "closure-tiles";
-const FIRE_AREAS: &str = "fire-areas";
-const TFRS: &str = "tfrs";
-/// The flight restrictions' style layers (braille, where the terminal doesn't show images).
-const TFR_LAYERS: [&str; 2] = ["tfrs-line", "tfrs-selected"];
-/// The flight restrictions as image tiles drawn here (where it does).
-const TFR_TILES: &str = "tfr-tiles";
-/// The fire perimeters' style layers (braille, where the terminal doesn't show images).
-const FIRE_LAYERS: [&str; 3] = ["fire-areas-fill", "fire-areas-line", "fire-areas-selected"];
-/// The fire perimeters as image tiles drawn here (where it does).
-const FIRE_TILES: &str = "fire-tiles";
 const BALLOON_TRAIL_IMAGE: u32 = 4_000_000_004;
 /// --sondes draws balloons this many seconds in the past (they report about once a second).
 const SONDE_DELAY: f64 = 5.0;
@@ -1832,7 +1797,7 @@ fn credit_spans(line: &str, dim: TStyle) -> Vec<Span<'static>> {
 }
 
 /// The full disclaimer, at the end of the ? key list.
-const DISCLAIMER_FULL: &str = "mapterm shows other people's data as they publish it. Live layers (aircraft, ships, weather, alerts, outages, quakes, fires, river levels, flight restrictions, road closures, traffic) can be late, incomplete or wrong, and a service can change or stop. Not for navigation, flight planning or emergencies: follow official sources and local authorities.";
+const DISCLAIMER_FULL: &str = "mapterm shows other people's data as they publish it. Live layers (aircraft, ships, weather, alerts, outages, quakes, fires, river levels, flight restrictions, road closures) can be late, incomplete or wrong, and a service can change or stop. Not for navigation, flight planning or emergencies: follow official sources and local authorities.";
 
 /// The credits as lines `width` wide: each line starts with a space, credits are joined
 /// with " · " and broken between credits, and only a credit wider than a whole line is
@@ -2692,7 +2657,7 @@ async fn route_end(spec: &str, geo: &mapterm::geocode::Geocoder, location_cmd: O
 }
 
 /// The directions panel: the trip, then each step with its distance.
-fn draw_route(f: &mut ratatui::Frame, area: Rect, routes: &[mapterm::route::Route], pick: usize, traffic: &[Option<mapterm::traffic::Estimate>]) {
+fn draw_route(f: &mut ratatui::Frame, area: Rect, routes: &[mapterm::route::Route], pick: usize) {
     let Some(r) = routes.get(pick) else { return };
     use ratatui::style::Modifier;
     use ratatui::widgets::{Borders, Wrap};
@@ -2706,31 +2671,13 @@ fn draw_route(f: &mut ratatui::Frame, area: Rect, routes: &[mapterm::route::Rout
         format!(" {} {} · {}", r.mode.verb(), mapterm::route::distance(r.miles), mapterm::route::duration(r.seconds)),
         cyan.add_modifier(Modifier::BOLD),
     ))];
-    let with = |i: usize| traffic.get(i).cloned().flatten();
-    match with(pick) {
-        Some(e) => {
-            let late = (e.seconds - r.seconds) / 60.0;
-            let st = TStyle::new().fg(if late >= 5.0 {
-                Color::Rgb(0xf9, 0x73, 0x16)
-            } else if late >= 1.0 {
-                Color::Rgb(0xea, 0xb3, 0x08)
-            } else {
-                Color::Rgb(0x22, 0xc5, 0x5e)
-            });
-            l.push(Line::from(vec![
-                Span::styled(format!(" {} with traffic", mapterm::route::duration(e.seconds)), st.add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" · {} sensor{} on the way", e.sensors, if e.sensors == 1 { "" } else { "s" }), dim),
-            ]));
-        }
-        None => l.push(Line::from(Span::styled(" estimated, without traffic", dim))),
-    }
+    l.push(Line::from(Span::styled(" estimated, without traffic", dim)));
     // The choices: each one's time, miles and main road; the picked one bright.
     if routes.len() > 1 {
         l.push(Line::default());
         for (i, o) in routes.iter().enumerate() {
             let via = o.via().map(|v| format!("  via {v}")).unwrap_or_default();
-            let t = with(i).map(|e| format!(" → {}", mapterm::route::duration(e.seconds))).unwrap_or_default();
-            let text = format!(" {} {:>9}{t} · {}{via}", i + 1, mapterm::route::duration(o.seconds), mapterm::route::distance(o.miles));
+            let text = format!(" {} {:>9} · {}{via}", i + 1, mapterm::route::duration(o.seconds), mapterm::route::distance(o.miles));
             let st = if i == pick { cyan.add_modifier(Modifier::BOLD | Modifier::REVERSED) } else { TStyle::new().fg(Color::Gray) };
             l.push(Line::from(Span::styled(text, st)));
         }
@@ -2749,143 +2696,6 @@ fn draw_route(f: &mut ratatui::Frame, area: Rect, routes: &[mapterm::route::Rout
     }
     l.push(Line::default());
     l.push(Line::from(Span::styled(" Valhalla, OpenStreetMap. Not for navigation. x clears · esc hides", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
-/// What the --tfrs tasks send.
-enum TfrMsg {
-    /// The current TFRs.
-    Live(Vec<mapterm::tfrs::Restriction>),
-    /// The standing airspace.
-    Standing(Vec<mapterm::tfrs::Restriction>),
-    /// A TFR's NOTAM.
-    Notam(String, std::result::Result<mapterm::tfrs::Notam, String>),
-    /// Why a request failed.
-    Error(String),
-}
-
-/// The --tfrs panel for the selected restriction.
-fn draw_tfr(f: &mut ratatui::Frame, area: Rect, r: &mapterm::tfrs::Restriction, n: Option<&mapterm::tfrs::Notam>) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block =
-        Block::new().borders(Borders::LEFT).border_style(dim).title(if r.kind.is_tfr() { " flight restriction (TFR) " } else { " restricted airspace " });
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (red, g, b) = r.kind.rgb();
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let mut l = vec![Line::from(Span::styled(format!(" {}", r.title), TStyle::new().fg(Color::Rgb(red, g, b)).add_modifier(Modifier::BOLD)))];
-    l.push(Line::from(vec![key("kind"), Span::styled(r.kind.label(), TStyle::new().fg(Color::Rgb(red, g, b)))]));
-    if let Some(id) = &r.notam {
-        l.push(Line::from(vec![key("NOTAM"), Span::raw(format!("FDC {id}"))]));
-    }
-    if let Some(v) = &r.vertical {
-        l.push(Line::from(vec![key("altitude"), Span::raw(v.clone())]));
-    }
-    if r.kind.is_tfr() {
-        match n {
-            None => l.push(Line::from(Span::styled(" loading the NOTAM…", dim))),
-            Some(n) => {
-                if !n.name.is_empty() {
-                    l.push(Line::from(vec![key("name"), Span::raw(n.name.clone())]));
-                }
-                if !n.place.is_empty() {
-                    l.push(Line::from(vec![key("where"), Span::raw(n.place.clone())]));
-                }
-                for a in &n.areas {
-                    l.push(Line::default());
-                    let rule = if a.rule.is_empty() { String::new() } else { format!(" · 14 CFR {}", a.rule) };
-                    l.push(Line::from(Span::styled(
-                        format!(" {}{rule}", if a.name.is_empty() { "area" } else { &a.name }),
-                        TStyle::new().add_modifier(Modifier::BOLD),
-                    )));
-                    l.push(Line::from(vec![key("altitude"), Span::raw(a.vertical.clone())]));
-                    let now = unix_now();
-                    let when = match (a.from, a.to) {
-                        (Some(s), Some(e)) => {
-                            let state = if now < s {
-                                "coming"
-                            } else if now <= e {
-                                "in force"
-                            } else {
-                                "ended"
-                            };
-                            format!("{} to {} · {state}", day_hhmm(s), day_hhmm(e))
-                        }
-                        (Some(s), None) => format!("from {}", day_hhmm(s)),
-                        _ => "until further notice".into(),
-                    };
-                    l.push(Line::from(vec![key("when"), Span::raw(when)]));
-                }
-                if !n.text.is_empty() {
-                    l.push(Line::default());
-                    l.push(Line::from(Span::styled(format!(" {}", n.text), dim)));
-                }
-            }
-        }
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" Not for navigation: check NOTAMs before flying. esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
-/// What the --fires task sends.
-enum FireMsg {
-    /// The current incidents.
-    Incidents(Vec<mapterm::fires::Fire>),
-    /// The current perimeters, by incident.
-    Perimeters(std::collections::HashMap<String, serde_json::Value>),
-    /// Why a request failed.
-    Error(String),
-}
-
-/// The --fires panel for the selected incident.
-fn draw_fire(f: &mut ratatui::Frame, area: Rect, fi: &mapterm::fires::Fire, has_perimeter: bool) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(format!(" {} ", fi.kind_name()));
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (r, g, b) = mapterm::fires::rgb(fi);
-    let key = |k: &str| Span::styled(format!(" {k:<10}"), dim);
-    let mut l = vec![Line::from(Span::styled(format!(" {}", fi.title()), TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)))];
-    let place = [fi.county.as_str(), fi.state.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
-    if !place.is_empty() {
-        l.push(Line::from(Span::styled(format!(" {place}"), dim)));
-    }
-    l.push(Line::default());
-    if let Some(a) = fi.acres {
-        l.push(Line::from(vec![key("size"), Span::raw(format!("{} acres ({:.1} km²)", thousands(a.round() as usize), a * 0.004_046_86))]));
-    }
-    if let Some(c) = fi.contained {
-        l.push(Line::from(vec![key("contained"), Span::styled(format!("{c:.0}%"), TStyle::new().fg(Color::Rgb(r, g, b)))]));
-    }
-    if !fi.behavior.is_empty() {
-        l.push(Line::from(vec![key("behavior"), Span::raw(fi.behavior.clone())]));
-    }
-    if !fi.cause.is_empty() {
-        l.push(Line::from(vec![key("cause"), Span::raw(fi.cause.clone())]));
-    }
-    if let Some(t) = fi.discovered {
-        l.push(Line::from(vec![key("discovered"), Span::raw(day_hhmm(t))]));
-    }
-    if let Some(n) = fi.personnel.filter(|n| *n > 0) {
-        l.push(Line::from(vec![key("personnel"), Span::raw(thousands(n as usize))]));
-    }
-    if let Some(t) = fi.modified {
-        l.push(Line::from(vec![key("updated"), Span::raw(day_hhmm(t))]));
-    }
-    l.push(Line::from(vec![key("perimeter"), Span::styled(if has_perimeter { "mapped" } else { "not mapped" }, dim)]));
-    if !fi.unique.is_empty() {
-        l.push(Line::from(vec![key("id"), Span::styled(fi.unique.clone(), dim)]));
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" From NIFC (WFIGS). For evacuations, follow local officials.", dim)));
-    l.push(Line::from(Span::styled(" esc close", dim)));
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
@@ -3411,12 +3221,12 @@ fn apply_toggles(map: &mut Map, base: &std::collections::HashMap<String, bool>, 
     for id in ids {
         // Live aircraft stay up whatever the overlay shows: imagery with only the planes on
         // it is the clearest view of them.
-        // So do the other live layers: closures, gauges, fires, plugins'.
+        // So do the other live layers: closures, gauges, plugins'.
         let live = id == CLOSURE_TILES
             || id == ROUTE_TILES
             || id == ROUTE
             || id == format!("{ROUTE}-line")
-            || [CLOSURES, GAUGES, FIRES, TRAFFIC].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
+            || [CLOSURES, GAUGES].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
             || [STATIONS, STATION_LINKS, NASA, NASA_TRACKS, LAUNCH_SITES, TOWERS].contains(&id.as_str())
             || id.starts_with(MLY)
             || id.starts_with(STATION_AREAS)
@@ -3459,11 +3269,8 @@ const STARTABLE: &[(&str, &str)] = &[
     ("census", "--census"),
     ("census-map", "--census-map"),
     ("alerts", "--alerts"),
-    ("fires", "--fires"),
     ("gauges", "--floods"),
-    ("tfrs", "--tfrs"),
     ("closures", "--closures"),
-    ("traffic", "--traffic"),
     ("radar", "--radar"),
     ("sky", "--sky"),
     ("scenes", "--scenes"),
@@ -3610,8 +3417,8 @@ fn restyle_plugin(map: &mut Map, i: usize, layers: Vec<StyleLayer>, areas: bool)
     map.add_layers(rest, before.as_deref())
 }
 
-/// What's drawn over the area layers (outages, restrictions, fire areas, alerts).
-const OVER_AREAS: &[&str] = &[CLOSURES, CLOSURE_TILES, ROUTE, ROUTE_TILES, TRAFFIC, GAUGES, FIRES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
+/// What's drawn over the area layers (outages, plugins' areas, alerts).
+const OVER_AREAS: &[&str] = &[CLOSURES, CLOSURE_TILES, ROUTE, ROUTE_TILES, GAUGES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
 
 /// An empty GeoJSON source.
 fn empty_source() -> Result<MapSource> {
@@ -3830,88 +3637,6 @@ fn spawn_closures(cltx: mpsc::UnboundedSender<(usize, std::result::Result<Vec<ma
                 }
             }
             tokio::time::sleep(Duration::from_secs(300)).await;
-        }
-    });
-}
-
-/// --tfrs: the standing airspace once, the TFRs every 5 minutes.
-fn spawn_tfrs(ttx: mpsc::UnboundedSender<TfrMsg>) {
-    let tx = ttx.clone();
-    tokio::spawn(async move {
-        let m = match mapterm::tfrs::standing().await {
-            Ok(s) => TfrMsg::Standing(s),
-            Err(e) => TfrMsg::Error(format!("{e:#}")),
-        };
-        let _ = tx.send(m);
-    });
-    let tx = ttx.clone();
-    tokio::spawn(async move {
-        loop {
-            let (m, wait) = match mapterm::tfrs::tfrs().await {
-                Ok(t) => (TfrMsg::Live(t), 300),
-                Err(e) => (TfrMsg::Error(format!("{e:#}")), 600),
-            };
-            if tx.send(m).is_err() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(wait)).await;
-        }
-    });
-}
-
-/// --fires: incidents and perimeters every 5 minutes (each with its ETag).
-fn spawn_fires(ftx: mpsc::UnboundedSender<FireMsg>) {
-    tokio::spawn(async move {
-        let (mut inc_tag, mut per_tag) = (None::<String>, None::<String>);
-        loop {
-            let mut failed = false;
-            let m = match mapterm::fires::incidents(inc_tag.as_deref()).await {
-                Ok(Some((f, t))) => {
-                    inc_tag = t;
-                    Some(FireMsg::Incidents(f))
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    failed = true;
-                    Some(FireMsg::Error(format!("{e:#}")))
-                }
-            };
-            if let Some(m) = m
-                && ftx.send(m).is_err()
-            {
-                return;
-            }
-            let m = match mapterm::fires::perimeters(per_tag.as_deref()).await {
-                Ok(Some((p, t))) => {
-                    per_tag = t;
-                    Some(FireMsg::Perimeters(p))
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    failed = true;
-                    Some(FireMsg::Error(format!("{e:#}")))
-                }
-            };
-            if let Some(m) = m
-                && ftx.send(m).is_err()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(if failed { 600 } else { 300 })).await;
-        }
-    });
-}
-
-/// --traffic: CHART's speed sensors each minute.
-fn spawn_traffic(traffictx: mpsc::UnboundedSender<Result<Vec<mapterm::traffic::Sensor>>>) {
-    tokio::spawn(async move {
-        loop {
-            let r = mapterm::traffic::sensors().await;
-            let wait = if r.is_ok() { mapterm::traffic::REFRESH } else { 300 };
-            if traffictx.send(r).is_err() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(wait)).await;
         }
     });
 }
@@ -5075,17 +4800,14 @@ async fn main() -> Result<()> {
             || a.radar
             || a.alerts
             || a.outages
-            || a.fires
             || a.floods
-            || a.tfrs
-            || a.traffic
             || a.closures
             || !a.plugins.is_empty()
     };
     // Road closures over rendered roads: Esri's Dark Gray Canvas underneath (quiet greys,
     // made for overlays, no labels of its own), with mapterm's road and place names on top;
     // unless another map was asked for.
-    let closures_raster = (a.closures || a.traffic) && a.raster.is_none() && a.source.is_none() && a.style.is_none() && !a.light;
+    let closures_raster = a.closures && a.raster.is_none() && a.source.is_none() && a.style.is_none() && !a.light;
     if closures_raster {
         a.raster = Some("esri-dark".into());
     }
@@ -5178,11 +4900,11 @@ async fn main() -> Result<()> {
         let schema = detect_schema(&src, &cam).await;
         // Watching weather over the default basemap: the weather style; aircraft, ships or
         // satellites alone, the aviation style; unless --light.
-        if (a.radar || a.alerts || a.outages || a.fires || a.floods || suits("weather")) && a.source.is_none() && !a.light {
+        if (a.radar || a.alerts || a.outages || a.floods || suits("weather")) && a.source.is_none() && !a.light {
             map = Map::weather(src, schema)?;
         } else if (a.closures || suits("roads")) && a.source.is_none() && !a.light {
             map = Map::roads(src, schema)?;
-        } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.tfrs || suits("aviation")) && a.source.is_none() && !a.light {
+        } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || suits("aviation")) && a.source.is_none() && !a.light {
             map = Map::aviation(src, schema)?;
         } else {
             map = Map::terminal(src, schema, !a.light)?;
@@ -5200,11 +4922,11 @@ async fn main() -> Result<()> {
     let builtin_source = a.source.clone().unwrap_or_else(|| OPENFREEMAP.to_string());
     let mut styles: Vec<String> = a.style.iter().cloned().collect();
     let default_dark = a.style.is_none() && a.source.is_none() && !a.light;
-    if (a.radar || a.alerts || a.outages || a.fires || a.floods || suits("weather")) && default_dark {
+    if (a.radar || a.alerts || a.outages || a.floods || suits("weather")) && default_dark {
         styles.push(WEATHER.to_string());
     } else if (a.closures || suits("roads")) && default_dark {
         styles.push(ROADS.to_string());
-    } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.tfrs || suits("aviation")) && default_dark {
+    } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || suits("aviation")) && default_dark {
         styles.push(AVIATION.to_string());
     }
     for s in [BUILTIN, AVIATION, WEATHER, ROADS].into_iter().chain(stylejson::OPENFREEMAP_STYLES) {
@@ -5366,30 +5088,6 @@ async fn main() -> Result<()> {
     if a.outages {
         add_outages(&mut map, None)?;
     }
-    // Flight restrictions (--tfrs): over the outages and fires, under the alerts.
-    let tfr_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
-    let add_tfrs = |map: &mut Map, before: Option<&str>| -> Result<()> {
-        let tiles = match mapterm::kitty::supported() {
-            true => Some((TFR_TILES, MapSource::raster(mapterm::areas::tile_source(tfr_tiles.clone(), "tfrs", mapterm::tfrs::CREDIT)?), &TFR_LAYERS[..])),
-            false => None,
-        };
-        add_areas(map, TFRS, mapterm::tfrs::CREDIT, mapterm::tfrs::layers(TFRS)?, tiles, before)
-    };
-    if a.tfrs {
-        add_tfrs(&mut map, None)?;
-    }
-    // Wildfire perimeters (--fires): over the outages, under the alerts.
-    let fire_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
-    let add_fire_areas = |map: &mut Map, before: Option<&str>| -> Result<()> {
-        let tiles = match mapterm::kitty::supported() {
-            true => Some((FIRE_TILES, MapSource::raster(mapterm::areas::tile_source(fire_tiles.clone(), "fires", mapterm::fires::CREDIT)?), &FIRE_LAYERS[..])),
-            false => None,
-        };
-        add_areas(map, FIRE_AREAS, mapterm::fires::CREDIT, mapterm::fires::perimeter_layers(FIRE_AREAS)?, tiles, before)
-    };
-    if a.fires {
-        add_fire_areas(&mut map, None)?;
-    }
     // Weather alerts (--alerts): under everything that moves.
     let alert_tiles = std::sync::Arc::new(mapterm::nws::AlertTiles::default());
     // Where the terminal shows images, the areas are tiles drawn here, moved like imagery;
@@ -5443,15 +5141,6 @@ async fn main() -> Result<()> {
         let above = map.layer_ids().into_iter().find(|id| *id == TRAILS || *id == AIRCRAFT).map(str::to_string);
         add_balloons(&mut map, &link_tiles, above.as_deref())?;
     }
-    // Traffic speeds (--traffic): over the closures and the route, under what moves.
-    let add_traffic = |map: &mut Map| -> Result<()> {
-        let empty = serde_json::json!({"type": "FeatureCollection", "features": []});
-        map.add_source(TRAFFIC, MapSource::geojson(&empty)?)?;
-        map.set_attribution(TRAFFIC, mapterm::traffic::CREDIT)?;
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        map.add_layers(vec![mapterm::traffic::layer(TRAFFIC, TRAFFIC)], above.as_deref())?;
-        Ok(())
-    };
     // Road closures (--closures): under the live layers.
     let closure_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
     // Where the terminal shows images, the lines are tiles drawn here, smooth and as wide as a
@@ -5477,18 +5166,10 @@ async fn main() -> Result<()> {
             map.set_visibility(&format!("{ROUTE}-line"), false)?;
         }
     }
-    if a.traffic {
-        add_traffic(&mut map)?;
-    }
     // River gauges (--floods).
     if a.floods {
         let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
         add_points(&mut map, GAUGES, mapterm::floods::CREDIT, mapterm::floods::layer(GAUGES, GAUGES), above.as_deref())?;
-    }
-    // Wildfire incidents (--fires).
-    if a.fires {
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        add_points(&mut map, FIRES, mapterm::fires::CREDIT, mapterm::fires::layer(FIRES, FIRES), above.as_deref())?;
     }
     // Satellites (--sats), over everything else that moves.
     if a.sats.is_some() {
@@ -5787,14 +5468,6 @@ async fn main() -> Result<()> {
             .await;
             let _ = tx.send(r);
         });
-    }
-    // --traffic: CHART's speed sensors each minute, and each route's time with them.
-    let mut sensors: Vec<mapterm::traffic::Sensor> = Vec::new();
-    let mut sensors_new = false;
-    let mut route_traffic: Vec<Option<mapterm::traffic::Estimate>> = Vec::new();
-    let (traffictx, mut trafficrx) = mpsc::unbounded_channel::<Result<Vec<mapterm::traffic::Sensor>>>();
-    if a.traffic {
-        spawn_traffic(traffictx.clone());
     }
     // Search results from the map's own data, waiting for the geocoder's.
     let mut search_local: Vec<mapterm::geocode::Place> = Vec::new();
@@ -6203,28 +5876,6 @@ async fn main() -> Result<()> {
     let mut selected_gauge: Option<String> = None;
     let mut gauge_details: std::collections::HashMap<String, Option<mapterm::floods::Detail>> = std::collections::HashMap::new();
     let (gatx, mut garx) = mpsc::unbounded_channel::<GaugeMsg>();
-    // --tfrs: the TFRs every 5 minutes, the standing airspace once (kept a week), and the
-    // selected TFR's NOTAM.
-    let mut tfr_live: Vec<mapterm::tfrs::Restriction> = Vec::new();
-    let mut tfr_standing: Vec<mapterm::tfrs::Restriction> = Vec::new();
-    let mut tfrs_new = false;
-    let mut tfrs_shown_selected: Option<String> = None;
-    let mut selected_tfr: Option<String> = None;
-    let mut tfr_notams: std::collections::HashMap<String, Option<mapterm::tfrs::Notam>> = std::collections::HashMap::new();
-    let (ttx, mut trx) = mpsc::unbounded_channel::<TfrMsg>();
-    if a.tfrs {
-        spawn_tfrs(ttx.clone());
-    }
-    // --fires: incidents and perimeters every 5 minutes (each with its ETag).
-    let mut fires: Vec<mapterm::fires::Fire> = Vec::new();
-    let mut fire_perimeters: std::collections::HashMap<String, serde_json::Value> = std::collections::HashMap::new();
-    let mut selected_fire: Option<String> = None;
-    let mut fires_new = false;
-    let mut fires_shown_selected: Option<String> = None;
-    let (ftx, mut frx) = mpsc::unbounded_channel::<FireMsg>();
-    if a.fires {
-        spawn_fires(ftx.clone());
-    }
     // `g`: the location helper runs on a blocking task; its answer flies the map there.
     let (ltx, mut lrx) = mpsc::unbounded_channel::<Result<mapterm::locate::Fix>>();
     let mut locating = false;
@@ -6249,12 +5900,9 @@ async fn main() -> Result<()> {
             "sky" => sky.is_some(),
             "scenes" => scenes.is_some(),
             "alerts" => a.alerts,
-            "fires" => a.fires,
             "gauges" => a.floods,
             "outages" => a.outages,
-            "tfrs" => a.tfrs,
             "closures" => a.closures,
-            "traffic" => a.traffic,
             _ => false,
         })
         .map(|(i, _)| i)
@@ -6729,14 +6377,12 @@ async fn main() -> Result<()> {
                 let sat = sats.iter().find(|s| Some(s.norad) == selected_sat).and_then(|s| Some((s, s.at(unix_now())?)));
                 let alert = selected_alert.as_ref().and_then(|id| alerts.iter().find(|a| &a.id == id));
                 let outage = selected_outage.as_deref().and_then(|k| outages.find(k));
-                let fire = selected_fire.as_deref().and_then(|id| fires.iter().find(|f| f.id == id));
                 let show_route = (route_panel && !routes.is_empty()).then_some(routes.as_slice());
                 let closure = selected_closure.as_deref().and_then(|k| closures.values().flatten().find(|c| c.key == k));
-                let tfr = selected_tfr.as_deref().and_then(|k| tfr_live.iter().chain(&tfr_standing).find(|r| r.key == k));
                 let gauge = selected_gauge.as_deref().and_then(|id| gauges.iter().find(|g| g.lid == id));
                 let site = selected_site.as_deref().and_then(|id| launch_sites.iter().find(|s| s.id == id));
                 let panel_w =
-                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
+                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || gauge.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
                         // Walking, the photo takes more of the screen.
                         if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
@@ -6772,16 +6418,6 @@ async fn main() -> Result<()> {
                     if a.closures && !closures.is_empty() && !live_off.contains_key("closures") {
                         let all: Vec<mapterm::closures::Closure> = closures.values().flatten().cloned().collect();
                         legends.push(mapterm::closures::legend(&all, unix_now()));
-                    }
-                    if a.tfrs && !(tfr_live.is_empty() && tfr_standing.is_empty()) && !live_off.contains_key("tfrs") {
-                        let all: Vec<mapterm::tfrs::Restriction> = tfr_standing.iter().chain(&tfr_live).cloned().collect();
-                        legends.push(mapterm::tfrs::legend(&all));
-                    }
-                    if a.fires && !fires.is_empty() && !live_off.contains_key("fires") {
-                        legends.push(mapterm::fires::legend(&fires));
-                    }
-                    if a.traffic && !sensors.is_empty() && !live_off.contains_key("traffic") {
-                        legends.push(mapterm::traffic::legend(&sensors));
                     }
                     legends.extend(plugin_legends.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).filter_map(|(_, l)| l.clone()));
                     let mut room = m;
@@ -6863,14 +6499,6 @@ async fn main() -> Result<()> {
                         draw_closure(f, panel, c);
                         Vec::new()
                     }
-                    _ if let Some(r) = tfr => {
-                        draw_tfr(f, panel, r, r.notam.as_ref().and_then(|n| tfr_notams.get(n)).and_then(Option::as_ref));
-                        Vec::new()
-                    }
-                    _ if let Some(fi) = fire => {
-                        draw_fire(f, panel, fi, fire_perimeters.contains_key(&fi.id));
-                        Vec::new()
-                    }
                     _ if let Some(al) = alert => {
                         draw_alert(f, panel, al);
                         Vec::new()
@@ -6880,7 +6508,7 @@ async fn main() -> Result<()> {
                         Vec::new()
                     }
                     _ if let Some(r) = show_route => {
-                        draw_route(f, panel, r, route_pick, &route_traffic);
+                        draw_route(f, panel, r, route_pick);
                         Vec::new()
                     }
                     _ => Vec::new(),
@@ -7057,15 +6685,9 @@ async fn main() -> Result<()> {
                 }
                 if let Some(r) = &route {
                     let st = TStyle::new().fg(Color::Rgb(0x22, 0xd3, 0xee));
-                    let with = route_traffic.get(route_pick).cloned().flatten().map(|e| format!(" ({} with traffic)", mapterm::route::duration(e.seconds))).unwrap_or_default();
-                    spans.push(Span::styled(format!("⮕ {} · {}{with} ", mapterm::route::distance(r.miles), mapterm::route::duration(r.seconds)), st));
+                    spans.push(Span::styled(format!("⮕ {} · {} ", mapterm::route::distance(r.miles), mapterm::route::duration(r.seconds)), st));
                 } else if route_asking {
                     spans.push(Span::styled("⮕ routing… ", TStyle::new().fg(Color::Rgb(0x22, 0xd3, 0xee))));
-                }
-                if a.traffic && !live_off.contains_key("traffic") {
-                    let slow = sensors.iter().filter(|s| s.level() >= mapterm::traffic::Level::Heavy).count();
-                    let text = if sensors.is_empty() { "● traffic … ".to_string() } else { format!("● {} speed sensors · {slow} under 35 mph ", sensors.len()) };
-                    spans.push(Span::styled(text, TStyle::new().fg(Color::Rgb(0x22, 0xc5, 0x5e))));
                 }
                 if a.closures && !live_off.contains_key("closures") {
                     let st = TStyle::new().fg(Color::Rgb(0xff, 0x7a, 0x32));
@@ -7073,17 +6695,6 @@ async fn main() -> Result<()> {
                     let shown = closures.values().flatten().filter(|c| c.shown(now));
                     let (planned, current): (Vec<_>, Vec<_>) = shown.partition(|c| c.planned(now));
                     let text = if closures.is_empty() { "━ … ".to_string() } else { format!("━ {} closures · {} planned ", current.len(), planned.len()) };
-                    spans.push(Span::styled(text, st));
-                }
-                if a.tfrs && !live_off.contains_key("tfrs") {
-                    let st = TStyle::new().fg(Color::Rgb(0xc8, 0x4d, 0xe8));
-                    let text = if tfr_live.is_empty() { "⛔ … ".to_string() } else { format!("⛔ {} TFRs ", tfr_live.len()) };
-                    spans.push(Span::styled(text, st));
-                }
-                if a.fires && !live_off.contains_key("fires") {
-                    let st = TStyle::new().fg(Color::Rgb(0xff, 0x45, 0x3a));
-                    let wild = fires.iter().filter(|f| f.kind != "RX").count();
-                    let text = if fires.is_empty() { "✹ … ".to_string() } else { format!("✹ {wild} wildfires · {} perimeters ", fire_perimeters.len()) };
                     spans.push(Span::styled(text, st));
                 }
                 for t in plugin_status.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).filter_map(|(_, t)| t.as_ref()) {
@@ -7789,14 +7400,6 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            // Traffic: drawn when new readings come; each route's time with them again.
-            if sensors_new || route_new {
-                if sensors_new {
-                    map.set_data(TRAFFIC, &mapterm::traffic::points(&sensors))?;
-                }
-                route_traffic = routes.iter().map(|r| mapterm::traffic::estimate(r, &sensors)).collect();
-                sensors_new = false;
-            }
             // The route: drawn when a new one comes (or it's cleared).
             if route_new {
                 // The others dim, the picked one bright and on top.
@@ -7855,32 +7458,6 @@ async fn main() -> Result<()> {
                         let _ = tx.send(GaugeMsg::Detail(lid, r));
                     });
                 }
-            }
-            // Flight restrictions: again when new ones come or another is selected; the
-            // selected TFR's NOTAM once.
-            if a.tfrs && (tfrs_new || selected_tfr != tfrs_shown_selected) {
-                let all: Vec<mapterm::tfrs::Restriction> = tfr_standing.iter().chain(&tfr_live).cloned().collect();
-                map.set_data(TFRS, &mapterm::tfrs::features(&all, selected_tfr.as_deref()))?;
-                tfr_tiles.set(mapterm::tfrs::shapes(&all, selected_tfr.as_deref()));
-                map.put_raster_tile(TFR_TILES, None, true);
-                (tfrs_new, tfrs_shown_selected) = (false, selected_tfr.clone());
-                let notam = selected_tfr.as_deref().and_then(|k| all.iter().find(|r| r.key == k)).filter(|r| r.kind.is_tfr()).and_then(|r| r.notam.clone());
-                if let Some(n) = notam.filter(|n| !tfr_notams.contains_key(n)) {
-                    tfr_notams.insert(n.clone(), None);
-                    let tx = ttx.clone();
-                    tokio::spawn(async move {
-                        let r = mapterm::tfrs::notam_detail(&n).await.map_err(|e| format!("{e:#}"));
-                        let _ = tx.send(TfrMsg::Notam(n, r));
-                    });
-                }
-            }
-            // Fires: again when new data comes or another is selected.
-            if a.fires && (fires_new || selected_fire != fires_shown_selected) {
-                map.set_data(FIRES, &mapterm::fires::points(&fires, selected_fire.as_deref()))?;
-                map.set_data(FIRE_AREAS, &mapterm::fires::perimeter_features(&fires, &fire_perimeters, selected_fire.as_deref()))?;
-                fire_tiles.set(mapterm::fires::shapes(&fires, &fire_perimeters, selected_fire.as_deref()));
-                map.put_raster_tile(FIRE_TILES, None, true);
-                (fires_new, fires_shown_selected) = (false, selected_fire.clone());
             }
             // Towers around the view, drawn again when it moves a quarter of its width (or the
             // zoom changes); none zoomed out.
@@ -8343,24 +7920,10 @@ async fn main() -> Result<()> {
                                         spawn_alerts(natx.clone(), rx, nztx.clone());
                                     }
                                 }
-                                "fires" => {
-                                    a.fires = true;
-                                    let below = over_areas(&map);
-                                    add_fire_areas(&mut map, below.as_deref())?;
-                                    let before = under(&map, MOVING);
-                                    add_points(&mut map, FIRES, mapterm::fires::CREDIT, mapterm::fires::layer(FIRES, FIRES), before.as_deref())?;
-                                    spawn_fires(ftx.clone());
-                                }
                                 "gauges" => {
                                     a.floods = true;
                                     let before = under(&map, MOVING);
                                     add_points(&mut map, GAUGES, mapterm::floods::CREDIT, mapterm::floods::layer(GAUGES, GAUGES), before.as_deref())?;
-                                }
-                                "tfrs" => {
-                                    a.tfrs = true;
-                                    let before = over_areas(&map);
-                                    add_tfrs(&mut map, before.as_deref())?;
-                                    spawn_tfrs(ttx.clone());
                                 }
                                 "closures" => {
                                     let token = mapterm::raster::find_key(a.vdot_key_cmd.as_deref(), &["VDOT_SMARTERROADS_TOKEN"])?;
@@ -8368,11 +7931,6 @@ async fn main() -> Result<()> {
                                     let before = under(&map, MOVING);
                                     add_closures(&mut map, &closure_tiles, before.as_deref(), before.as_deref())?;
                                     spawn_closures(cltx.clone(), token);
-                                }
-                                "traffic" => {
-                                    a.traffic = true;
-                                    add_traffic(&mut map)?;
-                                    spawn_traffic(traffictx.clone());
                                 }
                                 "scenes" => {
                                     a.scenes = Some(mapterm::scenes::named("optical").expect("a set").to_vec());
@@ -8483,10 +8041,8 @@ async fn main() -> Result<()> {
                                     "satellites" => selected_sat = None,
                                     "balloons" => selected_balloon = None,
                                     "alerts" => selected_alert = None,
-                                    "fires" => selected_fire = None,
                                     "gauges" => selected_gauge = None,
                                     "outages" => selected_outage = None,
-                                    "tfrs" => selected_tfr = None,
                                     "closures" => selected_closure = None,
                                     _ => {}
                                 }
@@ -8667,21 +8223,6 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                Some(r) = trafficrx.recv() => {
-                    match r {
-                        Ok(s) => {
-                            status.entry("traffic").or_default().ok(unix_now(), Some(s.len()));
-                            dlog(|| format!("traffic: {} sensors", s.len()));
-                            sensors = s;
-                            sensors_new = true;
-                        }
-                        Err(e) => {
-                            status.entry("traffic").or_default().fail(unix_now(), format!("{e:#}"));
-                            dlog(|| format!("traffic: {e:#}"));
-                            note = Some((Instant::now(), format!("traffic: {e:#}")));
-                        }
-                    }
-                }
                 Some(r) = routerx.recv() => {
                     route_asking = false;
                     match r {
@@ -8737,55 +8278,6 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                }
-                Some(m) = trx.recv() => {
-                    match m {
-                        TfrMsg::Live(t) => {
-                            dlog(|| format!("tfrs: {}", t.len()));
-                            tfr_live = t;
-                            tfrs_new = true;
-                            status.entry("tfrs").or_default().ok(unix_now(), Some(tfr_live.len() + tfr_standing.len()));
-                        }
-                        TfrMsg::Standing(s) => {
-                            dlog(|| format!("tfrs: {} standing", s.len()));
-                            tfr_standing = s;
-                            tfrs_new = true;
-                        }
-                        TfrMsg::Notam(n, Ok(d)) => {
-                            tfr_notams.insert(n, Some(d));
-                        }
-                        TfrMsg::Notam(n, Err(e)) => {
-                            tfr_notams.remove(&n);
-                            note = Some((Instant::now(), format!("NOTAM {n}: {e}")));
-                        }
-                        TfrMsg::Error(e) => {
-                            status.entry("tfrs").or_default().fail(unix_now(), e.to_string());
-                            dlog(|| format!("tfrs: {e}"));
-                            note = Some((Instant::now(), format!("flight restrictions: {e}")));
-                        }
-                    }
-                }
-                Some(m) = frx.recv() => {
-                    match m {
-                        FireMsg::Incidents(f) => {
-                            dlog(|| format!("fires: {} incidents", f.len()));
-                            fires = f;
-                            status.entry("fires").or_default().ok(unix_now(), Some(fires.len()));
-                            if selected_fire.as_ref().is_some_and(|id| !fires.iter().any(|f| &f.id == id)) {
-                                selected_fire = None;
-                            }
-                        }
-                        FireMsg::Perimeters(p) => {
-                            dlog(|| format!("fires: {} perimeters", p.len()));
-                            fire_perimeters = p;
-                        }
-                        FireMsg::Error(e) => {
-                            status.entry("fires").or_default().fail(unix_now(), e.to_string());
-                            dlog(|| format!("fires: {e}"));
-                            note = Some((Instant::now(), format!("fires: {e}")));
-                        }
-                    }
-                    fires_new = true;
                 }
                 Some(m) = outrx.recv() => {
                     match m {
@@ -9945,7 +9437,7 @@ async fn main() -> Result<()> {
                                         photo_at = if k.code == KeyCode::Tab { (photo_at + 1) % n } else { (photo_at + n - 1) % n };
                                         fetch_image(photos[photo_at].clone(), imgtx.clone());
                                     }
-                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_outage.is_none() && selected_fire.is_none() && selected_gauge.is_none() && selected_tfr.is_none() && selected_closure.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
+                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_outage.is_none() && selected_gauge.is_none() && selected_closure.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
                                         route_panel = false;
                                     }
                                     KeyCode::Char('g') if !locating => {
@@ -9956,11 +9448,9 @@ async fn main() -> Result<()> {
                                             let _ = tx.send(mapterm::locate::locate(cmd.as_deref()));
                                         });
                                     }
-                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_outage.is_some() || selected_fire.is_some() || selected_gauge.is_some() || selected_tfr.is_some() || selected_closure.is_some() || selected_balloon.is_some()) && !inspect => {
+                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_outage.is_some() || selected_gauge.is_some() || selected_closure.is_some() || selected_balloon.is_some()) && !inspect => {
                                         selected_gauge = None;
-                                        selected_tfr = None;
                                         selected_closure = None;
-                                        selected_fire = None;
                                         selected_alert = None;
                                         selected_outage = None;
                                         selected_balloon = None;
@@ -10517,7 +10007,7 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.fires || a.floods || a.tfrs || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
+                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.floods || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
                                         // A click on (or next to) an aircraft, else a balloon, else a
                                         // ship, selects it.
                                         let vp = Viewport::new(&last_cam, map_area);
@@ -10567,21 +10057,6 @@ async fn main() -> Result<()> {
                                             selected_alert = None;
                                         } else if let Some(id) = mapterm::floods::nearest(&gauges, &vp, dot, 4.0).filter(|_| !off("gauges")) {
                                             selected_gauge = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_fire) =
-                                                (None, None, None, None, None, None, None);
-                                            follow = false;
-                                        } else if let Some(id) = mapterm::fires::nearest(&fires, &vp, dot, 4.0)
-                                            .or_else(|| {
-                                                // Or the perimeter under the click.
-                                                map.query_features(&last_cam, map_area, dot)
-                                                    .iter()
-                                                    .filter(|p| p.source.as_deref() == Some(FIRE_AREAS))
-                                                    .find_map(|p| p.prop("id").and_then(|v| v.as_str()).map(str::to_string))
-                                            })
-                                            .filter(|_| !off("fires"))
-                                        {
-                                            selected_fire = Some(id);
-                                            selected_gauge = None;
                                             (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage) =
                                                 (None, None, None, None, None, None);
                                             follow = false;
@@ -10591,46 +10066,24 @@ async fn main() -> Result<()> {
                                         {
                                             // A weather balloon launch site.
                                             selected_site = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_fire) =
-                                                (None, None, None, None, None, None, None);
+                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage) =
+                                                (None, None, None, None, None, None);
                                             follow = false;
                                         } else if let Some(k) = (a.closures && !off("closures"))
                                             .then(|| map.query_features(&last_cam, map_area, dot))
                                             .and_then(|hits| hits.iter().filter(|p| p.source.as_deref() == Some(CLOSURES)).find_map(|p| p.prop("key").and_then(|v| v.as_str()).map(str::to_string)))
                                         {
                                             selected_closure = Some(k);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_fire, selected_tfr) =
-                                                (None, None, None, None, None, None, None, None);
+                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage) =
+                                                (None, None, None, None, None, None);
                                             follow = false;
                                         } else if plugin_hit.is_some() {
                                             // Over the alerts and outages, which cover whole counties.
-                                            (selected_alert, selected_outage, selected_closure, selected_gauge, selected_fire, selected_tfr) = (None, None, None, None, None, None);
+                                            (selected_alert, selected_outage, selected_closure, selected_gauge) = (None, None, None, None);
                                             (selected, selected_ship, selected_sat, selected_balloon) = (None, None, None, None);
-                                        } else if a.alerts || a.outages || a.tfrs {
+                                        } else if a.alerts || a.outages {
                                             selected_closure = None;
-                                            selected_fire = None;
                                             let hits = map.query_features(&last_cam, map_area, dot);
-                                            // A flight restriction under the click (TFRs over standing airspace;
-                                            // its outline, braille or not, is what's picked).
-                                            selected_tfr = hits
-                                                .iter()
-                                                .filter(|_| !off("tfrs"))
-                                                .filter(|p| p.source.as_deref() == Some(TFRS))
-                                                .filter_map(|p| p.prop("key").and_then(|v| v.as_str()))
-                                                .max_by_key(|k| !k.starts_with("stadium:") && !k.starts_with("rules:"))
-                                                .map(str::to_string)
-                                                .or_else(|| {
-                                                    // Inside an area (its outline isn't under the click): the
-                                                    // smallest restriction containing the spot.
-                                                    let (lon, lat) = (k.lon, k.lat);
-                                                    tfr_live
-                                                        .iter()
-                                                        .chain(&tfr_standing)
-                                                        .filter(|_| !off("tfrs"))
-                                                        .filter(|r| mapterm::tfrs::contains(&r.geometry, lon, lat))
-                                                        .min_by(|a, b| mapterm::tfrs::extent(&a.geometry).total_cmp(&mapterm::tfrs::extent(&b.geometry)))
-                                                        .map(|r| r.key.clone())
-                                                });
                                             // An alert area under the click: the most severe.
                                             selected_alert = hits
                                                 .iter()
@@ -10664,10 +10117,7 @@ async fn main() -> Result<()> {
                                             || selected_balloon.is_some()
                                             || selected_alert.is_some()
                                             || selected_outage.is_some()
-
-                                            || selected_fire.is_some()
                                             || selected_gauge.is_some()
-                                            || selected_tfr.is_some()
                                             || selected_closure.is_some()
                                             || selected_site.is_some();
                                         // A plugin's feature drawn there, where none of those is.

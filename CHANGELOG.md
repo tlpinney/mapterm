@@ -11,12 +11,6 @@ All notable changes to mapterm are listed here. The format follows
 - `m` turns the mouse off and on (off, the terminal selects text and scrolls; the status
   line says so); the next base map moved to `M` (`'` goes back, `b` lists them).
 
-### Fixed
-
-- Shaded areas (alerts, outages, closures and the rest) shown as images could keep a tile
-  drawn from the data before last, leaving an area out until the next change: a tile whose
-  areas changed while it was drawn is now drawn again.
-
 ### Added
 
 - Plugins that stay running (`serve` in the plugin protocol): mapterm starts
@@ -24,8 +18,8 @@ All notable changes to mapterm are listed here. The format follows
   and which feature is clicked; the plugin sends its layer when it changes, a legend, a
   status line and the panel for the feature clicked. Plugins can also say how they're
   drawn, as MapLibre style layers (`style` in `--describe`), and over which basemap
-  (`basemap`). They're in `L` and `D` with the other layers. Earthquakes are one:
-  `--plugin quakes`. Those without `serve` work as
+  (`basemap`). They're in `L` and `D` with the other layers. Earthquakes, US wildfires and
+  FAA flight restrictions are ones: `--plugin quakes`, `fires`, `tfrs`. Those without `serve` work as
   before. `mapterm::plugin`.
 
 - Plugins start from `L`: those installed (programs called `mapterm-NAME` on the PATH) are
@@ -176,8 +170,7 @@ All notable changes to mapterm are listed here. The format follows
   `Timeline::badge`.
 
 - Live layers start from `L` while the viewer runs: aircraft (adsb.lol), weather balloons,
-  weather alerts, earthquakes, wildfires, river levels, flight restrictions, road closures,
-  and traffic speeds, radar, satellites, ships (with an aisstream.io key) and power
+  weather alerts, river levels, road closures, radar, satellites, ships (with an aisstream.io key) and power
   outages are listed even when not started (○), and enter starts one as its option would
   have at launch, in its usual place among the layers. Sessions saved afterwards start it
   too. In the pickers, space types a space once something is typed (as in fzf).
@@ -195,8 +188,8 @@ All notable changes to mapterm are listed here. The format follows
     be switched while the viewer runs; `m`/`M` step through the list, `'` flips back to the
     one before.
   - `L`, what's over it, each on or off: the live layers running (aircraft, ships,
-    satellites, balloons, radar, alerts, quakes, fires, river levels, outages, TFRs,
-    closures, traffic), imagery overlays (hillshade drawn as shading, Esri roads and places,
+    satellites, balloons, radar, alerts, river levels, outages,
+    closures), plugins, imagery overlays (hillshade drawn as shading, Esri roads and places,
     NASA GIBS's daily picture half transparent), data layers, labels, the vector map over
     imagery, legends (`L` used to toggle the legends alone). Off takes a layer off the map,
     its legend and the status line; its data keeps coming.
@@ -211,10 +204,6 @@ All notable changes to mapterm are listed here. The format follows
   when it ends (the last 50): `--continue` (`-c`) reopens the last, `--resume` opens the
   sessions picker. Opening one that needs other layers starts mapterm again with them.
   `--sessions` lists them. `mapterm::sessions`.
-
-- Traffic speeds (`--traffic`): Maryland CHART's speed sensors, a dot per sensor colored by
-  its slowest direction, speeds labeled from zoom 10. With a route, each choice shows its
-  time with traffic beside the free-flow time. `mapterm::traffic`.
 
 - Route choices: up to three routes (Valhalla's `alternates`), the others drawn dim, the panel
   listing each one's time, distance and main road; `1`–`3` picks one.
@@ -248,6 +237,10 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Fixed
 
+- Shaded areas (alerts, outages, closures and the rest) shown as images could keep a tile
+  drawn from the data before last, leaving an area out until the next change: a tile whose
+  areas changed while it was drawn is now drawn again.
+
 - GeoParquet in any lon/lat coordinate system reads (NAD83, as the Census Bureau's files on
   Planetary Computer are), not only WGS84; projected ones are still refused. A layer from a
   URL with a query string (an access token) is named after its file, not the token's end.
@@ -280,13 +273,6 @@ All notable changes to mapterm are listed here. The format follows
   forecast is worse. Click one for its stage and flow, flood stages, the last three days and
   the forecast as a small chart, and record crests. Gauges around the view, again when it
   leaves that area and every 10 minutes. `mapterm::floods`.
-- Flight restrictions: `--tfrs` draws the FAA's temporary flight restrictions (tfr.faa.gov,
-  no key) colored by kind (VIP, security, hazards, space, events), over the standing
-  restricted airspace from the FAA's ArcGIS layers: special flight rules areas (DC SFRA and
-  FRZ), prohibited areas, and stadiums' 3 NM event circles. Click one for its NOTAM: each
-  area's rule, floor and ceiling, and when it's in force. TFRs every 5 minutes; standing
-  airspace kept a week. `mapterm::tfrs`.
-
 - Overture Maps themes by name: `--geojson overture-addresses`, `overture-buildings` and
   `overture-places` find the latest release in Overture's STAC catalog and load as the map
   moves. From zoom 17, address points are labeled with their house numbers (`number` or
@@ -297,12 +283,6 @@ All notable changes to mapterm are listed here. The format follows
   or a feature by name, with common street abbreviations taken as the same
   (`mapterm::geocode::search_features`). They're listed first, and still found when the
   geocoder can't be reached.
-- Wildfires: `--fires` draws the US's current wildland fire incidents from NIFC's WFIGS
-  service (public, no key) as points (✹ wildfires colored by containment, ◇ prescribed
-  burns), with the perimeters of those still burning as areas. Click one for its size,
-  containment, behavior, cause, dates and people assigned. Both layers every 5 minutes with
-  their ETags. `mapterm::fires`.
-
 ## [0.6.0] - 2026-11-26
 
 Power outages: customers without power by county across the US from ODIN, and by town and

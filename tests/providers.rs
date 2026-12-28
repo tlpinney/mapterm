@@ -26,20 +26,6 @@ fn now() -> f64 {
 
 #[test]
 #[ignore = "nightly provider check"]
-fn nifc_wildfires() {
-    block_on(async {
-        let (f, _) = mapterm::fires::incidents(None).await.expect("NIFC incidents").expect("an answer");
-        assert!(!f.is_empty(), "no fire incidents at all");
-        assert!(f.iter().any(|f| f.kind == "WF"), "no wildfires (IncidentTypeCategory)");
-        assert!(f.iter().any(|f| f.acres.is_some()), "no sizes (IncidentSize)");
-        let (p, _) = mapterm::fires::perimeters(None).await.expect("NIFC perimeters").expect("an answer");
-        // Perimeters can be few in winter; every one must join an incident's id format.
-        assert!(p.keys().all(|k| k.len() >= 30), "perimeter ids look wrong: {:?}", p.keys().next());
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
 fn nwps_river_gauges() {
     block_on(async {
         let g = mapterm::floods::gauges((-77.6, 38.6, -76.8, 39.3)).await.expect("NWPS gauges");
@@ -49,25 +35,6 @@ fn nwps_river_gauges() {
         assert!(live.iter().any(|g| g.category != mapterm::floods::Category::Unknown), "no flood categories");
         let d = mapterm::floods::detail(&live[0].lid).await.expect("a gauge's detail");
         assert!(!d.observed.is_empty(), "no observed stages for {}", live[0].lid);
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
-fn faa_flight_restrictions() {
-    block_on(async {
-        use mapterm::tfrs::Kind;
-        let t = mapterm::tfrs::tfrs().await.expect("TFR list and outlines");
-        // Security TFRs are always in force somewhere.
-        assert!(t.len() >= 5, "only {} TFRs", t.len());
-        assert!(t.iter().any(|r| r.kind == Kind::Security), "no security TFRs (list types)");
-        let n = mapterm::tfrs::notam_detail(t[0].notam.as_deref().expect("a NOTAM number")).await.expect("a NOTAM's detail XML");
-        assert!(!n.areas.is_empty(), "no areas in NOTAM {:?}", t[0].notam);
-        let s = mapterm::tfrs::standing().await.expect("FAA standing airspace");
-        for k in [Kind::Rules, Kind::Prohibited, Kind::Stadium] {
-            assert!(s.iter().any(|r| r.kind == k), "no {k:?} in the FAA's layers");
-        }
-        assert!(s.iter().any(|r| r.title.starts_with("P-56")), "no P-56");
     });
 }
 
@@ -199,17 +166,5 @@ fn overture_addresses_catalog() {
         let doc: serde_json::Value = serde_json::from_str(&text).expect("JSON");
         assert_eq!(doc["type"], "Collection");
         assert!(doc["links"].as_array().is_some_and(|l| l.iter().filter(|l| l["rel"] == "item").count() > 10), "few items");
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
-fn chart_traffic_speeds() {
-    block_on(async {
-        let s = mapterm::traffic::sensors().await.expect("CHART speed sensors");
-        // Many sensors are offline at any time; some must be working, with speeds.
-        assert!(s.len() >= 20, "only {} working CHART speed sensors", s.len());
-        assert!(s.iter().all(|s| (37.5..40.0).contains(&s.lat) && !s.zones.is_empty()), "sensors outside Maryland or without speeds");
-        assert!(s.iter().any(|s| s.zones.iter().any(|z| z.heading().is_some())), "no directions (NORTH, OUTER_LOOP...)");
     });
 }

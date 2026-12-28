@@ -1,8 +1,7 @@
 # Live layers
 
 Things that move or change while the map is open: where you are, aircraft, ships and
-satellites, weather, outages, fires, river levels, flight restrictions and
-road closures.
+satellites, weather, outages, river levels, road closures, and what plugins add.
 
 > **Disclaimer.** mapterm shows other people's data as they publish it, and that data can be
 > late, incomplete or wrong. mapterm is not for navigation, flight planning or emergencies:
@@ -481,78 +480,20 @@ For the vector roads as real lines with their widths, `MAPTERM_PIXELS=1` (experi
 kitty-graphics terminals). DC, Arlington, Alexandria and Loudoun publish no live
 closures; Virginia's statewide feed needs a key.
 
-## Flight restrictions
-
-```
-mapterm --tfrs --at 38.9,-77.03 -z 8
-mapterm --tfrs --adsb --at 38.9,-77.03 -z 9     # with the aircraft
-```
-
-The FAA's flight restrictions (public, no key). Temporary flight restrictions (TFRs) from
-tfr.faa.gov, filled and colored by kind: purple VIP movements, red security, orange hazards
-(wildfires, disasters), blue space launches, yellow air shows and sports, teal other special
-ones. Under them, outlined, the standing restricted airspace from the FAA's ArcGIS layers:
-the special flight rules areas (the Washington DC SFRA, surface to FL180, and the FRZ
-around Reagan National), the prohibited areas (P-56 over the Mall and White House, P-40 at
-Camp David...), and the stadiums of 30,000 seats or more as the 3 NM circles of the blanket
-sporting-event restriction, which applies only from an hour before to an hour after events
-(their times aren't published).
-
-Click one for its kind, NOTAM, and for a TFR each area's rule, floor and ceiling, and when
-it's in force (coming, in force, ended), with the NOTAM's text; a TFR's NOTAM is fetched
-when it's selected. The TFRs are asked for every 5 minutes; the standing airspace, which
-changes on the 56-day chart cycle, once and kept a week. Not for navigation: check NOTAMs
-before flying. The FAA publishes no restrictions by county; special events appear only once
-their TFR is issued.
-
-## Wildfires
-
-```
-mapterm --fires --at 40,-112 -z 4
-```
-
-US wildfires from the National Interagency Fire Center's WFIGS service (public, no key):
-every current incident as a point, and the perimeter of each fire still burning. Wildfires
-are ✹, red under 50% contained, orange to 99%, grey once contained; prescribed burns are a
-green ◇. Fires of 1,000 acres or more show their names. Perimeters are translucent areas in
-the fire's color (image tiles where the terminal shows images, braille elsewhere). The status
-line has the count (✹ 153 wildfires · 45 perimeters), and the legend counts them by
-containment.
-
-Click a fire, or its perimeter, for its size, containment, fire behavior, cause, when it was
-discovered and last updated, the people assigned, and whether its perimeter is mapped. For
-evacuations, follow local officials. NIFC caches the layers for 5 minutes, and mapterm asks
-every 5 minutes with each layer's ETag. With `--fires` the map switches to `mapterm-weather`.
-
 ## Plugins
 
 ```
 mapterm --plugin quakes --at 20,-150 -z 2   # earthquakes, the past day
 mapterm --plugin quakes:week                # another of its layers
+mapterm --plugin fires --at 40,-112 -z 4    # US wildfires and their perimeters
+mapterm --plugin tfrs --at 38.9,-77.03 -z 8 # FAA flight restrictions
 ```
 
 `--plugin NAME[:LAYER]` draws a layer from a data plugin: the program `mapterm-NAME` on your
 PATH, or a path to one. Plugins live in their own repository, mapterm-plugins, with the
-protocol to write one. They're listed in `L` (on and off) and `D` (how each is doing), and
-the legend, status line and panels they bring show like any other layer's.
-
-## Traffic speeds
-
-```
-mapterm --traffic --at 39.0,-76.9 -z 10
-mapterm --traffic --route 'Bethesda, MD' 'Baltimore, MD'
-```
-
-`--traffic` shows Maryland's CHART speed sensors (MDOT SHA's public data feed, no key,
-asked once a minute): a dot per working sensor in its slowest direction's color, green 50+
-mph, yellow 35–50, orange 20–35, red under 20, with each direction's speed and heading
-labeled from zoom 10. Offline sensors, and readings over half an hour old, are left out.
-The status line counts the sensors and those under 35 mph.
-
-With a route, mapterm works out its time with traffic: where the route passes a sensor
-going the same way, the sensor's speed stands in for about a mile around it, and the rest
-keeps Valhalla's free-flow speed. Each route choice shows both (`45 min → 52 min`).
-Sensors are on the main highways only, so it's a rough guide.
+protocol to write one. They're listed in `L` (on and off) and `D` (how each is doing); those
+installed but not running are in `L` too, and enter starts one. Listing them runs nothing.
+The legend, status line and panels they bring show like any other layer's.
 
 ## Directions
 

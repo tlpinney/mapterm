@@ -47,7 +47,7 @@ pub fn style_entry(spec: &str) -> Entry {
         "built-in" => ("mapterm".to_string(), "terminal style"),
         "mapterm-aviation" => ("aviation".to_string(), "dark, for aircraft and ships"),
         "mapterm-weather" => ("weather".to_string(), "dark, for radar and alerts"),
-        "mapterm-roads" => ("roads".to_string(), "dark, for closures and traffic"),
+        "mapterm-roads" => ("roads".to_string(), "dark, for closures"),
         s if crate::stylejson::OPENFREEMAP_STYLES.contains(&s) => (s.to_string(), "OpenFreeMap"),
         s => (short(s), "--style"),
     };
@@ -157,12 +157,9 @@ pub const LIVE: &[Live] = &[
     Live { key: "sky", label: "weather satellites", detail: "GOES, Himawari or VIIRS pictures (NASA)" },
     Live { key: "scenes", label: "image history", detail: "Sentinel-2 and Landsat images of this spot, by date" },
     Live { key: "alerts", label: "weather alerts", detail: "NWS warnings and watches" },
-    Live { key: "fires", label: "wildfires", detail: "NIFC incidents and perimeters" },
     Live { key: "gauges", label: "river levels", detail: "NWS gauges, flooding" },
     Live { key: "outages", label: "power outages", detail: "by county" },
-    Live { key: "tfrs", label: "flight restrictions", detail: "FAA TFRs" },
     Live { key: "closures", label: "road closures", detail: "closures and work zones" },
-    Live { key: "traffic", label: "traffic speeds", detail: "speed sensors" },
 ];
 
 /// The index in [`LIVE`] of the layer called `key`.
@@ -515,14 +512,14 @@ mod tests {
     #[test]
     fn layers_picker() {
         let radar = live_index("radar").unwrap();
-        let fires = live_index("fires").unwrap();
-        let mut s = Switcher::layers(&[radar, fires], vec!["parcels".into()], Vec::new());
+        let gauges = live_index("gauges").unwrap();
+        let mut s = Switcher::layers(&[radar, gauges], vec!["parcels".into()], Vec::new());
         assert_eq!(s.rows[0], Row::Live(radar), "live layers first");
         assert!(s.rows.contains(&Row::Data(0)) && s.rows.contains(&Row::Legends) && s.rows.contains(&Row::Overlay(0)));
         assert!(!s.rows.iter().any(|r| matches!(r, Row::Base(_))));
-        s.query = "wildf".into();
+        s.query = "river".into();
         s.refilter(&[]);
-        assert_eq!(s.row(), Some(Row::Live(fires)));
+        assert_eq!(s.row(), Some(Row::Live(gauges)));
         s.query = "hillsh".into();
         s.refilter(&[]);
         assert_eq!(s.row(), Some(Row::Overlay(0)));
@@ -546,9 +543,9 @@ mod tests {
 
     #[test]
     fn sources_picker() {
-        let fires = live_index("fires").unwrap();
-        let mut s = Switcher::sources(&[fires], vec!["parcels".into()]);
-        assert_eq!(s.rows, vec![Row::Live(fires), Row::Data(0)]);
+        let gauges = live_index("gauges").unwrap();
+        let mut s = Switcher::sources(&[gauges], vec!["parcels".into()]);
+        assert_eq!(s.rows, vec![Row::Live(gauges), Row::Data(0)]);
         s.query = "parc".into();
         s.refilter(&[]);
         assert_eq!(s.row(), Some(Row::Data(0)));
