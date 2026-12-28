@@ -248,17 +248,18 @@ pub async fn route(server: &str, from: (f64, f64), to: (f64, f64), mode: Mode, a
     parse(&text, mode, avoid.len().min(MAX_AVOID))
 }
 
-/// Points on the closed roads near a trip from `from` to `to`, for a route to avoid: each
-/// closed line's middle (and both ends), each closed point; those inside the trip's box and a
+/// Points on the closed roads near a trip from `from` to `to`, for a route to avoid. The
+/// roads are the `features` (GeoJSON) with a true `road_closed` property: each closed line's
+/// middle (and both ends), each closed point; those inside the trip's box and a
 /// margin, nearest the straight line first, at most [`MAX_AVOID`].
-pub fn avoid_closures(closures: &[crate::closures::Closure], now: f64, from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
+pub fn avoid_closed<'a>(features: impl Iterator<Item = &'a Json>, from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
     let (w, e) = (from.0.min(to.0), from.0.max(to.0));
     let (s, n) = (from.1.min(to.1), from.1.max(to.1));
     let (mx, my) = (((e - w) * 0.3).max(0.05), ((n - s) * 0.3).max(0.05));
     let inside = |p: &(f64, f64)| p.0 >= w - mx && p.0 <= e + mx && p.1 >= s - my && p.1 <= n + my;
     let mut pts: Vec<(f64, f64)> = Vec::new();
-    for c in closures.iter().filter(|c| c.impact == crate::closures::Impact::Closed && c.shown(now) && !c.planned(now)) {
-        let g = &c.geometry;
+    for f in features.filter(|f| f["properties"]["road_closed"] == true) {
+        let g = &f["geometry"];
         let coords = |a: &Json| -> Vec<(f64, f64)> { a.as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_f64()?, p[1].as_f64()?))).collect() };
         let lines: Vec<Vec<(f64, f64)>> = match g["type"].as_str() {
             Some("LineString") => vec![coords(&g["coordinates"])],
@@ -343,15 +344,13 @@ mod tests {
 
     #[test]
     fn asks_to_avoid_closed_roads_near_the_trip() {
-        use crate::closures::{Closure, Impact};
-        let c =
-            |impact, coords: Json| Closure { key: "k".into(), impact, geometry: json!({"type": "LineString", "coordinates": coords}), ..Closure::default() };
-        let closures = vec![
-            c(Impact::Closed, json!([[-77.0, 38.9], [-76.9, 38.9], [-76.8, 38.9]])),
-            c(Impact::Lanes, json!([[-77.0, 38.95], [-76.9, 38.95]])),
-            c(Impact::Closed, json!([[-80.0, 40.0], [-80.1, 40.0]])),
+        let c = |closed, coords: Json| json!({"geometry": {"type": "LineString", "coordinates": coords}, "properties": {"road_closed": closed}});
+        let roads = [
+            c(true, json!([[-77.0, 38.9], [-76.9, 38.9], [-76.8, 38.9]])),
+            c(false, json!([[-77.0, 38.95], [-76.9, 38.95]])),
+            c(true, json!([[-80.0, 40.0], [-80.1, 40.0]])),
         ];
-        let a = avoid_closures(&closures, 1.0e9, (-77.05, 38.8), (-76.5, 39.0));
+        let a = avoid_closed(roads.iter(), (-77.05, 38.8), (-76.5, 39.0));
         assert_eq!(a.len(), 3, "the closed line near the trip (middle and ends): {a:?}");
         assert!(a.contains(&(-76.9, 38.9)));
         let r = request((-77.05, 38.8), (-76.5, 39.0), Mode::Car, &a);

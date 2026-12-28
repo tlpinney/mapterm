@@ -21,6 +21,11 @@ pub enum ToPlugin {
     /// The feature clicked (its id), or None once it's let go; and how many characters wide
     /// its panel is.
     Select(Option<String>, usize),
+    /// A spot clicked where there was no feature: an id for the panel about it, longitude,
+    /// latitude, and the panel's width.
+    Click(String, f64, f64, usize),
+    /// Another of its layers to show from now on.
+    Layer(String),
 }
 
 impl ToPlugin {
@@ -29,6 +34,8 @@ impl ToPlugin {
         let v = match self {
             ToPlugin::View((w, s, e, n), z) => json!({"type": "view", "west": w, "south": s, "east": e, "north": n, "zoom": z}),
             ToPlugin::Select(id, width) => json!({"type": "select", "id": id, "width": width}),
+            ToPlugin::Click(id, lon, lat, width) => json!({"type": "click", "id": id, "lon": lon, "lat": lat, "width": width}),
+            ToPlugin::Layer(layer) => json!({"type": "layer", "layer": layer}),
         };
         format!("{v}\n")
     }
@@ -182,7 +189,8 @@ pub fn installed(path: &std::ffi::OsStr) -> Vec<String> {
 }
 
 /// How a plugin's shaded areas (`areas` in its `--describe`) are drawn as images: each
-/// feature in its own `color`, `fill-opacity` and `stroke-opacity`, in the order they come.
+/// feature in its own `color`, `fill-opacity` and `stroke-opacity`, in the order they come;
+/// lines (roads) `line-width` pixels wide.
 pub fn area_shapes(features: &[Json]) -> Vec<crate::areas::Shape> {
     let alpha = |v: &Json, default: f64| (v.as_f64().unwrap_or(default).clamp(0.0, 1.0) * 255.0).round() as u8;
     features
@@ -193,8 +201,14 @@ pub fn area_shapes(features: &[Json]) -> Vec<crate::areas::Shape> {
                 Some(Color::Rgb(r, g, b)) => (r, g, b),
                 _ => (0x9a, 0xa5, 0xb1),
             };
-            let mut s = crate::areas::Shape::new(rgb, p["selected"] == true);
-            (s.fill, s.line) = (alpha(&p["fill-opacity"], 0.2), alpha(&p["stroke-opacity"], 0.9));
+            let selected = p["selected"] == true;
+            let mut s = if matches!(f["geometry"]["type"].as_str(), Some("LineString" | "MultiLineString")) {
+                crate::areas::Shape::lines(rgb, p["line-width"].as_f64().unwrap_or(2.5).clamp(1.0, 12.0) as f32, selected)
+            } else {
+                let mut s = crate::areas::Shape::new(rgb, selected);
+                (s.fill, s.line) = (alpha(&p["fill-opacity"], 0.2), alpha(&p["stroke-opacity"], 0.9));
+                s
+            };
             s.add(&f["geometry"]);
             s
         })
@@ -282,6 +296,9 @@ mod tests {
         ]);
         assert_eq!((s[0].rgb, s[0].fill, s[0].line, s[0].selected), ((0xff, 0x45, 0x3a), 0, 255, true));
         assert_eq!((s[1].fill, s[1].line, s[1].selected), (51, 230, false));
+        let road = json!({"type": "LineString", "coordinates": [[-78, 38], [-76, 38]]});
+        let r = area_shapes(&[json!({"geometry": road, "properties": {"line-width": 4}})]);
+        assert!(r[0].open && r[0].width == 4.0, "a road, not an area");
         let tiles = crate::areas::AreaTiles::default();
         tiles.set(s);
         assert!(tiles.draw(0, 0, 0, 256).is_some());
