@@ -35,7 +35,7 @@ https://github.com/user-attachments/assets/8bf59b7f-3156-4820-aeeb-2b138fc5bc2b
 - **Live layers:** aircraft from free ADS-B feeds, ships from AIS and weather balloons from
   SondeHub, gliding between reports with trails; satellites placed from their orbits;
   weather radar you can play back over the last two hours and US weather alerts;
-  earthquakes worldwide from USGS; US wildfires and their perimeters (NIFC); river and
+  US wildfires and their perimeters (NIFC); river and
   creek levels with flood stages (NOAA); FAA flight restrictions (TFRs, the DC SFRA,
   prohibited areas); county road closures and work zones (MD, VA, DE, NJ); power outages
   by county, town and ZIP code in Pennsylvania and Maryland;
@@ -157,8 +157,8 @@ out for a run:
   FlatGeobuf, Shapefiles, GeoParquet, and `i` inspect
 - [Imagery](docs/imagery.md): satellite and aerial layers, keys and limits
 - [Live layers](docs/live-layers.md): your location, weather radar (`--radar`) and alerts (`--alerts`), aircraft (`--adsb`), ships
-  (`--ais`), weather balloons (`--sondes`), satellites (`--sats`), earthquakes
-  (`--quakes`), wildfires (`--fires`), river levels (`--floods`), flight restrictions
+  (`--ais`), weather balloons (`--sondes`), satellites (`--sats`), data
+  plugins (`--plugin`), wildfires (`--fires`), river levels (`--floods`), flight restrictions
   (`--tfrs`), road closures (`--closures`), directions (`--route`), traffic speeds (`--traffic`), power outages
   (`--outages`)
 - [Use it in your own app](docs/library.md): the library API
@@ -184,7 +184,7 @@ More in [docs/library.md](docs/library.md) and on [docs.rs](https://docs.rs/mapt
 ## Disclaimer
 
 mapterm shows maps and live data from other people's services as they publish them:
-aircraft, ships, satellites, weather radar and alerts, power outages, earthquakes, wildfires,
+aircraft, ships, satellites, weather radar and alerts, power outages, wildfires,
 river levels, flight restrictions and road closures. That data can be late, incomplete or
 wrong, and a service can change or stop. mapterm is not for navigation, flight planning or
 emergencies; follow official sources and local authorities. While a live layer is on, the

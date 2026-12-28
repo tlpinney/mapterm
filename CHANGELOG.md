@@ -17,7 +17,9 @@ All notable changes to mapterm are listed here. The format follows
   `mapterm-NAME serve` once and they talk in JSON lines. mapterm says what area is in view
   and which feature is clicked; the plugin sends its layer when it changes, a legend, a
   status line and the panel for the feature clicked. Plugins can also say how they're
-  drawn, as MapLibre style layers (`style` in `--describe`). Those without `serve` work as
+  drawn, as MapLibre style layers (`style` in `--describe`), and over which basemap
+  (`basemap`). They're in `L` and `D` with the other layers. Earthquakes are one:
+  `--plugin quakes`. Those without `serve` work as
   before. `mapterm::plugin`.
 
 - Settings: your default options in `~/.config/mapterm/config` (or
@@ -286,13 +288,6 @@ All notable changes to mapterm are listed here. The format follows
   burns), with the perimeters of those still burning as areas. Click one for its size,
   containment, behavior, cause, dates and people assigned. Both layers every 5 minutes with
   their ETags. `mapterm::fires`.
-
-- Earthquakes: `--quakes [hour|day|week|month]` draws earthquakes worldwide from the USGS
-  real-time feeds (public domain, no key; all magnitudes for the past hour or day, M2.5+ for
-  the week, M4.5+ for the month), sized by magnitude and colored by age as on USGS's map,
-  with the larger ones' magnitudes. Click one for its magnitude, place, time, depth, felt
-  reports, PAGER alert, tsunami flag, status and USGS page. Asked for once a minute with
-  `If-Modified-Since`. `mapterm::quakes`.
 
 ## [0.6.0] - 2026-11-26
 

@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 const USAGE: &str = "mapterm -- a map in your terminal
 
-usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--quakes [PERIOD]] [--fires] [--floods] [--tfrs] [--closures] [--traffic] [--route FROM TO] [--radar] [--alerts] [--outages] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
+usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--plugin NAME[:LAYER]] [--fires] [--floods] [--tfrs] [--closures] [--traffic] [--route FROM TO] [--radar] [--alerts] [--outages] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
 
   SOURCE        .pmtiles file or URL, .mbtiles file, XYZ template with {z}/{x}/{y}, or
                 TileJSON URL, drawn with mapterm's terminal style (default: OpenFreeMap planet)
@@ -47,8 +47,10 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 a path), as in mapterm-plugins. mapterm asks it --describe for its title,
                 credit and refresh interval, then runs it each interval and draws the
                 GeoJSON it prints (LAYER, else its first) like --geojson, points named by
-                their `name` property. The plugin keeps its own cache. Repeatable; its
-                stderr goes to the log (MAPTERM_LOG)
+                their `name` property; one that answers `serve` stays running, and can
+                bring its own look, legend and panels. In L and D with the other layers.
+                The plugin keeps its own cache. Repeatable; its stderr goes to the log
+                (MAPTERM_LOG). Earthquakes: --plugin quakes
   --geojson     a data file or URL drawn as a layer over the map: GeoJSON, CSV with
                 lat/lon (or WKT) columns, GPX, KML, FlatGeobuf, a Shapefile (.shp, with
                 its .dbf, .prj and .cpg) or GeoParquet (repeatable; each gets its own color;
@@ -148,12 +150,6 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 or ZIP codes from zoom 9. Shaded by the share of customers out, or by
                 how many where that isn't given; click one for its numbers.
                 Asked for every 5 minutes; no key
-  --quakes [PERIOD]
-                earthquakes worldwide from USGS (no key): PERIOD is hour, day (the
-                default) or all magnitudes, week (M2.5+) or month (M4.5+). The symbol
-                grows with the magnitude; red the past hour, orange the past day, yellow
-                the past week. Click one for its magnitude, depth, time, felt reports,
-                PAGER alert and USGS page. Asked for once a minute
   --fires       US wildfires from NIFC's WFIGS service (no key): current incidents, ✹
                 colored by containment (◇ prescribed burns), and the perimeters of those
                 still burning; click one for its size, containment, cause and dates.
@@ -302,7 +298,7 @@ pickers, in the middle of the map, fzf-style (typing filters, matched letters li
       providers once their key is set): space picks it, enter picks it and closes
   L   what's over it, each on or off (enter or space): the live layers (○ not started yet:
       enter starts it, as its option would at launch: aircraft from adsb.lol, balloons,
-      alerts, quakes, fires, river levels, TFRs, closures, traffic), imagery
+      alerts, plugins, fires, river levels, TFRs, closures, traffic), imagery
       overlays (hillshade, Esri roads and places, NASA's daily picture), data layers,
       labels, the vector map over imagery, legends
   D   the data sources (live feeds and data files): how many features, when each last
@@ -409,8 +405,6 @@ struct Args {
     router: Option<String>,
     /// --fires: US wildfires from NIFC.
     fires: bool,
-    /// --quakes: earthquakes from USGS, for this period.
-    quakes: Option<mapterm::quakes::Period>,
     /// --outages: power outages (Pennsylvania, Maryland).
     outages: bool,
     /// --utc: show times in UTC rather than the computer's time zone.
@@ -490,7 +484,6 @@ fn args() -> Result<Args> {
         mapillary_key_cmd: None,
         alerts: false,
         outages: false,
-        quakes: None,
         fires: false,
         floods: false,
         tfrs: false,
@@ -718,11 +711,7 @@ fn args() -> Result<Args> {
                 a.route_mode = mapterm::route::Mode::parse(&m).with_context(|| format!("--route-mode {m}: car, bike or walk"))?;
             }
             "--router" => a.router = Some(it.next().context("--router URL")?),
-            "--quakes" | "--earthquakes" => {
-                // The period is optional: take the next argument only if it's one.
-                let p = it.next_if(|n| mapterm::quakes::Period::parse(n).is_some());
-                a.quakes = Some(p.as_deref().and_then(mapterm::quakes::Period::parse).unwrap_or_default());
-            }
+            "--quakes" | "--earthquakes" => bail!("earthquakes are a plugin now: --plugin quakes (or quakes:hour, week, month), from mapterm-plugins"),
             "--utc" => a.utc = true,
             "--sats" | "--satellites" => {
                 // The groups are optional: take the next argument only if it's a list of
@@ -871,7 +860,6 @@ fn live_sources(key: &str) -> &'static [&'static str] {
         "census" => &[CENSUS],
         "census-map" => &[CMAP, CMAP_TILES, CMAP_BG],
         "alerts" => &[ALERTS, ALERT_TILES],
-        "quakes" => &[QUAKES],
         "fires" => &[FIRES, FIRE_AREAS, FIRE_TILES],
         "gauges" => &[GAUGES],
         "outages" => &[OUTAGES, OUTAGE_TILES],
@@ -1368,7 +1356,6 @@ const STATION_LINK_TILES: &str = "balloon-link-tiles";
 const LAUNCH_SITES: &str = "balloon-launch-sites";
 /// Their color: violet, apart from the stations' green and the predicted path's blue.
 const STATION_LINK_RGB: (u8, u8, u8) = (0xc0, 0x84, 0xfc);
-const QUAKES: &str = "quakes";
 const FIRES: &str = "fires";
 const GAUGES: &str = "gauges";
 const CLOSURES: &str = "closures";
@@ -2899,63 +2886,6 @@ fn draw_fire(f: &mut ratatui::Frame, area: Rect, fi: &mapterm::fires::Fire, has_
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
-/// The --quakes panel for the selected earthquake.
-fn draw_quake(f: &mut ratatui::Frame, area: Rect, q: &mapterm::quakes::Quake) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let title = if q.kind.is_empty() || q.kind == "earthquake" { " earthquake ".to_string() } else { format!(" {} ", q.kind) };
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(title);
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (r, g, b) = mapterm::quakes::AGES[mapterm::quakes::age_band(q, unix_now())].2;
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let head = format!(" {} {}", mapterm::quakes::mag_text(q), if q.mag_type.is_empty() { String::new() } else { format!("({})", q.mag_type) });
-    let mut l = vec![Line::from(Span::styled(head, TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)))];
-    if !q.place.is_empty() {
-        l.push(Line::from(Span::raw(format!(" {}", q.place))));
-    }
-    l.push(Line::default());
-    let ago = (unix_now() - q.time).max(0.0);
-    let ago = if ago < 3600.0 {
-        format!("{:.0} min ago", ago / 60.0)
-    } else if ago < 86400.0 {
-        format!("{:.1} h ago", ago / 3600.0)
-    } else {
-        format!("{:.1} days ago", ago / 86400.0)
-    };
-    l.push(Line::from(vec![key("when"), Span::raw(format!("{} · {ago}", day_hhmm(q.time)))]));
-    l.push(Line::from(vec![key("depth"), Span::raw(format!("{:.1} km", q.depth))]));
-    l.push(Line::from(vec![key("where"), Span::raw(format!("{:.3}, {:.3}", q.lat, q.lon))]));
-    if let Some(n) = q.felt.filter(|n| *n > 0) {
-        l.push(Line::from(vec![key("felt"), Span::raw(format!("{} reports", thousands(n as usize)))]));
-    }
-    if let Some(a) = &q.alert {
-        let c = match a.as_str() {
-            "red" => Color::Red,
-            "orange" => Color::Rgb(0xff, 0x9f, 0x0a),
-            "yellow" => Color::Yellow,
-            _ => Color::Green,
-        };
-        l.push(Line::from(vec![key("PAGER"), Span::styled(format!("{a} alert"), TStyle::new().fg(c))]));
-    }
-    if q.tsunami {
-        l.push(Line::from(vec![key("tsunami"), Span::raw("flagged by USGS (large, in an oceanic region; not a warning)")]));
-    }
-    if !q.status.is_empty() {
-        l.push(Line::from(vec![key("status"), Span::styled(q.status.clone(), dim)]));
-    }
-    if !q.url.is_empty() {
-        l.push(Line::default());
-        l.push(Line::from(Span::styled(format!(" {}", q.url), dim)));
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(" From USGS; tsunami warnings come from the Tsunami Warning Centers.", dim)));
-    l.push(Line::from(Span::styled(" esc close", dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
 /// What the --outages task sends.
 enum OutageMsg {
     /// A feed's level's outlines, by key.
@@ -3478,15 +3408,16 @@ fn apply_toggles(map: &mut Map, base: &std::collections::HashMap<String, bool>, 
     for id in ids {
         // Live aircraft stay up whatever the overlay shows: imagery with only the planes on
         // it is the clearest view of them.
-        // So do the other live layers: closures, gauges, fires, quakes.
+        // So do the other live layers: closures, gauges, fires, plugins'.
         let live = id == CLOSURE_TILES
             || id == ROUTE_TILES
             || id == ROUTE
             || id == format!("{ROUTE}-line")
-            || [CLOSURES, GAUGES, FIRES, QUAKES, TRAFFIC].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
+            || [CLOSURES, GAUGES, FIRES, TRAFFIC].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
             || [STATIONS, STATION_LINKS, NASA, NASA_TRACKS, LAUNCH_SITES, TOWERS].contains(&id.as_str())
             || id.starts_with(MLY)
-            || id.starts_with(STATION_AREAS);
+            || id.starts_with(STATION_AREAS)
+            || (id.starts_with("plugin-") && id.contains("-style-"));
         if live || id == AIRCRAFT || id == TRAILS || id == SHIPS || id == SATS || id == ALERT_TILES || id == BALLOONS || ALERT_LAYERS.contains(&id.as_str()) {
             continue;
         }
@@ -3525,7 +3456,6 @@ const STARTABLE: &[(&str, &str)] = &[
     ("census", "--census"),
     ("census-map", "--census-map"),
     ("alerts", "--alerts"),
-    ("quakes", "--quakes"),
     ("fires", "--fires"),
     ("gauges", "--floods"),
     ("tfrs", "--tfrs"),
@@ -3622,7 +3552,7 @@ fn under(map: &Map, sources: &[&str]) -> Option<String> {
 /// What moves (and is drawn over everything else live).
 const MOVING: &[&str] = &[SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
 /// What's drawn over the area layers (outages, restrictions, fire areas, alerts).
-const OVER_AREAS: &[&str] = &[CLOSURES, CLOSURE_TILES, ROUTE, ROUTE_TILES, TRAFFIC, GAUGES, FIRES, QUAKES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
+const OVER_AREAS: &[&str] = &[CLOSURES, CLOSURE_TILES, ROUTE, ROUTE_TILES, TRAFFIC, GAUGES, FIRES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
 
 /// An empty GeoJSON source.
 fn empty_source() -> Result<MapSource> {
@@ -3909,31 +3839,6 @@ fn spawn_fires(ftx: mpsc::UnboundedSender<FireMsg>) {
                 return;
             }
             tokio::time::sleep(Duration::from_secs(if failed { 600 } else { 300 })).await;
-        }
-    });
-}
-
-/// --quakes: the USGS feed for `period` once a minute (with If-Modified-Since).
-fn spawn_quakes(qtx: mpsc::UnboundedSender<Result<Vec<mapterm::quakes::Quake>>>, period: mapterm::quakes::Period) {
-    tokio::spawn(async move {
-        let mut since: Option<String> = None;
-        loop {
-            let r = mapterm::quakes::fetch(period, since.as_deref()).await;
-            let wait = if r.is_ok() { 60 } else { 300 };
-            let send = match r {
-                Ok(Some((q, modified))) => {
-                    since = modified;
-                    Some(Ok(q))
-                }
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            };
-            if let Some(m) = send
-                && qtx.send(m).is_err()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(wait)).await;
         }
     });
 }
@@ -4748,6 +4653,8 @@ struct PluginInfo {
     serve: bool,
     /// How the shown layer is drawn (MapLibre style layers); empty: as any data.
     style: Vec<serde_json::Value>,
+    /// The basemap it's best over: `aviation`, `weather` or `roads`.
+    basemap: Option<String>,
 }
 
 impl PluginInfo {
@@ -4773,9 +4680,24 @@ impl PluginInfo {
             attribution: v["attribution"].as_str().unwrap_or("").to_string(),
             refresh_secs: v["refresh_secs"].as_u64().unwrap_or(300),
             serve: v["serve"] == true,
+            basemap: v["basemap"].as_str().filter(|b| ["aviation", "weather", "roads"].contains(b)).map(str::to_string),
             style: shown.and_then(|l| l["style"].as_array()).cloned().unwrap_or_default(),
         })
     }
+}
+
+/// The basemap the first of `plugins` with one asks for (`basemap` in its --describe:
+/// `aviation`, `weather` or `roads`). Asked before the map is made, so not for long.
+async fn plugin_basemap(plugins: &[String]) -> Option<String> {
+    for spec in plugins {
+        let (name, layer) = spec.split_once(':').map_or((spec.as_str(), None), |(n, l)| (n, Some(l)));
+        let Ok(prog) = plugin_program(name) else { continue };
+        let asked = tokio::time::timeout(Duration::from_secs(2), run_plugin(&prog, &["--describe"], 0)).await;
+        if let Some(b) = asked.ok().and_then(Result::ok).and_then(|b| PluginInfo::parse(&b, layer).ok()).and_then(|i| i.basemap) {
+            return Some(b);
+        }
+    }
+    None
 }
 
 /// The program for plugin `name`: `mapterm-NAME` on the PATH, or `name` itself when it's a
@@ -4792,13 +4714,11 @@ fn plugin_program(name: &str) -> Result<String> {
 
 /// Run plugin program `prog` with `args` and return what it prints (its stderr to the log).
 async fn run_plugin(prog: &str, args: &[&str], i: usize) -> Result<Vec<u8>> {
-    let out = tokio::process::Command::new(prog)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("running {prog}"))?;
+    let out =
+        tokio::process::Command::new(prog).args(args).stdin(std::process::Stdio::null()).kill_on_drop(true).output().await.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow::anyhow!("{prog} isn't installed (not on the PATH)"),
+            _ => anyhow::Error::new(e).context(format!("running {prog}")),
+        })?;
     for l in String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.trim().is_empty()) {
         dlog(|| format!("plugin {}: {l}", i + 1));
     }
@@ -5054,7 +4974,6 @@ async fn main() -> Result<()> {
         || a.radar
         || a.alerts
         || a.outages
-        || a.quakes.is_some()
         || a.fires
         || a.floods
         || a.tfrs
@@ -5148,17 +5067,20 @@ async fn main() -> Result<()> {
         (None, None) => (0.0, 20.0, a.zoom.unwrap_or(2.0)),
     };
     let cam = Camera::new(lon, lat, z);
+    // The basemap a plugin is best over, where nothing else says.
+    let asked = if a.style.is_none() && a.source.is_none() && !a.light { plugin_basemap(&a.plugins).await } else { None };
+    let suits = |b: &str| asked.as_deref() == Some(b);
     // The built-in style's schema and theme, for `t`.
     let mut theme: Option<(Schema, bool)> = None;
     if let Some(src) = src {
         let schema = detect_schema(&src, &cam).await;
         // Watching weather over the default basemap: the weather style; aircraft, ships or
         // satellites alone, the aviation style; unless --light.
-        if (a.radar || a.alerts || a.outages || a.fires || a.floods) && a.source.is_none() && !a.light {
+        if (a.radar || a.alerts || a.outages || a.fires || a.floods || suits("weather")) && a.source.is_none() && !a.light {
             map = Map::weather(src, schema)?;
-        } else if a.closures && a.source.is_none() && !a.light {
+        } else if (a.closures || suits("roads")) && a.source.is_none() && !a.light {
             map = Map::roads(src, schema)?;
-        } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.quakes.is_some() || a.tfrs) && a.source.is_none() && !a.light {
+        } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.tfrs || suits("aviation")) && a.source.is_none() && !a.light {
             map = Map::aviation(src, schema)?;
         } else {
             map = Map::terminal(src, schema, !a.light)?;
@@ -5176,11 +5098,11 @@ async fn main() -> Result<()> {
     let builtin_source = a.source.clone().unwrap_or_else(|| OPENFREEMAP.to_string());
     let mut styles: Vec<String> = a.style.iter().cloned().collect();
     let default_dark = a.style.is_none() && a.source.is_none() && !a.light;
-    if (a.radar || a.alerts || a.outages || a.fires || a.floods) && default_dark {
+    if (a.radar || a.alerts || a.outages || a.fires || a.floods || suits("weather")) && default_dark {
         styles.push(WEATHER.to_string());
-    } else if a.closures && default_dark {
+    } else if (a.closures || suits("roads")) && default_dark {
         styles.push(ROADS.to_string());
-    } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.quakes.is_some() || a.tfrs) && default_dark {
+    } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.tfrs || suits("aviation")) && default_dark {
         styles.push(AVIATION.to_string());
     }
     for s in [BUILTIN, AVIATION, WEATHER, ROADS].into_iter().chain(stylejson::OPENFREEMAP_STYLES) {
@@ -5419,11 +5341,6 @@ async fn main() -> Result<()> {
         let above = map.layer_ids().into_iter().find(|id| *id == TRAILS || *id == AIRCRAFT).map(str::to_string);
         add_balloons(&mut map, &link_tiles, above.as_deref())?;
     }
-    // Earthquakes (--quakes): under everything that moves.
-    if a.quakes.is_some() {
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        add_points(&mut map, QUAKES, mapterm::quakes::CREDIT, mapterm::quakes::layer(QUAKES, QUAKES), above.as_deref())?;
-    }
     // Traffic speeds (--traffic): over the closures and the route, under what moves.
     let add_traffic = |map: &mut Map| -> Result<()> {
         let empty = serde_json::json!({"type": "FeatureCollection", "features": []});
@@ -5461,12 +5378,12 @@ async fn main() -> Result<()> {
     if a.traffic {
         add_traffic(&mut map)?;
     }
-    // River gauges (--floods), with the quakes.
+    // River gauges (--floods).
     if a.floods {
         let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
         add_points(&mut map, GAUGES, mapterm::floods::CREDIT, mapterm::floods::layer(GAUGES, GAUGES), above.as_deref())?;
     }
-    // Wildfire incidents (--fires), with the quakes.
+    // Wildfire incidents (--fires).
     if a.fires {
         let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
         add_points(&mut map, FIRES, mapterm::fires::CREDIT, mapterm::fires::layer(FIRES, FIRES), above.as_deref())?;
@@ -6053,6 +5970,7 @@ async fn main() -> Result<()> {
     let mut plugin_send: Vec<mpsc::UnboundedSender<ToPlugin>> = Vec::new();
     let mut plugin_legends: Vec<Option<mapterm::legend::Legend>> = Vec::new();
     let mut plugin_status: Vec<Option<mapterm::plugin::TextLine>> = Vec::new();
+    let mut plugin_health: Vec<mapterm::sources::Status> = Vec::new();
     let mut plugin_view: Option<ToPlugin> = None;
     let mut plugin_view_told: Option<ToPlugin> = None;
     let mut plugin_view_since = Instant::now();
@@ -6102,6 +6020,7 @@ async fn main() -> Result<()> {
         plugin_send.push(sendtx);
         plugin_legends.push(None);
         plugin_status.push(None);
+        plugin_health.push(mapterm::sources::Status::default());
         spawn_plugin(i, name, layer, plugtx.clone(), sendrx);
     }
     // --census: the key (optional: without it, the place and outline only), the place
@@ -6196,9 +6115,6 @@ async fn main() -> Result<()> {
     let mut sonde_state = String::new();
     let mut balloons_drawn = Instant::now();
     let mut selected_balloon: Option<String> = None;
-    // --quakes: the USGS feed once a minute (with If-Modified-Since).
-    let mut quakes: Vec<mapterm::quakes::Quake> = Vec::new();
-    let mut selected_quake: Option<String> = None;
     // --closures: every feed every 5 minutes; drawn again when one arrives, another is
     // selected, or a minute on (planned closures start).
     let mut closures: std::collections::HashMap<usize, Vec<mapterm::closures::Closure>> = std::collections::HashMap::new();
@@ -6244,13 +6160,6 @@ async fn main() -> Result<()> {
     if a.fires {
         spawn_fires(ftx.clone());
     }
-    let mut quakes_new = false;
-    let mut quakes_drawn = Instant::now();
-    let mut quakes_shown_selected: Option<String> = None;
-    let (qtx, mut qrx) = mpsc::unbounded_channel::<Result<Vec<mapterm::quakes::Quake>>>();
-    if let Some(period) = a.quakes {
-        spawn_quakes(qtx.clone(), period);
-    }
     // `g`: the location helper runs on a blocking task; its answer flies the map there.
     let (ltx, mut lrx) = mpsc::unbounded_channel::<Result<mapterm::locate::Fix>>();
     let mut locating = false;
@@ -6275,7 +6184,6 @@ async fn main() -> Result<()> {
             "sky" => sky.is_some(),
             "scenes" => scenes.is_some(),
             "alerts" => a.alerts,
-            "quakes" => a.quakes.is_some(),
             "fires" => a.fires,
             "gauges" => a.floods,
             "outages" => a.outages,
@@ -6756,7 +6664,6 @@ async fn main() -> Result<()> {
                 let sat = sats.iter().find(|s| Some(s.norad) == selected_sat).and_then(|s| Some((s, s.at(unix_now())?)));
                 let alert = selected_alert.as_ref().and_then(|id| alerts.iter().find(|a| &a.id == id));
                 let outage = selected_outage.as_deref().and_then(|k| outages.find(k));
-                let quake = selected_quake.as_deref().and_then(|id| quakes.iter().find(|q| q.id == id));
                 let fire = selected_fire.as_deref().and_then(|id| fires.iter().find(|f| f.id == id));
                 let show_route = (route_panel && !routes.is_empty()).then_some(routes.as_slice());
                 let closure = selected_closure.as_deref().and_then(|k| closures.values().flatten().find(|c| c.key == k));
@@ -6764,7 +6671,7 @@ async fn main() -> Result<()> {
                 let gauge = selected_gauge.as_deref().and_then(|id| gauges.iter().find(|g| g.lid == id));
                 let site = selected_site.as_deref().and_then(|id| launch_sites.iter().find(|s| s.id == id));
                 let panel_w =
-                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || quake.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
+                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || outage.is_some() || fire.is_some() || gauge.is_some() || tfr.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
                         // Walking, the photo takes more of the screen.
                         if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
@@ -6808,13 +6715,10 @@ async fn main() -> Result<()> {
                     if a.fires && !fires.is_empty() && !live_off.contains_key("fires") {
                         legends.push(mapterm::fires::legend(&fires));
                     }
-                    if a.quakes.is_some() && !quakes.is_empty() && !live_off.contains_key("quakes") {
-                        legends.push(mapterm::quakes::legend(&quakes, unix_now()));
-                    }
                     if a.traffic && !sensors.is_empty() && !live_off.contains_key("traffic") {
                         legends.push(mapterm::traffic::legend(&sensors));
                     }
-                    legends.extend(plugin_legends.iter().flatten().cloned());
+                    legends.extend(plugin_legends.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).filter_map(|(_, l)| l.clone()));
                     let mut room = m;
                     for l in &legends {
                         let r = l.rect(room, mapterm::legend::Corner::BottomLeft);
@@ -6900,10 +6804,6 @@ async fn main() -> Result<()> {
                     }
                     _ if let Some(fi) = fire => {
                         draw_fire(f, panel, fi, fire_perimeters.contains_key(&fi.id));
-                        Vec::new()
-                    }
-                    _ if let Some(q) = quake => {
-                        draw_quake(f, panel, q);
                         Vec::new()
                     }
                     _ if let Some(al) = alert => {
@@ -7121,17 +7021,8 @@ async fn main() -> Result<()> {
                     let text = if fires.is_empty() { "✹ … ".to_string() } else { format!("✹ {wild} wildfires · {} perimeters ", fire_perimeters.len()) };
                     spans.push(Span::styled(text, st));
                 }
-                for t in plugin_status.iter().flatten() {
+                for t in plugin_status.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).filter_map(|(_, t)| t.as_ref()) {
                     spans.push(Span::styled(format!("{} ", t.text), text_style(t)));
-                }
-                if let Some(period) = a.quakes.filter(|_| !live_off.contains_key("quakes")) {
-                    let st = TStyle::new().fg(Color::Rgb(0xff, 0x9f, 0x0a));
-                    let biggest = quakes.iter().filter(|q| q.mag.is_some()).max_by(|a, b| a.mag.unwrap_or(0.0).total_cmp(&b.mag.unwrap_or(0.0)));
-                    let text = match biggest {
-                        Some(q) => format!("◉ {} quakes ({}) · {} ", quakes.len(), period.label(), mapterm::quakes::mag_text(q)),
-                        None => format!("◉ … ({}) ", period.label()),
-                    };
-                    spans.push(Span::styled(text, st));
                 }
                 if a.outages && !live_off.contains_key("outages") {
                     let st = TStyle::new().fg(Color::Rgb(0xff, 0xb4, 0x46));
@@ -7231,7 +7122,11 @@ async fn main() -> Result<()> {
                                 ("☑", None)
                             }
                         };
-                        let data_on = |i: usize| legend.get(i).is_none_or(|(id, _)| !data_off.contains_key(id));
+                        // The data layers, then the plugins.
+                        let data_on = |i: usize| match i.checked_sub(legend.len()) {
+                            Some(p) => !data_off.contains_key(&format!("plugin-{p}")),
+                            None => !data_off.contains_key(&legend[i].0),
+                        };
                         let now = unix_now();
                         let source = |row: mapterm::basemaps::Row| -> Option<(String, String)> {
                             use mapterm::basemaps::Row;
@@ -7254,6 +7149,14 @@ async fn main() -> Result<()> {
                                         format!("{off}{n}{}", st.describe(now)),
                                         format!("{} {} · {}{behind} · {}", d.time.mark(), d.time.label(), d.origin, d.credit),
                                     ))
+                                }
+                                Row::Data(i) if i >= legend.len() => {
+                                    let p = i - legend.len();
+                                    let h = plugin_health.get(p)?;
+                                    let off = if data_on(i) { "" } else { "off · " };
+                                    let n = h.features.map(|n| format!("{} · ", thousands(n))).unwrap_or_default();
+                                    let credit = map.source(&format!("plugin-{p}")).and_then(MapSource::attribution).map(|c| format!(" · {c}")).unwrap_or_default();
+                                    Some((format!("{off}{n}{}", h.describe(now)), format!("· plugin · {}{credit}", short_path(&plugin_progs[p], 56))))
                                 }
                                 Row::Data(i) => {
                                     let (id, _) = legend.get(i)?;
@@ -7821,12 +7724,6 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            // Quakes: again when the feed changes, another is selected, or a minute on (their
-            // colors go by age).
-            if a.quakes.is_some() && (quakes_new || selected_quake != quakes_shown_selected || quakes_drawn.elapsed() >= Duration::from_secs(60)) {
-                map.set_data(QUAKES, &mapterm::quakes::points(&quakes, unix_now(), selected_quake.as_deref()))?;
-                (quakes_new, quakes_drawn, quakes_shown_selected) = (false, Instant::now(), selected_quake.clone());
-            }
             // Traffic: drawn when new readings come; each route's time with them again.
             if sensors_new || route_new {
                 if sensors_new {
@@ -8223,6 +8120,25 @@ async fn main() -> Result<()> {
                         }
                     }
                     Row::Legends => show_legend = !show_legend,
+                    Row::Data(i) if i >= legend.len() => {
+                        let p = i - legend.len();
+                        let id = format!("plugin-{p}");
+                        match data_off.remove(&id) {
+                            Some(saved) => {
+                                if let Err(e) = show_live(&mut map, saved) {
+                                    note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[p])));
+                                }
+                            }
+                            None => {
+                                let saved = hide_sources(&mut map, &[id.as_str(), &format!("{id}-tiles")]);
+                                data_off.insert(id, saved);
+                                // Nothing hidden stays chosen.
+                                if plugin_picked.as_ref().is_some_and(|x| x.0 == p) {
+                                    (plugin_picked, selected_plugin) = (None, None);
+                                }
+                            }
+                        }
+                    }
                     Row::Data(i) => {
                         if let Some((id, _)) = legend.get(i) {
                             match data_off.remove(id) {
@@ -8312,13 +8228,6 @@ async fn main() -> Result<()> {
                                     if let Some(rx) = nzreq_rx.take() {
                                         spawn_alerts(natx.clone(), rx, nztx.clone());
                                     }
-                                }
-                                "quakes" => {
-                                    let period = mapterm::quakes::Period::default();
-                                    a.quakes = Some(period);
-                                    let before = under(&map, MOVING);
-                                    add_points(&mut map, QUAKES, mapterm::quakes::CREDIT, mapterm::quakes::layer(QUAKES, QUAKES), before.as_deref())?;
-                                    spawn_quakes(qtx.clone(), period);
                                 }
                                 "fires" => {
                                     a.fires = true;
@@ -8460,7 +8369,6 @@ async fn main() -> Result<()> {
                                     "satellites" => selected_sat = None,
                                     "balloons" => selected_balloon = None,
                                     "alerts" => selected_alert = None,
-                                    "quakes" => selected_quake = None,
                                     "fires" => selected_fire = None,
                                     "gauges" => selected_gauge = None,
                                     "outages" => selected_outage = None,
@@ -8765,24 +8673,6 @@ async fn main() -> Result<()> {
                     }
                     fires_new = true;
                 }
-                Some(r) = qrx.recv() => {
-                    match r {
-                        Ok(q) => {
-                            status.entry("quakes").or_default().ok(unix_now(), Some(q.len()));
-                            dlog(|| format!("quakes: {}", q.len()));
-                            quakes = q;
-                            quakes_new = true;
-                            if selected_quake.as_ref().is_some_and(|id| !quakes.iter().any(|q| &q.id == id)) {
-                                selected_quake = None;
-                            }
-                        }
-                        Err(e) => {
-                            status.entry("quakes").or_default().fail(unix_now(), format!("{e:#}"));
-                            dlog(|| format!("quakes: {e:#}"));
-                            note = Some((Instant::now(), format!("quakes: {e:#}")));
-                        }
-                    }
-                }
                 Some(m) = outrx.recv() => {
                     match m {
                         OutageMsg::Outlines(f, level, o) => outages.set_outlines(f, level, o),
@@ -8997,6 +8887,11 @@ async fn main() -> Result<()> {
                                         if let Err(e) = map.add_layers(layers, before.as_deref()) {
                                             note = Some((Instant::now(), format!("{}: style: {e:#}", info.title)));
                                         }
+                                        // Turned off before it said how it looks: these stay off.
+                                        if data_off.contains_key(&id) {
+                                            let saved = hide_sources(&mut map, &[id.as_str()]);
+                                            data_off.insert(id.clone(), saved);
+                                        }
                                     }
                                     Err(e) => note = Some((Instant::now(), format!("{}: style: {e:#}", info.title))),
                                 }
@@ -9017,6 +8912,7 @@ async fn main() -> Result<()> {
                             }
                         }
                         PluginEvent::Data(i, doc) => {
+                            plugin_health[i].ok(unix_now(), doc["features"].as_array().map(Vec::len));
                             if let Some(d) = plugin_docs.get_mut(i) {
                                 *d = Some(doc);
                             }
@@ -9034,6 +8930,7 @@ async fn main() -> Result<()> {
                         }
                         PluginEvent::Said(i, said) => match said {
                             FromPlugin::Data(doc) => {
+                                plugin_health[i].ok(unix_now(), doc["features"].as_array().map(Vec::len));
                                 plugin_docs[i] = Some(doc);
                                 if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors) {
                                     note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i])));
@@ -9043,11 +8940,15 @@ async fn main() -> Result<()> {
                             FromPlugin::Status(t) => plugin_status[i] = Some(t),
                             FromPlugin::Panel(p) => plugin_panel = Some((i, p)),
                             FromPlugin::Error(e) => {
+                                plugin_health[i].fail(unix_now(), e.clone());
                                 dlog(|| format!("plugin {}: {e}", i + 1));
                                 note = Some((Instant::now(), format!("{}: {e}", plugin_titles[i])));
                             }
                         },
-                        PluginEvent::Failed(i, e) => note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str)))),
+                        PluginEvent::Failed(i, e) => {
+                            plugin_health[i].fail(unix_now(), format!("{e:#}"));
+                            note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles.get(i).map_or("plugin", String::as_str))));
+                        }
                     }
                 }
                 Some((lon, lat, r)) = scenerx.recv() => {
@@ -9865,13 +9766,13 @@ async fn main() -> Result<()> {
                                     // D: the data sources, how each is doing.
                                     KeyCode::Char('D') => {
                                         finder = None;
-                                        let data: Vec<String> = legend.iter().map(|(id, _)| id.clone()).collect();
+                                        let data: Vec<String> = legend.iter().map(|(id, _)| id).chain(&plugin_titles).cloned().collect();
                                         switcher = Some(mapterm::basemaps::Switcher::sources(&live_running, data));
                                     }
                                     // L: what's over the base map, on and off.
                                     KeyCode::Char('L') => {
                                         finder = None;
-                                        let data: Vec<String> = legend.iter().map(|(id, _)| id.clone()).collect();
+                                        let data: Vec<String> = legend.iter().map(|(id, _)| id).chain(&plugin_titles).cloned().collect();
                                         // The live layers running, and those that can be started.
                                         let listed: Vec<usize> = (0..mapterm::basemaps::LIVE.len())
                                             .filter(|i| live_running.contains(i) || STARTABLE.iter().any(|(k, _)| *k == mapterm::basemaps::LIVE[*i].key))
@@ -9928,7 +9829,7 @@ async fn main() -> Result<()> {
                                         photo_at = if k.code == KeyCode::Tab { (photo_at + 1) % n } else { (photo_at + n - 1) % n };
                                         fetch_image(photos[photo_at].clone(), imgtx.clone());
                                     }
-                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_outage.is_none() && selected_quake.is_none() && selected_fire.is_none() && selected_gauge.is_none() && selected_tfr.is_none() && selected_closure.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
+                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_outage.is_none() && selected_fire.is_none() && selected_gauge.is_none() && selected_tfr.is_none() && selected_closure.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
                                         route_panel = false;
                                     }
                                     KeyCode::Char('g') if !locating => {
@@ -9939,12 +9840,11 @@ async fn main() -> Result<()> {
                                             let _ = tx.send(mapterm::locate::locate(cmd.as_deref()));
                                         });
                                     }
-                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_outage.is_some() || selected_quake.is_some() || selected_fire.is_some() || selected_gauge.is_some() || selected_tfr.is_some() || selected_closure.is_some() || selected_balloon.is_some()) && !inspect => {
+                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_outage.is_some() || selected_fire.is_some() || selected_gauge.is_some() || selected_tfr.is_some() || selected_closure.is_some() || selected_balloon.is_some()) && !inspect => {
                                         selected_gauge = None;
                                         selected_tfr = None;
                                         selected_closure = None;
                                         selected_fire = None;
-                                        selected_quake = None;
                                         selected_alert = None;
                                         selected_outage = None;
                                         selected_balloon = None;
@@ -10501,7 +10401,7 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.quakes.is_some() || a.fires || a.floods || a.tfrs || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
+                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.outages || a.sondes || a.fires || a.floods || a.tfrs || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
                                         // A click on (or next to) an aircraft, else a balloon, else a
                                         // ship, selects it.
                                         let vp = Viewport::new(&last_cam, map_area);
@@ -10543,8 +10443,8 @@ async fn main() -> Result<()> {
                                             selected_alert = None;
                                         } else if let Some(id) = mapterm::floods::nearest(&gauges, &vp, dot, 4.0).filter(|_| !off("gauges")) {
                                             selected_gauge = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake, selected_fire) =
-                                                (None, None, None, None, None, None, None, None);
+                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_fire) =
+                                                (None, None, None, None, None, None, None);
                                             follow = false;
                                         } else if let Some(id) = mapterm::fires::nearest(&fires, &vp, dot, 4.0)
                                             .or_else(|| {
@@ -10558,13 +10458,8 @@ async fn main() -> Result<()> {
                                         {
                                             selected_fire = Some(id);
                                             selected_gauge = None;
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake) =
-                                                (None, None, None, None, None, None, None);
-                                            follow = false;
-                                        } else if let Some(id) = mapterm::quakes::nearest(&quakes, unix_now(), &vp, dot, 4.0).filter(|_| !off("quakes")) {
-                                            selected_fire = None;
-                                            selected_quake = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage) = (None, None, None, None, None, None);
+                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage) =
+                                                (None, None, None, None, None, None);
                                             follow = false;
                                         } else if let Some(id) = (a.sondes && !off("balloons"))
                                             .then(|| mapterm::upperair::nearest(&launch_sites, &vp, dot, 4.0).map(|s| s.id.clone()))
@@ -10572,20 +10467,19 @@ async fn main() -> Result<()> {
                                         {
                                             // A weather balloon launch site.
                                             selected_site = Some(id);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake, selected_fire) =
-                                                (None, None, None, None, None, None, None, None);
+                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_fire) =
+                                                (None, None, None, None, None, None, None);
                                             follow = false;
                                         } else if let Some(k) = (a.closures && !off("closures"))
                                             .then(|| map.query_features(&last_cam, map_area, dot))
                                             .and_then(|hits| hits.iter().filter(|p| p.source.as_deref() == Some(CLOSURES)).find_map(|p| p.prop("key").and_then(|v| v.as_str()).map(str::to_string)))
                                         {
                                             selected_closure = Some(k);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_quake, selected_fire, selected_tfr) =
-                                                (None, None, None, None, None, None, None, None, None);
+                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert, selected_outage, selected_fire, selected_tfr) =
+                                                (None, None, None, None, None, None, None, None);
                                             follow = false;
                                         } else if a.alerts || a.outages || a.tfrs {
                                             selected_closure = None;
-                                            selected_quake = None;
                                             selected_fire = None;
                                             let hits = map.query_features(&last_cam, map_area, dot);
                                             // A flight restriction under the click (TFRs over standing airspace;
@@ -10642,14 +10536,20 @@ async fn main() -> Result<()> {
                                             || selected_balloon.is_some()
                                             || selected_alert.is_some()
                                             || selected_outage.is_some()
-                                            || selected_quake.is_some()
+
                                             || selected_fire.is_some()
                                             || selected_gauge.is_some()
                                             || selected_tfr.is_some()
                                             || selected_closure.is_some()
                                             || selected_site.is_some();
                                         // A plugin's feature drawn there (a balloon flight's path or end).
-                                        let hit = if picked { None } else { plugin_near(&plugin_docs, &plugin_show, &plugin_variant, &plugin_titles, &vp, dot, 6.0) };
+                                        // Those turned off in L don't catch clicks.
+                                        let shown: Vec<Show> = plugin_show
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(p, s)| if data_off.contains_key(&format!("plugin-{p}")) { Show::None } else { s.clone() })
+                                            .collect();
+                                        let hit = if picked { None } else { plugin_near(&plugin_docs, &shown, &plugin_variant, &plugin_titles, &vp, dot, 6.0) };
                                         (plugin_picked, selected_plugin) = match hit {
                                             Some((i, h)) => (Some((i, feature_id(&h.1))), Some(h)),
                                             None => (None, None),

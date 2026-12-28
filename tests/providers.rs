@@ -26,19 +26,6 @@ fn now() -> f64 {
 
 #[test]
 #[ignore = "nightly provider check"]
-fn usgs_earthquakes() {
-    block_on(async {
-        let (q, modified) = mapterm::quakes::fetch(mapterm::quakes::Period::Week, None).await.expect("USGS feed").expect("an answer");
-        assert!(q.len() > 20, "only {} quakes M2.5+ in a week", q.len());
-        assert!(q.iter().filter(|q| q.mag.is_some()).count() * 10 >= q.len() * 9, "magnitudes missing");
-        assert!(q.iter().all(|q| q.time > now() - 8.0 * 86400.0 && q.time <= now() + 60.0), "times off");
-        assert!(q.iter().any(|q| q.url.starts_with("https://earthquake.usgs.gov/")), "no USGS event pages");
-        assert!(modified.is_some(), "no Last-Modified: If-Modified-Since won't work");
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
 fn nifc_wildfires() {
     block_on(async {
         let (f, _) = mapterm::fires::incidents(None).await.expect("NIFC incidents").expect("an answer");

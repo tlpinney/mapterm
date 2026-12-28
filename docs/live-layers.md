@@ -1,7 +1,7 @@
 # Live layers
 
 Things that move or change while the map is open: where you are, aircraft, ships and
-satellites, weather, outages, earthquakes, fires, river levels, flight restrictions and
+satellites, weather, outages, fires, river levels, flight restrictions and
 road closures.
 
 > **Disclaimer.** mapterm shows other people's data as they publish it, and that data can be
@@ -524,27 +524,17 @@ discovered and last updated, the people assigned, and whether its perimeter is m
 evacuations, follow local officials. NIFC caches the layers for 5 minutes, and mapterm asks
 every 5 minutes with each layer's ETag. With `--fires` the map switches to `mapterm-weather`.
 
-## Earthquakes
+## Plugins
 
 ```
-mapterm --quakes --at 20,-150 -z 2          # the past day, worldwide
-mapterm --quakes week                       # the past week, M2.5 and up
+mapterm --plugin quakes --at 20,-150 -z 2   # earthquakes, the past day
+mapterm --plugin quakes:week                # another of its layers
 ```
 
-Earthquakes from the USGS real-time feeds (public domain, no key): `hour` or `day` (the
-default) has every magnitude, `week` M2.5 and up, `month` M4.5 and up. As on USGS's own map,
-the symbol grows with the magnitude (· under 2.5, • from 2.5, ● from 4.5, ⬤ from 6) and the
-color goes by age: red the past hour, orange the past day, yellow the past week. Quakes from
-M4.5 show their magnitude. The status line has how many and the largest (◉ 254 quakes (past
-day) · M5.7), and the legend counts them by age.
-
-Click one for its magnitude and type, where, when, depth, "Did You Feel It?" reports, USGS's
-PAGER alert level, the tsunami flag (a large quake in an oceanic region, not a warning),
-whether it's reviewed or automatic, and its USGS event page. The feeds also list quarry
-blasts and ice quakes; their panel says so.
-
-USGS updates the feeds every minute, and mapterm asks once a minute with
-`If-Modified-Since`.
+`--plugin NAME[:LAYER]` draws a layer from a data plugin: the program `mapterm-NAME` on your
+PATH, or a path to one. Plugins live in their own repository, mapterm-plugins, with the
+protocol to write one. They're listed in `L` (on and off) and `D` (how each is doing), and
+the legend, status line and panels they bring show like any other layer's.
 
 ## Traffic speeds
 

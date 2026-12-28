@@ -157,7 +157,6 @@ pub const LIVE: &[Live] = &[
     Live { key: "sky", label: "weather satellites", detail: "GOES, Himawari or VIIRS pictures (NASA)" },
     Live { key: "scenes", label: "image history", detail: "Sentinel-2 and Landsat images of this spot, by date" },
     Live { key: "alerts", label: "weather alerts", detail: "NWS warnings and watches" },
-    Live { key: "quakes", label: "earthquakes", detail: "USGS" },
     Live { key: "fires", label: "wildfires", detail: "NIFC incidents and perimeters" },
     Live { key: "gauges", label: "river levels", detail: "NWS gauges, flooding" },
     Live { key: "outages", label: "power outages", detail: "by county" },
@@ -218,7 +217,7 @@ pub enum Row {
     Overlay(usize),
     /// A live layer on or off (its index in [`LIVE`]), when it was started.
     Live(usize),
-    /// A data layer on or off (`--geojson` and the like; its index in [`Switcher::data`]).
+    /// A data layer or plugin on or off (`--geojson`, `--plugin` and the like; its index in [`Switcher::data`]).
     Data(usize),
     /// A saved or recent session to open (its index in [`Switcher::sessions`]).
     Session(usize),
@@ -513,9 +512,9 @@ mod tests {
 
     #[test]
     fn sources_picker() {
-        let quakes = live_index("quakes").unwrap();
-        let mut s = Switcher::sources(&[quakes], vec!["parcels".into()]);
-        assert_eq!(s.rows, vec![Row::Live(quakes), Row::Data(0)]);
+        let fires = live_index("fires").unwrap();
+        let mut s = Switcher::sources(&[fires], vec!["parcels".into()]);
+        assert_eq!(s.rows, vec![Row::Live(fires), Row::Data(0)]);
         s.query = "parc".into();
         s.refilter(&[]);
         assert_eq!(s.row(), Some(Row::Data(0)));

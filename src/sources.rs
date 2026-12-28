@@ -12,7 +12,7 @@
 pub enum TimeKind {
     /// The same at any time (most data files).
     Timeless,
-    /// Things that happened at a moment (earthquakes, a CSV of events).
+    /// Things that happened at a moment (a CSV of events).
     Instants,
     /// Things in effect for a span (alerts, flight restrictions, closures, outages).
     Intervals,
@@ -92,7 +92,6 @@ pub fn live_desc(key: &str) -> Option<Desc> {
         ),
         "sky" => ("weather satellites", "NASA GIBS: GOES and Himawari every 10 minutes, VIIRS daily", TimeKind::Frames, crate::gibs::CREDIT),
         "alerts" => ("weather alerts", "NWS api.weather.gov", TimeKind::Intervals, crate::nws::CREDIT),
-        "quakes" => ("earthquakes", "USGS earthquake feeds", TimeKind::Instants, crate::quakes::CREDIT),
         "fires" => ("wildfires", "NIFC WFIGS incidents and perimeters", TimeKind::Instants, crate::fires::CREDIT),
         "gauges" => ("river levels", "NOAA NWPS gauges", TimeKind::Timeless, crate::floods::CREDIT),
         "outages" => ("power outages", "utilities' outage maps, PA and MD", TimeKind::Intervals, "Outages: utilities, PA and MD"),
