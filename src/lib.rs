@@ -99,6 +99,7 @@ pub mod mapbox;
 pub mod mapillary;
 pub mod mbtiles;
 pub mod msbuildings;
+pub mod moving;
 pub mod mvt;
 pub mod overture;
 pub mod pbf;

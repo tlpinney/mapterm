@@ -304,6 +304,8 @@ struct Args {
     ais_key_cmd: Option<String>,
     /// --plugin-key NAME CMD: commands that print the keys plugins read from NAME.
     plugin_keys: Vec<(String, String)>,
+    /// --plugin-set NAME VALUE: settings plugins read from NAME.
+    plugin_sets: Vec<(String, String)>,
     /// --adsb-key-cmd: prints the adsb.lol API key.
     adsb_key_cmd: Option<String>,
     /// --adsb-radius: the largest circle asked for, nautical miles.
@@ -373,6 +375,7 @@ fn args() -> Result<Args> {
         sats_color: SatColor::Orbit,
         ais_key_cmd: None,
         plugin_keys: Vec::new(),
+        plugin_sets: Vec::new(),
         at_here: false,
         location_cmd: None,
         raster_headers: Vec::new(),
@@ -615,6 +618,13 @@ fn args() -> Result<Args> {
                     bail!("--plugin-key {name:?}: the name of the variable the plugin reads, such as CENSUS_API_KEY, then a command that prints the key");
                 }
                 a.plugin_keys.push((name, it.next().context("--plugin-key NAME 'CMD'")?));
+            }
+            "--plugin-set" => {
+                let name = it.next().context("--plugin-set NAME VALUE")?;
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+                    bail!("--plugin-set {name:?}: the name of the setting as its plugin gives it, such as ADSB_RADIUS, then its value");
+                }
+                a.plugin_sets.push((name, it.next().context("--plugin-set NAME VALUE")?));
             }
             "--vdot-key-cmd" => bail!("now --plugin-key VDOT_SMARTERROADS_TOKEN 'CMD'"),
             "--adsb-key-cmd" => a.adsb_key_cmd = Some(it.next().context("--adsb-key-cmd CMD")?),
@@ -1250,6 +1260,10 @@ enum Target {
     Sat(u64),
     Ship(u32),
     Plane(String),
+    /// A plugin's moving thing: which plugin and its id.
+    Thing(usize, String),
+    /// Something a plugin offers: which plugin and the choice's id.
+    Choice(usize, String),
 }
 
 /// One finder result: what it is, its name, and a word or two about it.
@@ -1274,6 +1288,7 @@ fn find(
     filter: &SatFilter,
     aircraft: &mapterm::adsb::Tracks,
     fleet: &mapterm::ais::Fleet,
+    plugins: &[(&mapterm::moving::Moving, &[mapterm::plugin::Choice])],
 ) -> Vec<Hit> {
     let mut v: Vec<(i32, Hit)> = Vec::new();
     // Countries first: the owners among the satellites, with how many each has.
@@ -1443,8 +1458,29 @@ fn find(
             ));
         }
     }
+    for (p, (moving, choices)) in plugins.iter().enumerate() {
+        v.extend(moving.find(query).into_iter().map(|(sc, id, name, detail)| (sc, Hit { target: Target::Thing(p, id), name, detail })));
+        for c in choices.iter().filter(|c| c.first || !query.trim().is_empty()) {
+            let by_name = [c.name.clone()];
+            let words = if c.words.is_empty() { &by_name[..] } else { &c.words };
+            if let Some(sc) = words.iter().filter_map(|w| mapterm::fuzzy::score(query, w)).max() {
+                v.push((sc + c.boost, Hit { target: Target::Choice(p, c.id.clone()), name: c.name.clone(), detail: c.detail.clone() }));
+            }
+        }
+    }
     v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     v.into_iter().take(200).map(|(_, h)| h).collect()
+}
+
+/// What each plugin gives the finder (nothing, for those turned off).
+fn offers<'a, T>(
+    moving: &'a [mapterm::moving::Moving],
+    choices: &'a [Vec<mapterm::plugin::Choice>],
+    off: &std::collections::HashMap<String, T>,
+) -> Vec<(&'a mapterm::moving::Moving, &'a [mapterm::plugin::Choice])> {
+    static NONE: std::sync::LazyLock<mapterm::moving::Moving> = std::sync::LazyLock::new(Default::default);
+    let on = |p: usize| !off.contains_key(&format!("plugin-{p}"));
+    moving.iter().zip(choices).enumerate().map(|(p, (m, c))| if on(p) { (m, c.as_slice()) } else { (&*NONE, &[][..]) }).collect()
 }
 
 /// What's running, for which parts of the key list to show.
@@ -2374,6 +2410,9 @@ fn day_hhmm(t: f64) -> String {
     let day = |t: f64| ((t + zone().at(t).0 as f64) / 86400.0).floor();
     if day(t) == day(unix_now()) {
         hhmm(t)
+    } else if (unix_now() - t).abs() > 6.0 * 86400.0 {
+        // A weekday says nothing that long ago.
+        format!("{} {}", mapterm::clock::day_iso(t + zone().at(t).0 as f64), hhmm(t))
     } else {
         let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(day(t) as i64).rem_euclid(7) as usize];
         format!("{wd} {}", hhmm(t))
@@ -2873,12 +2912,90 @@ fn add_mapillary(map: &mut Map, token: &str) -> Result<()> {
 }
 
 /// Where a layer started later goes: under the first layer drawing from one of `sources`
-/// (what's drawn over it), else under the markers.
+/// or a plugin's moving things (what's drawn over it), else under the markers.
 fn under(map: &Map, sources: &[&str]) -> Option<String> {
     map.layer_ids()
         .into_iter()
-        .find(|id| *id == OVERLAYS || sources.contains(id) || map.layer(id).and_then(|l| l.source.as_deref()).is_some_and(|s| sources.contains(&s)))
+        .find(|id| *id == OVERLAYS || sources.contains(id) || map.layer(id).and_then(|l| l.source.as_deref()).is_some_and(|s| sources.contains(&s) || moves(s)))
         .map(str::to_string)
+}
+
+/// Whether `source` is a plugin's moving things or their trails (see [`add_moving`]).
+fn moves(source: &str) -> bool {
+    source.starts_with("plugin-") && (source.ends_with("-moving") || source.ends_with("-trails"))
+}
+
+/// The map's sources for plugin `i`: its features, their image tiles, its moving things and
+/// their trails.
+fn plugin_sources(i: usize) -> [String; 6] {
+    ["", "-tiles", "-moving", "-trails", "-cover", "-cover-lines"].map(|part| format!("plugin-{i}{part}"))
+}
+
+/// The vector tiles plugin `i` draws from, under what moves.
+fn add_cover(map: &mut Map, i: usize, t: &mapterm::plugin::Tiles, credit: &str) -> Result<()> {
+    let [.., cover, lines] = plugin_sources(i);
+    if map.source(&cover).is_some() {
+        return Ok(());
+    }
+    let mut src = Source::xyz(&t.url);
+    src.name = "a plugin's tiles".into();
+    src.attribution = Some(credit.to_string());
+    // The URL may hold the user's key.
+    let hush = |e: anyhow::Error| anyhow::anyhow!("{}", format!("{e:#}").replace(&t.url, "(its tiles)"));
+    map.add_source(&cover, MapSource::vector(src)).map_err(hush)?;
+    let before = under(map, MOVING);
+    let images = mapterm::kitty::supported();
+    if let Some(s) = t.smooth.as_ref().filter(|_| images) {
+        let tiles = mapterm::areas::LineTiles { src: Source::xyz(&t.url), layer: s.layer.clone(), color: s.color, zooms: s.min_zoom..=t.max_zoom };
+        let src = mapterm::areas::tile_source_to(Arc::new(tiles), &lines, credit, t.max_zoom)?;
+        map.add_source(&lines, MapSource::raster(src))?;
+        map.add_layers(vec![StyleLayer::raster(&lines, &lines).min_zoom(s.min_zoom as f64).max_zoom(s.until)], before.as_deref())?;
+    }
+    map.add_layers(mapterm::plugin::tile_layers(&cover, t, images)?, before.as_deref())
+}
+
+/// What a key is called in a panel's `keys` (letters in lower case); None for those that are
+/// never a plugin's.
+fn key_name(k: &crossterm::event::KeyEvent) -> Option<String> {
+    if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return None;
+    }
+    Some(match k.code {
+        KeyCode::Char(' ') => "space".into(),
+        KeyCode::Char(c) => c.to_lowercase().to_string(),
+        KeyCode::Tab => "tab".into(),
+        KeyCode::BackTab => "shift+tab".into(),
+        KeyCode::Up => "up".into(),
+        KeyCode::Down => "down".into(),
+        KeyCode::Left => "left".into(),
+        KeyCode::Right => "right".into(),
+        KeyCode::Enter => "enter".into(),
+        KeyCode::Esc => "esc".into(),
+        _ => return None,
+    })
+}
+
+/// The images plugin `i` has outside the map's layers: its things' trails, and the things
+/// themselves as dots.
+fn moving_images(i: usize) -> [u32; 2] {
+    [TRAILS_IMAGE + i as u32, DOTS_IMAGE + i as u32]
+}
+const TRAILS_IMAGE: u32 = 4_000_001_000;
+const DOTS_IMAGE: u32 = 4_000_002_000;
+
+/// Plugin `i`'s moving things, drawn as `layers` say (none: the usual way), and their trails,
+/// over everything else. Where the terminal shows images the trails are one.
+fn add_moving(map: &mut Map, i: usize, layers: Vec<StyleLayer>, credit: &str) -> Result<()> {
+    let [_, _, things, trails, ..] = plugin_sources(i);
+    map.add_source(&things, empty_source()?)?;
+    map.add_source(&trails, empty_source()?)?;
+    map.set_attribution(&things, credit)?;
+    let before = map.layer_ids().contains(&OVERLAYS).then_some(OVERLAYS);
+    map.add_layers(vec![mapterm::moving::trail_layer(&trails, &trails)], before)?;
+    if mapterm::kitty::supported() {
+        map.set_visibility(&trails, false)?;
+    }
+    map.add_layers(if layers.is_empty() { vec![mapterm::moving::layer(&things, &things)] } else { layers }, before)
 }
 
 /// What moves (and is drawn over everything else live).
@@ -3399,6 +3516,12 @@ fn show_plugin(
         t.set(shapes);
         map.put_raster_tile(&format!("plugin-{i}-tiles"), None, true);
     }
+    let mut features = features;
+    for f in &mut features {
+        if let Some(label) = f["properties"]["label"].as_str().filter(|l| l.contains("{clock:")) {
+            f["properties"]["label"] = mapterm::plugin::clocks(label, hhmm).into();
+        }
+    }
     map.set_data(&format!("plugin-{i}"), &serde_json::json!({"type": "FeatureCollection", "features": features}))
 }
 
@@ -3743,6 +3866,13 @@ struct PluginInfo {
     timed: bool,
     /// It takes clicks on any spot.
     clicks: bool,
+    /// The shown layer has things that move, and draws them as dots where it can.
+    moving: bool,
+    dots: bool,
+    /// It asks where you are.
+    location: bool,
+    /// The settings it reads, by their environment variables.
+    settings: Vec<String>,
     /// Settled facts, not live data to be warned about.
     reference: bool,
     /// Its layers, when they're looks to step through (C), and the one shown.
@@ -3778,10 +3908,17 @@ impl PluginInfo {
             keys: v["keys"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect(),
             timed: shown.is_some_and(|l| l["timed"] == true),
             clicks: v["clicks"] == true,
+            moving: shown.is_some_and(|l| l["moving"] == true),
+            dots: shown.is_some_and(|l| l["dots"] == true),
+            location: v["location"] == true,
+            settings: v["settings"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect(),
             reference: v["reference"] == true,
-            steps: layers
-                .iter()
-                .filter(|_| v["steps"] == true)
+            // Its looks, or its layers where those are.
+            steps: v["looks"]
+                .as_array()
+                .or((v["steps"] == true).then_some(&layers))
+                .into_iter()
+                .flatten()
                 .filter_map(|l| Some((l["name"].as_str()?.to_string(), l["title"].as_str().unwrap_or("").to_string())))
                 .collect(),
             step: layer.and_then(|n| layers.iter().position(|l| l["name"] == n)).unwrap_or(0),
@@ -3862,6 +3999,7 @@ fn spawn_plugin(
     name: String,
     layer: Option<String>,
     key_cmds: Vec<(String, String)>,
+    sets: Vec<(String, String)>,
     tx: mpsc::UnboundedSender<PluginEvent>,
     mut rx: mpsc::UnboundedReceiver<ToPlugin>,
 ) {
@@ -3883,7 +4021,7 @@ fn spawn_plugin(
         let every = Duration::from_secs(info.refresh_secs.max(15));
         let serve = info.serve;
         // The keys it asks for that you've given a command for: only this plugin gets them.
-        let mut keys: Vec<(String, String)> = Vec::new();
+        let mut keys: Vec<(String, String)> = sets.into_iter().filter(|(var, _)| info.settings.contains(var)).collect();
         for (var, cmd) in key_cmds.into_iter().filter(|(var, _)| info.keys.contains(var)) {
             let got = tokio::task::spawn_blocking(move || mapterm::raster::find_key(Some(&cmd), &[])).await;
             match got.map_err(anyhow::Error::new).and_then(|k| k) {
@@ -4008,13 +4146,50 @@ fn plugin_panel_width(width: u16) -> usize {
 }
 
 /// The panel a plugin sent for the feature selected.
-fn draw_plugin_panel(f: &mut ratatui::Frame, area: Rect, p: &mapterm::plugin::Panel) {
+///
+/// `follow`: whether the map follows it (None: it doesn't move). Returns the rows that go
+/// somewhere when clicked, and where its picture goes: `picture` is that one's size once it's
+/// loaded (None: this terminal shows none).
+fn draw_plugin_panel(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    p: &mapterm::plugin::Panel,
+    follow: Option<bool>,
+    picture: Option<Option<(u32, u32)>>,
+    cell_px: (f64, f64),
+) -> (Vec<StationRow>, Rect) {
     use ratatui::widgets::{Borders, Wrap};
     let dim = TStyle::new().fg(Color::DarkGray);
     let block = Block::new().borders(Borders::LEFT).border_style(dim).title(format!(" {} ", p.title));
     let inner = block.inner(area);
     f.render_widget(ratatui::widgets::Clear, area);
     f.render_widget(block, area);
+    // The picture over the text, in a box as wide as the panel and as high as a 4:3 one is
+    // there (at most half the panel), the same whatever its shape, so the text never moves;
+    // it fits inside, its shape kept, centered.
+    let mut image = Rect::default();
+    let mut inner = inner;
+    let mut notes = Vec::new();
+    match picture.filter(|_| p.image.is_some()) {
+        Some(size) => {
+            let width = inner.width.saturating_sub(1);
+            let rows = ((width as f64 * cell_px.0 * 0.75) / cell_px.1).round().clamp(3.0, (inner.height / 2).max(3) as f64) as u16;
+            let boxed = Rect { width, height: rows.min(inner.height), ..inner };
+            match size {
+                Some((w, h)) if w > 0 && h > 0 && boxed.width > 0 && boxed.height > 0 => {
+                    let (bw, bh) = (boxed.width as f64 * cell_px.0, boxed.height as f64 * cell_px.1);
+                    let scale = (bw / w as f64).min(bh / h as f64);
+                    let cols = ((w as f64 * scale / cell_px.0).round() as u16).clamp(1, boxed.width);
+                    let rws = ((h as f64 * scale / cell_px.1).round() as u16).clamp(1, boxed.height);
+                    image = Rect { x: boxed.x + (boxed.width - cols) / 2, y: boxed.y + (boxed.height - rws) / 2, width: cols, height: rws };
+                }
+                _ => f.render_widget(Span::styled(" loading the picture…", dim), Rect { height: 1.min(boxed.height), ..boxed }),
+            }
+            inner = Rect { y: inner.y + boxed.height, height: inner.height - boxed.height, ..inner };
+        }
+        None if p.image.is_some() => notes.push(Line::from(Span::styled(" (this terminal doesn't show pictures)", dim))),
+        None => {}
+    }
     // The names' column: as wide as the longest.
     let col = p.lines.iter().filter_map(|t| t.key.as_ref()).map(|k| k.chars().count() + 1).max().unwrap_or(0).clamp(9, 20);
     let mut l: Vec<Line> = p
@@ -4034,13 +4209,42 @@ fn draw_plugin_panel(f: &mut ratatui::Frame, area: Rect, p: &mapterm::plugin::Pa
                     spans.push(Span::raw(" · "));
                 }
             }
-            spans.push(Span::styled(t.text.clone(), text_style(t)));
-            spans.extend(t.more.iter().map(|m| Span::styled(m.text.clone(), text_style(m))));
+            let piece = |t: &mapterm::plugin::TextLine| Span::styled(mapterm::plugin::clocks(&t.text, hhmm).into_owned(), text_style(t));
+            spans.push(piece(t));
+            spans.extend(t.more.iter().map(piece));
             Line::from(spans)
         })
         .collect();
-    l.push(Line::from(Span::styled(" esc close", dim)));
+    // Lines before a row wrap by their width.
+    let w = inner.width.max(1) as usize;
+    let mut footer: Vec<String> = p.keys.iter().filter(|k| !k.1.is_empty() && k.0 != "esc").map(|(k, does)| format!("{k} {does}")).collect();
+    footer.extend(follow.map(|on| if on { "f stop following".into() } else { "f follow".into() }));
+    let back = p.keys.iter().find(|k| k.0 == "esc" && !k.1.is_empty()).map_or("close", |k| k.1.as_str());
+    footer.push(format!("esc {back}"));
+    let footer = format!(" {}", footer.join(" · "));
+    l.extend(notes);
+    // It stays in view under a panel too long to fit.
+    let tall: usize = l.iter().map(|l| l.width().div_ceil(w).max(1)).sum();
+    let below = if tall < inner.height as usize { tall as u16 } else { inner.height.saturating_sub(1) };
+    let (inner, foot) = (Rect { height: below, ..inner }, Rect { y: inner.y + below, height: inner.height.min(1), ..inner });
+    f.render_widget(Span::styled(footer, dim), foot);
+    let mut y = inner.y as usize;
+    let mut rows = Vec::new();
+    for (t, line) in p.lines.iter().zip(&l) {
+        if let Some((lon, lat)) = t.go.filter(|_| y < inner.bottom() as usize) {
+            rows.push(StationRow { row: y as u16, lon, lat, callsign: t.text.clone() });
+        }
+        y += line.width().div_ceil(w).max(1);
+    }
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
+    (rows, image)
+}
+
+/// The JPEG or PNG at `path`, as RGBA.
+fn read_picture(path: &str) -> Result<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory(&std::fs::read(path).context("the panel's picture")?).context("the panel's picture")?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((w, h, img.into_raw()))
 }
 
 /// The style of a plugin's line of text.
@@ -4904,6 +5108,10 @@ async fn main() -> Result<()> {
     let (viewtx, mut viewrx) = mpsc::unbounded_channel::<ViewDone>();
     // A plugin feature clicked: its layer's title and the feature.
     let mut selected_plugin: Option<PluginHit> = None;
+    // A plugin's moving thing picked in the finder, to select once the plugin shows it.
+    let mut moving_wanted: Option<(usize, String)> = None;
+    // Whether it's one that moves (it's let go when it goes).
+    let mut selected_moves = false;
     // Which plugin it's of and its id; what the plugins were last told is selected, and the
     // panel one sent back for it.
     let mut plugin_picked: Option<(usize, String)> = None;
@@ -4913,6 +5121,18 @@ async fn main() -> Result<()> {
     let mut plugin_spot: Option<(String, f64, f64)> = None;
     let mut plugin_spots = 0usize;
     let mut plugin_clicks: Vec<bool> = Vec::new();
+    // Each plugin's things that move; which are drawn as dots; whether the image of its
+    // trails and of its dots is up; and when they were last drawn (as text, and as dots, with
+    // how long until those are again).
+    let mut plugin_moving: Vec<mapterm::moving::Moving> = Vec::new();
+    let mut plugin_dots: Vec<bool> = Vec::new();
+    let mut moving_shown: Vec<[bool; 2]> = Vec::new();
+    let mut moving_drawn: Vec<Instant> = Vec::new();
+    let (mut dots_drawn, mut dots_every) = (Instant::now(), Duration::from_millis(200));
+    // What each offers in the finder, and which ask where you are (told where, last).
+    let mut plugin_choices: Vec<Vec<mapterm::plugin::Choice>> = Vec::new();
+    let mut plugin_location: Vec<Option<(f64, f64)>> = Vec::new();
+    let mut plugin_wants_you: Vec<bool> = Vec::new();
     // Which have features in force only some of the time; which were when last drawn (a hash
     // of their ids), and how many.
     let mut plugin_timed: Vec<bool> = Vec::new();
@@ -5046,6 +5266,7 @@ async fn main() -> Result<()> {
                 .and_then(|h| aircraft.get(h, unix_now() - adsb_delay).map(|x| x.1))
                 .or_else(|| selected_ship.and_then(|m| fleet.get(m, unix_now() - AIS_DELAY).map(|x| x.1)))
                 .or_else(|| selected_balloon.as_deref().and_then(|s| balloons.get(s, unix_now() - SONDE_DELAY).map(|x| x.1)))
+                .or_else(|| plugin_picked.as_ref().filter(|_| selected_plugin.is_some()).and_then(|(i, id)| plugin_moving[*i].at(id, unix_now())))
                 .or_else(|| {
                     let f = sats.iter().find(|s| Some(s.norad) == selected_sat)?.at(unix_now())?;
                     Some(mapterm::timeseries::Sample { t: unix_now(), lon: f.lon, lat: f.lat, alt: None })
@@ -5165,6 +5386,15 @@ async fn main() -> Result<()> {
                 }
                 let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(127, 178, 255)).add_modifier(ratatui::style::Modifier::BOLD);
                 overlays.push(Overlay::Marker { lon: at.lon, lat: at.lat, glyph: b.glyph().into(), style: st, label: Some((b.latest.serial.clone(), st)), priority: 101 });
+            }
+            // A plugin's moving thing selected: its symbol reversed, with its name, over the
+            // others (the image of dots rings it itself).
+            if let Some((i, id)) = plugin_picked.as_ref().filter(|(i, _)| selected_plugin.is_some() && !moving_shown[*i][1])
+                && let Some(at) = plugin_moving[*i].at(id, unix_now())
+                && let Some((glyph, name)) = plugin_moving[*i].mark(id)
+            {
+                let st = TStyle::new().fg(Color::Black).bg(Color::Rgb(127, 178, 255)).add_modifier(ratatui::style::Modifier::BOLD);
+                overlays.push(Overlay::Marker { lon: at.lon, lat: at.lat, glyph: glyph.into(), style: st, label: Some((name.to_string(), st)), priority: 101 });
             }
             // Where the street-level photo shown was taken, and which way it looks.
             if let Some(p) = photos.get(photo_at)
@@ -5323,7 +5553,8 @@ async fn main() -> Result<()> {
                 let panel_w =
                     if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() {
                         // Walking, the photo takes more of the screen.
-                        if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
+                        let wide = selected_plugin.is_some() && plugin_panel.as_ref().is_some_and(|(_, p)| p.wide && plugin_picked.as_ref().is_some_and(|x| x.1 == p.id));
+                        if wide || (walking && !photos.is_empty()) { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
                         0
                     };
@@ -5391,7 +5622,9 @@ async fn main() -> Result<()> {
                     _ if selected_plugin.is_some()
                         && let Some((_, p)) = plugin_panel.as_ref().filter(|(i, p)| plugin_picked.as_ref().is_some_and(|(j, id)| i == j && *id == p.id)) =>
                     {
-                        draw_plugin_panel(f, panel, p);
+                        let moves = plugin_picked.as_ref().and_then(|(i, id)| plugin_moving[*i].at(id, unix_now()));
+                        let size = photo_img.as_ref().map(|(_, w, h, _)| (*w, *h));
+                        (station_rows, photo_rect) = draw_plugin_panel(f, panel, p, moves.map(|_| follow), kitty.then_some(size), cpx);
                         Vec::new()
                     }
                     _ if let Some((layer, feat, along)) = selected_plugin.as_ref() => {
@@ -5426,7 +5659,7 @@ async fn main() -> Result<()> {
                     let on = HelpOn {
                         radar: plugin_frames.iter().any(Option::is_some),
                         alerts: plugin_timed.contains(&true),
-                        live: adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some(),
+                        live: adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || plugin_moving.iter().any(|m| !m.is_empty()),
                         sats: a.sats.is_some(),
                     };
                     draw_help(f, main, on);
@@ -5653,7 +5886,10 @@ async fn main() -> Result<()> {
                                     let off = if data_on(i) { "" } else { "off · " };
                                     let n = h.features.map(|n| format!("{} · ", thousands(n))).unwrap_or_default();
                                     let credit = map.source(&format!("plugin-{p}")).and_then(MapSource::attribution).map(|c| format!(" · {c}")).unwrap_or_default();
-                                    Some((format!("{off}{n}{}", h.describe(now)), format!("· plugin · {}{credit}", short_path(&plugin_progs[p], 56))))
+                                    // Things that move are drawn a little in the past, to glide between reports.
+                                    let delay = plugin_moving.get(p).map_or(0.0, |m| m.timing().delay);
+                                    let behind = if delay > 0.0 { format!(" · drawn {} behind", mapterm::sources::span(delay)) } else { String::new() };
+                                    Some((format!("{off}{n}{}", h.describe(now)), format!("· plugin · {}{behind}{credit}", short_path(&plugin_progs[p], 56))))
                                 }
                                 Row::Data(i) => {
                                     let (id, _) = legend.get(i)?;
@@ -5677,6 +5913,13 @@ async fn main() -> Result<()> {
                 if let Some(f) = &adsb_feed {
                     credits.retain(|c| *c != f.attribution);
                     credits.insert(0, f.attribution.clone());
+                }
+                // So do the feeds of plugins' moving things (many ask for it).
+                for i in (0..plugin_moving.len()).rev().filter(|i| !plugin_moving[*i].is_empty() && !data_off.contains_key(&format!("plugin-{i}"))) {
+                    if let Some(c) = map.source(&format!("plugin-{i}-moving")).and_then(MapSource::attribution).map(str::to_string) {
+                        credits.retain(|x| *x != c);
+                        credits.insert(0, c);
+                    }
                 }
                 // Satellites drawn as an image have their style layer hidden, but they're on
                 // the map all the same: their credit stays.
@@ -5892,6 +6135,7 @@ async fn main() -> Result<()> {
                     last_switcher = switcher_rect;
                     trails_dirty = true;
                     sat_dots_drawn = Instant::now() - Duration::from_secs(10);
+                    dots_drawn = sat_dots_drawn;
                 }
                 if smooth_on {
                     // Declare after drawing, in the same synchronized update as the cells.
@@ -5912,6 +6156,11 @@ async fn main() -> Result<()> {
                                 out.write_all(mapterm::kitty::free(id).as_bytes())?;
                             }
                         }
+                        for (i, shown) in moving_shown.iter_mut().enumerate() {
+                            if std::mem::take(&mut shown[0]) {
+                                out.write_all(mapterm::kitty::free(moving_images(i)[0]).as_bytes())?;
+                            }
+                        }
                     }
                     let settled = trails_moved.elapsed() >= Duration::from_millis(150) && !ctl.animating();
                     // Paths: the selected satellite's ground track, and the selected balloon's
@@ -5925,7 +6174,8 @@ async fn main() -> Result<()> {
                         path_lines.push((p.path.iter().map(|&(_, lon, lat, _)| (lon, lat)).collect(), (127, 178, 255)));
                     }
                     let hidden =
-                        (adsb_feed.is_some() && !trails_shown.0) || (ais_key.is_some() && !trails_shown.1) || (!path_lines.is_empty() && !trails_shown.2) || (a.sondes && !trails_shown.3);
+                        (adsb_feed.is_some() && !trails_shown.0) || (ais_key.is_some() && !trails_shown.1) || (!path_lines.is_empty() && !trails_shown.2) || (a.sondes && !trails_shown.3)
+                            || plugin_moving.iter().zip(&moving_shown).any(|(m, s)| m.timing().trail > 0.0 && !m.is_empty() && !s[0]);
                     if settled && ((trails_dirty && trails_drawn.elapsed() >= Duration::from_secs(1)) || (hidden && trails_dirty)) {
                         trails_dirty = false;
                         trails_drawn = Instant::now();
@@ -5960,6 +6210,23 @@ async fn main() -> Result<()> {
                                 mapterm::kitty::show_rgba(id, w, h, &rgba, map_area.x, map_area.y, map_area.width, map_area.height, z, shm).as_bytes(),
                             )?;
                             *shown = true;
+                        }
+                        // Each plugin's under its things, the later over the earlier.
+                        for (i, m) in plugin_moving.iter().enumerate() {
+                            let paths = if data_off.contains_key(&format!("plugin-{i}")) { Vec::new() } else { m.trail_paths(now) };
+                            let id = moving_images(i)[0];
+                            if paths.is_empty() {
+                                if std::mem::take(&mut moving_shown[i][0]) {
+                                    out.write_all(mapterm::kitty::free(id).as_bytes())?;
+                                }
+                                continue;
+                            }
+                            let timing = m.timing();
+                            let mut rgba = mapterm::timeseries::render_trails(paths, now - timing.delay, timing.trail, &vp, w, h, cpx);
+                            punch(&mut rgba, w, map_area, &holes, cpx);
+                            let z = -100 + i.min(80) as i32;
+                            out.write_all(mapterm::kitty::show_rgba(id, w, h, &rgba, map_area.x, map_area.y, map_area.width, map_area.height, z, shm).as_bytes())?;
+                            moving_shown[i][0] = true;
                         }
                         if path_lines.is_empty() {
                             if std::mem::take(&mut trails_shown.2) {
@@ -6020,6 +6287,47 @@ async fn main() -> Result<()> {
                         let _ = map.set_visibility(SATS, true);
                         // Bring the text layer up to date right away.
                         sats_drawn = Instant::now() - Duration::from_secs(10);
+                    }
+                    // Plugins' things as dots, the same way.
+                    let due = dots_drawn.elapsed() >= dots_every;
+                    let mut fastest = 0.0f64;
+                    for (i, m) in plugin_moving.iter().enumerate().filter(|(i, _)| plugin_dots[*i]) {
+                        let want = !m.is_empty() && settled && !data_off.contains_key(&format!("plugin-{i}"));
+                        let things = format!("plugin-{i}-moving");
+                        let layers: Vec<String> =
+                            map.layer_ids().into_iter().filter(|l| map.layer(l).is_some_and(|l| l.source.as_deref() == Some(&things))).map(str::to_string).collect();
+                        if want && due {
+                            let chosen = plugin_picked.as_ref().filter(|(p, _)| *p == i && selected_plugin.is_some()).map(|(_, id)| id.as_str());
+                            // Full resolution when there's text to draw.
+                            let named = m.labeled();
+                            let scale = if named || chosen.is_some() { 1.0 } else { 0.5 };
+                            let (w, h) = ((map_area.width as f64 * cpx.0 * scale).round() as u32, (map_area.height as f64 * cpx.1 * scale).round() as u32);
+                            let vp = Viewport::new(&cam, map_area);
+                            // Low orbit crosses the ground at about 7 km/s: redraw so it moves
+                            // ~1 px a frame, from 4 to 15 times a second.
+                            fastest = fastest.max((7.0 * cpx.0 / vp.km_per_col(draw_cam.lat).max(1e-6)).ceil().clamp(4.0, 15.0));
+                            let mut rgba = m.render_dots(unix_now(), &vp, w, h, (cpx.0 * scale, cpx.1 * scale), named, chosen);
+                            punch(&mut rgba, w, map_area, &holes, (cpx.0 * scale, cpx.1 * scale));
+                            out.write_all(
+                                mapterm::kitty::show_rgba(moving_images(i)[1], w, h, &rgba, map_area.x, map_area.y, map_area.width, map_area.height, -8, shm).as_bytes(),
+                            )?;
+                            if !std::mem::replace(&mut moving_shown[i][1], true) {
+                                for l in &layers {
+                                    let _ = map.set_visibility(l, false);
+                                }
+                            }
+                        } else if !want && std::mem::take(&mut moving_shown[i][1]) {
+                            out.write_all(mapterm::kitty::free(moving_images(i)[1]).as_bytes())?;
+                            for l in &layers {
+                                let _ = map.set_visibility(l, true);
+                            }
+                            // Bring the text layer up to date right away.
+                            moving_drawn[i] = Instant::now() - Duration::from_secs(10);
+                        }
+                    }
+                    if fastest > 0.0 {
+                        dots_drawn = Instant::now();
+                        dots_every = Duration::from_secs_f64(1.0 / fastest);
                     }
                 }
                 if kitty {
@@ -6217,6 +6525,36 @@ async fn main() -> Result<()> {
                             let _ = tx.send(v.clone().expect("a view"));
                         }
                         plugin_view_told = v;
+                    }
+                }
+            }
+            // Plugins' things move on a few times a second (by the thousand, twice; while an
+            // image of dots shows them, the text is only for when the map moves).
+            for (i, m) in plugin_moving.iter().enumerate() {
+                let every = match () {
+                    _ if moving_shown[i][1] => Duration::from_secs(2),
+                    _ if m.len() > 2000 => Duration::from_millis(500),
+                    _ => Duration::from_millis(250),
+                };
+                if m.is_empty() || moving_drawn[i].elapsed() < every || data_off.contains_key(&format!("plugin-{i}")) {
+                    continue;
+                }
+                moving_drawn[i] = Instant::now();
+                let now = unix_now();
+                let [_, _, things, trails, ..] = plugin_sources(i);
+                map.set_data(&things, &m.points(now))?;
+                if trails_kitty {
+                    trails_dirty = true;
+                } else if m.timing().trail > 0.0 {
+                    map.set_data(&trails, &m.trails(now))?;
+                }
+            }
+            // Where you are, to those that ask, once it's known.
+            if let Some(fix) = &me {
+                for (i, told) in plugin_location.iter_mut().enumerate().filter(|(i, _)| plugin_wants_you[*i]) {
+                    if *told != Some((fix.lon, fix.lat)) {
+                        *told = Some((fix.lon, fix.lat));
+                        let _ = plugin_send[i].send(ToPlugin::You(fix.lon, fix.lat));
                     }
                 }
             }
@@ -6466,12 +6804,19 @@ async fn main() -> Result<()> {
                 plugin_health.push(mapterm::sources::Status::default());
                 plugin_areas.push(false);
                 plugin_clicks.push(false);
+                plugin_moving.push(mapterm::moving::Moving::default());
+                plugin_dots.push(false);
+                moving_shown.push([false; 2]);
+                moving_drawn.push(Instant::now());
+                plugin_choices.push(Vec::new());
+                plugin_location.push(None);
+                plugin_wants_you.push(false);
                 plugin_timed.push(false);
                 plugin_force.push((0, 0));
                 plugin_frames.push(None);
                 plugin_live.push(false);
                 plugin_steps.push((Vec::new(), 0, 0));
-                spawn_plugin(i, name, layer, a.plugin_keys.clone(), plugtx.clone(), sendrx);
+                spawn_plugin(i, name, layer, a.plugin_keys.clone(), a.plugin_sets.clone(), plugtx.clone(), sendrx);
             }
             // L and D keep up with the plugins started, and the titles they give.
             if let Some(sw) = switcher.as_mut().filter(|s| matches!(s.kind, mapterm::basemaps::Picker::Layers | mapterm::basemaps::Picker::Sources)) {
@@ -6590,8 +6935,12 @@ async fn main() -> Result<()> {
                                 }
                             }
                             None => {
-                                let saved = hide_sources(&mut map, &[id.as_str(), &format!("{id}-tiles")]);
+                                let saved = hide_sources(&mut map, &plugin_sources(p).each_ref().map(String::as_str));
                                 data_off.insert(id, saved);
+                                // Its layers go back as they are now, so the dots come up anew.
+                                free_images.extend(moving_images(p));
+                                moving_shown[p] = [false; 2];
+                                moving_drawn[p] = Instant::now() - Duration::from_secs(10);
                                 // Nothing hidden stays chosen.
                                 if plugin_picked.as_ref().is_some_and(|x| x.0 == p) {
                                     (plugin_picked, selected_plugin) = (None, None);
@@ -6802,7 +7151,9 @@ async fn main() -> Result<()> {
             } else if sat_dots {
                 // Satellite dots redraw up to 15 times a second (see sat_every).
                 (sat_every / 2).max(Duration::from_millis(16))
-            } else if !aircraft.is_empty() || !fleet.is_empty() || !sats.is_empty() || !balloons.is_empty() {
+            } else if moving_shown.iter().any(|s| s[1]) {
+                (dots_every / 2).max(Duration::from_millis(16))
+            } else if plugin_moving.iter().any(|m| !m.is_empty()) || !aircraft.is_empty() || !fleet.is_empty() || !sats.is_empty() || !balloons.is_empty() {
                 // Aircraft and ships keep moving.
                 Duration::from_millis(250)
             } else {
@@ -6966,6 +7317,7 @@ async fn main() -> Result<()> {
                             let id = format!("plugin-{i}");
                             let _ = map.set_attribution(&id, &info.attribution);
                             note = Some((Instant::now(), format!("{}: every {} s", info.title, info.refresh_secs.max(15))));
+                            let mut moving_layers = Vec::new();
                             // Its own look, in place of the one for any data.
                             if !info.style.is_empty() {
                                 match mapterm::plugin::style_layers(&id, &info.style) {
@@ -6973,6 +7325,8 @@ async fn main() -> Result<()> {
                                         for w in warnings {
                                             dlog(|| format!("plugin {}: style: {w}", i + 1));
                                         }
+                                        let (moving, layers): (Vec<_>, Vec<_>) = layers.into_iter().partition(|l| l.source.as_deref().is_some_and(moves));
+                                        moving_layers = moving;
                                         plugin_areas[i] = info.areas;
                                         if !info.areas {
                                             plugin_tiles[i] = None;
@@ -6982,13 +7336,22 @@ async fn main() -> Result<()> {
                                         }
                                         // Turned off before it said how it looks: these stay off.
                                         if data_off.contains_key(&id) {
-                                            let saved = hide_sources(&mut map, &[id.as_str(), &format!("{id}-tiles")]);
+                                            let saved = hide_sources(&mut map, &plugin_sources(i).each_ref().map(String::as_str));
                                             data_off.insert(id.clone(), saved);
                                         }
                                     }
                                     Err(e) => note = Some((Instant::now(), format!("{}: style: {e:#}", info.title))),
                                 }
                             }
+                            if info.moving {
+                                if let Err(e) = add_moving(&mut map, i, moving_layers, &info.attribution) {
+                                    note = Some((Instant::now(), format!("{}: {e:#}", info.title)));
+                                }
+                                base.extend(base_visibility(&map).into_iter().filter(|(l, _)| l.starts_with(&format!("plugin-{i}-"))));
+                                trails_kitty |= mapterm::kitty::supported();
+                                plugin_dots[i] = info.dots;
+                            }
+                            plugin_wants_you[i] = info.location;
                             plugin_views[i] = info.views.clone();
                             plugin_clicks[i] = info.clicks;
                             plugin_timed[i] = info.timed;
@@ -7022,6 +7385,7 @@ async fn main() -> Result<()> {
                             if at != first {
                                 let _ = plugin_send[i].send(ToPlugin::Layer(steps[*at].0.clone()));
                             }
+                            plugin_location[i] = None;
                             if let Some(v) = &plugin_view_told {
                                 let _ = plugin_send[i].send(v.clone());
                             }
@@ -7031,10 +7395,56 @@ async fn main() -> Result<()> {
                         }
                         PluginEvent::Said(i, said) => match said {
                             FromPlugin::Data(doc) => {
-                                plugin_health[i].ok(unix_now(), doc["features"].as_array().map(Vec::len));
+                                plugin_health[i].ok(unix_now(), doc["features"].as_array().map(|f| f.len() + plugin_moving[i].len()));
                                 plugin_docs[i] = Some(doc);
                                 if let Err(e) = show_plugin(&mut map, i, &plugin_docs, &plugin_show, &plugin_variant, &plugin_variants, &plugin_tiles, &plugin_colors, &plugin_areas, plugin_timed[i].then(|| clock.time())) {
                                     note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i])));
+                                }
+                            }
+                            FromPlugin::Moving(u) => {
+                                let m = &mut plugin_moving[i];
+                                let was = m.len();
+                                m.apply(u);
+                                plugin_health[i].ok(unix_now(), Some(m.len()));
+                                // The one selected has gone: nothing to show or follow.
+                                if let Some((_, id)) = plugin_picked.as_ref().filter(|(p, _)| *p == i && selected_plugin.is_some())
+                                    && was > 0
+                                    && selected_moves
+                                    && m.at(id, unix_now()).is_none()
+                                {
+                                    (plugin_picked, selected_plugin) = (None, None);
+                                    follow = false;
+                                }
+                                if let Some((_, id)) = moving_wanted.clone().filter(|(p, _)| *p == i)
+                                    && let (Some(f), Some(at)) = (m.feature(&id, unix_now()), m.at(&id, unix_now()))
+                                {
+                                    moving_wanted = None;
+                                    plugin_picked = Some((i, id));
+                                    selected_plugin = Some((plugin_titles[i].clone(), f, None));
+                                    (selected_moves, follow) = (true, false);
+                                    ctl.fly_to(Camera::new(at.lon, at.lat, ctl.cam.zoom.max(3.0)));
+                                }
+                                // New ones show at once, and those gone go.
+                                if was == 0 || m.is_empty() {
+                                    moving_drawn[i] = Instant::now() - Duration::from_secs(10);
+                                }
+                                if m.is_empty() {
+                                    let [_, _, things, trails, ..] = plugin_sources(i);
+                                    let none = serde_json::json!({"type": "FeatureCollection", "features": []});
+                                    for id in [things, trails] {
+                                        if map.source(&id).is_some() {
+                                            map.set_data(&id, &none)?;
+                                        }
+                                    }
+                                    trails_dirty = true;
+                                }
+                            }
+                            FromPlugin::Choices(c) => plugin_choices[i] = c,
+                            FromPlugin::Credit(c) => {
+                                for id in plugin_sources(i).iter().filter(|id| !id.ends_with("-trails") && !id.ends_with("tiles")) {
+                                    if map.source(id).is_some() {
+                                        map.set_attribution(id, &c)?;
+                                    }
                                 }
                             }
                             FromPlugin::Legends(l) => plugin_legends[i] = l,
@@ -7066,7 +7476,41 @@ async fn main() -> Result<()> {
                                     note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i])));
                                 }
                             },
-                            FromPlugin::Panel(p) => plugin_panel = Some((i, p)),
+                            FromPlugin::Panel(p) => {
+                                // Its picture; the last one stays up until that's in.
+                                match p.image.clone() {
+                                    // One that's coming.
+                                    Some(path) if path.is_empty() => photo_img = None,
+                                    Some(path) if photo_img.as_ref().is_none_or(|x| x.0 != path) => {
+                                        let tx = imgtx.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            let _ = tx.send((path.clone(), read_picture(&path)));
+                                        });
+                                    }
+                                    Some(_) => {}
+                                    None => photo_img = None,
+                                }
+                                plugin_panel = Some((i, p));
+                            }
+                            FromPlugin::Tiles(t) => {
+                                let credit = map.source(&format!("plugin-{i}")).and_then(MapSource::attribution).unwrap_or_default().to_string();
+                                match add_cover(&mut map, i, &t, &credit) {
+                                    Ok(()) => plugin_health[i].ok(unix_now(), None),
+                                    Err(e) => note = Some((Instant::now(), format!("{}: {e:#}", plugin_titles[i]))),
+                                }
+                                base.extend(base_visibility(&map).into_iter().filter(|(l, _)| l.starts_with(&format!("plugin-{i}-"))));
+                                if !kitty && mapterm::kitty::supported() {
+                                    kitty = true;
+                                    map.raster_mode = RasterMode::Kitty { cell_px: cpx };
+                                    kstate.shm = shm;
+                                }
+                            }
+                            // Only about what's selected: the map stays the user's.
+                            FromPlugin::Fly(lon, lat, zoom) => {
+                                if selected_plugin.is_some() && plugin_picked.as_ref().is_some_and(|x| x.0 == i) {
+                                    ctl.fly_to(beside_panel(Camera::new(lon, lat, ctl.cam.zoom.max(zoom)), map_area, panel_area));
+                                }
+                            }
                             FromPlugin::Error(e) => {
                                 plugin_health[i].fail(unix_now(), e.clone());
                                 dlog(|| format!("plugin {}: {e}", i + 1));
@@ -7110,7 +7554,7 @@ async fn main() -> Result<()> {
                 }
                 Some((id, r)) = imgrx.recv() => {
                     // Only the photo still shown.
-                    if photos.get(photo_at).is_some_and(|p| p.id == id) {
+                    if photos.get(photo_at).is_some_and(|p| p.id == id) || plugin_panel.as_ref().is_some_and(|(_, p)| p.image.as_ref() == Some(&id)) {
                         match r {
                             Ok((w, h, rgba)) => photo_img = Some((id, w, h, rgba)),
                             Err(e) => note = Some((Instant::now(), format!("{e:#}"))),
@@ -7443,6 +7887,25 @@ async fn main() -> Result<()> {
                                         _ => {}
                                     }
                                 }
+                                // Keys the plugin's panel takes.
+                                if switcher.is_none()
+                                    && finder.is_none()
+                                    && matches!(search, Search::Off)
+                                    && !inspect
+                                    && !show_help
+                                    && tab == 0
+                                    && selected_plugin.is_some()
+                                    && let Some((i, p)) = plugin_panel.as_mut().filter(|(i, p)| plugin_picked.as_ref().is_some_and(|x| x.0 == *i && x.1 == p.id))
+                                    && let Some(key) = key_name(&k)
+                                    && let Some(at) = p.keys.iter().position(|x| x.0 == key)
+                                {
+                                    // Going back a step is the plugin's to do once: the next esc closes.
+                                    if key == "esc" {
+                                        p.keys.remove(at);
+                                    }
+                                    let _ = plugin_send[*i].send(ToPlugin::Key(p.id.clone(), key));
+                                    continue;
+                                }
                                 if walking {
                                     use mapterm::mapillary::Step;
                                     let step = match k.code {
@@ -7597,6 +8060,27 @@ async fn main() -> Result<()> {
                                             if let Some(hit) = fd.hits.get(fd.sel) {
                                                 let target = hit.target.clone();
                                                 let now = unix_now();
+                                                // A plugin's: it's told of a choice; a thing is selected and flown to.
+                                                if let Target::Choice(p, id) = &target {
+                                                    let _ = plugin_send[*p].send(ToPlugin::Choose(id.clone()));
+                                                    finder = None;
+                                                    continue;
+                                                }
+                                                if let Target::Thing(p, id) = &target {
+                                                    // One its plugin hides: selected once it's back.
+                                                    if plugin_moving[*p].at(id, now).is_none() {
+                                                        let _ = plugin_send[*p].send(ToPlugin::Choose(id.clone()));
+                                                        moving_wanted = Some((*p, id.clone()));
+                                                    }
+                                                    if let (Some(f), Some(at)) = (plugin_moving[*p].feature(id, now), plugin_moving[*p].at(id, now)) {
+                                                        plugin_picked = Some((*p, id.clone()));
+                                                        selected_plugin = Some((plugin_titles[*p].clone(), f, None));
+                                                        (selected_moves, follow) = (true, false);
+                                                        ctl.fly_to(Camera::new(at.lon, at.lat, ctl.cam.zoom.max(3.0)));
+                                                    }
+                                                    finder = None;
+                                                    continue;
+                                                }
                                                 // A country: filter the satellites to it (or show them all again).
                                                 if let Target::Missions(ms) = &target {
                                                     sat_filter.missions = ms.clone();
@@ -7663,11 +8147,11 @@ async fn main() -> Result<()> {
                                                     Target::Sat(n) => sats.iter().find(|s| s.norad == *n).and_then(|s| s.at(now)).map(|f| (f.lon, f.lat)),
                                                     Target::Ship(m) => fleet.get(*m, now - AIS_DELAY).map(|(_, p)| (p.lon, p.lat)),
                                                     Target::Plane(h) => aircraft.get(h, now - adsb_delay).map(|(_, p, _)| (p.lon, p.lat)),
-                                                    Target::Country(_) | Target::Missions(_) | Target::Operator(_) | Target::Radio(_) | Target::Uplink | Target::Usage(_) => None,
+                                                    Target::Country(_) | Target::Missions(_) | Target::Operator(_) | Target::Radio(_) | Target::Uplink | Target::Usage(_) | Target::Thing(..) | Target::Choice(..) => None,
                                                 };
                                                 (selected, selected_ship, selected_sat) = (None, None, None);
                                                 match target {
-                                                    Target::Country(_) | Target::Missions(_) | Target::Operator(_) | Target::Radio(_) | Target::Uplink | Target::Usage(_) => {}
+                                                    Target::Country(_) | Target::Missions(_) | Target::Operator(_) | Target::Radio(_) | Target::Uplink | Target::Usage(_) | Target::Thing(..) | Target::Choice(..) => {}
                                                     Target::Sat(n) => selected_sat = Some(n),
                                                     Target::Ship(m) => selected_ship = Some(m),
                                                     Target::Plane(h) => selected = Some(h),
@@ -7682,7 +8166,7 @@ async fn main() -> Result<()> {
                                         _ => {}
                                     }
                                     if refilter && let Some(fd) = finder.as_mut() {
-                                        fd.hits = find(&fd.query, &sats, &sats_hidden, &sat_filter, &aircraft, &fleet);
+                                        fd.hits = find(&fd.query, &sats, &sats_hidden, &sat_filter, &aircraft, &fleet, &offers(&plugin_moving, &plugin_choices, &data_off));
                                         fd.sel = 0;
                                     }
                                     continue;
@@ -7841,8 +8325,8 @@ async fn main() -> Result<()> {
                                         let plugins = plugins_running(&plugins_installed, &plugin_progs);
                                         switcher = Some(mapterm::basemaps::Switcher::layers(&listed, data, plugins));
                                     }
-                                    KeyCode::Char('p') if !sats.is_empty() || !aircraft.is_empty() || !fleet.is_empty() => {
-                                        finder = Some(Finder { query: String::new(), sel: 0, hits: find("", &sats, &sats_hidden, &sat_filter, &aircraft, &fleet) });
+                                    KeyCode::Char('p') if !sats.is_empty() || !aircraft.is_empty() || !fleet.is_empty() || plugin_moving.iter().any(|m| !m.is_empty()) || plugin_choices.iter().any(|c| !c.is_empty()) => {
+                                        finder = Some(Finder { query: String::new(), sel: 0, hits: find("", &sats, &sats_hidden, &sat_filter, &aircraft, &fleet, &offers(&plugin_moving, &plugin_choices, &data_off)) });
                                     }
                                     KeyCode::Char('/') => {
                                         search = Search::Typing(String::new());
@@ -7875,7 +8359,11 @@ async fn main() -> Result<()> {
                                         route_new = true;
                                     }
                                     KeyCode::Esc if selected_site.is_some() && !inspect => selected_site = None,
-                                    KeyCode::Esc if selected_plugin.is_some() && !inspect => selected_plugin = None,
+                                    KeyCode::Esc if selected_plugin.is_some() && !inspect => (selected_plugin, follow) = (None, false),
+                                    KeyCode::Char('f') if selected_moves && selected_plugin.is_some() => {
+                                        follow = !follow;
+                                        note = Some((Instant::now(), if follow { "following" } else { "not following" }.into()));
+                                    }
                                     KeyCode::Esc if !photos.is_empty() && !inspect => {
                                         (photos, photo_img) = (Vec::new(), None);
                                         walking = false;
@@ -7935,6 +8423,33 @@ async fn main() -> Result<()> {
                                         {
                                             ctl.pixel_mouse = Some(px);
                                             set_pixel_mouse(true)?;
+                                        }
+                                    }
+                                    // Tab / shift+Tab step through the things that move, from the
+                                    // middle of the map outward: the first plugin's that has any.
+                                    KeyCode::Tab | KeyCode::BackTab
+                                        if !inspect
+                                            && photos.is_empty()
+                                            && plugin_moving.iter().enumerate().any(|(p, m)| !m.is_empty() && !data_off.contains_key(&format!("plugin-{p}"))) =>
+                                    {
+                                        let p = (0..plugin_moving.len())
+                                            .find(|p| !plugin_moving[*p].is_empty() && !data_off.contains_key(&format!("plugin-{p}")))
+                                            .expect("checked");
+                                        let now = unix_now();
+                                        let order = plugin_moving[p].by_distance(now, ctl.cam.lon, ctl.cam.lat);
+                                        let at = plugin_picked.as_ref().filter(|(i, _)| *i == p && selected_plugin.is_some()).and_then(|(_, id)| order.iter().position(|x| x == id));
+                                        let next = match (at, k.code) {
+                                            (None, _) => 0,
+                                            (Some(i), KeyCode::BackTab) => (i + order.len() - 1) % order.len(),
+                                            (Some(i), _) => (i + 1) % order.len(),
+                                        };
+                                        if let Some(id) = order.get(next)
+                                            && let Some(f) = plugin_moving[p].feature(id, now)
+                                        {
+                                            follow &= at == Some(next);
+                                            plugin_picked = Some((p, id.clone()));
+                                            selected_plugin = Some((plugin_titles[p].clone(), f, None));
+                                            selected_moves = true;
                                         }
                                     }
                                     KeyCode::Tab if !picks.is_empty() => sel = (sel + 1) % picks.len(),
@@ -8402,7 +8917,7 @@ async fn main() -> Result<()> {
                                     {
                                         follow = false;
                                         ctl.fly_to(beside_panel(Camera::new(st.lon, st.lat, ctl.cam.zoom.max(9.0)), map_area, panel_area));
-                                        note = Some((Instant::now(), format!("⌂ {} · receiving station", st.callsign)));
+                                        note = Some((Instant::now(), st.callsign.trim().to_string()));
                                         continue;
                                     }
                                     if m.kind == event::MouseEventKind::Down(event::MouseButton::Left)
@@ -8455,7 +8970,7 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.sondes || a.streetview || !a.plugins.is_empty() {
+                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.sondes || a.streetview || !plugin_send.is_empty() {
                                         // A click on (or next to) an aircraft, else a balloon, else a
                                         // ship, selects it.
                                         let vp = Viewport::new(&last_cam, map_area);
@@ -8469,8 +8984,15 @@ async fn main() -> Result<()> {
                                             .enumerate()
                                             .map(|(p, s)| if plugin_clicks[p] || data_off.contains_key(&format!("plugin-{p}")) { Show::None } else { s.clone() })
                                             .collect();
-                                        let plugin_hit =
-                                            plugin_near(&plugin_docs, &shown, &plugin_variant, &plugin_titles, &vp, dot, 6.0, &plugin_areas, (k.lon, k.lat), Some(clock.time()));
+                                        // One that moves first.
+                                        let now = unix_now();
+                                        let moving_hit = (0..plugin_moving.len())
+                                            .filter(|p| !data_off.contains_key(&format!("plugin-{p}")))
+                                            .filter_map(|p| plugin_moving[p].nearest(now, &vp, dot, 6.0).map(|(d, id)| (d, p, id)))
+                                            .min_by(|a, b| a.0.total_cmp(&b.0))
+                                            .and_then(|(_, p, id)| Some((p, (plugin_titles[p].clone(), plugin_moving[p].feature(&id, now)?, None))));
+                                        let hit_moves = moving_hit.is_some();
+                                        let plugin_hit = moving_hit.or_else(|| plugin_near(&plugin_docs, &shown, &plugin_variant, &plugin_titles, &vp, dot, 6.0, &plugin_areas, (k.lon, k.lat), Some(clock.time())));
                                         if let Some(hex) = aircraft.nearest(unix_now() - adsb_delay, &vp, dot, 6.0).filter(|_| !off("aircraft")) {
                                             if selected.as_deref() != Some(hex.as_str()) {
                                                 follow = false;
@@ -8527,6 +9049,11 @@ async fn main() -> Result<()> {
                                             || selected_site.is_some();
                                         // A plugin's feature drawn there, where none of those is.
                                         let hit = plugin_hit.filter(|_| !picked);
+                                        if !picked {
+                                            let same = hit.as_ref().zip(plugin_picked.as_ref()).is_some_and(|((i, h), (j, id))| i == j && feature_id(&h.1) == *id);
+                                            follow &= same && hit_moves;
+                                        }
+                                        selected_moves = hit_moves && hit.is_some();
                                         (plugin_picked, selected_plugin) = match hit {
                                             Some((i, h)) => (Some((i, feature_id(&h.1))), Some(h)),
                                             // Nothing there: a plugin that takes any spot.

@@ -110,6 +110,11 @@ impl SampledPosition {
         let i = self.samples.partition_point(|x| x.t <= t);
         let (a, b) = (self.samples[i - 1], self.samples[i]);
         let f = (t - a.t) / (b.t - a.t);
+        // Far apart (a satellite's, half a minute on), the way between is a great circle.
+        if (b.lat - a.lat).abs() > 0.5 || ((b.lon - a.lon + 540.0).rem_euclid(360.0) - 180.0).abs() > 0.5 {
+            let (lon, lat) = along_great_circle((a.lon, a.lat), (b.lon, b.lat), f);
+            return Some(Sample { t, lon, lat, alt: a.alt.zip(b.alt).map(|(x, y)| x + (y - x) * f).or(b.alt).or(a.alt) });
+        }
         // The short way around, across the antimeridian too.
         let dlon = (b.lon - a.lon + 540.0).rem_euclid(360.0) - 180.0;
         let lon = (a.lon + dlon * f + 540.0).rem_euclid(360.0) - 180.0;
@@ -215,6 +220,23 @@ pub fn to_rgba(pm: tiny_skia::Pixmap) -> Vec<u8> {
     data
 }
 
+/// The point the fraction `f` of the way from `a` to `b` (lon, lat) on the great circle.
+fn along_great_circle(a: (f64, f64), b: (f64, f64), f: f64) -> (f64, f64) {
+    let unit = |(lon, lat): (f64, f64)| {
+        let ((sy, cy), (sx, cx)) = (lat.to_radians().sin_cos(), lon.to_radians().sin_cos());
+        [cy * cx, cy * sx, sy]
+    };
+    let (u, v) = (unit(a), unit(b));
+    let angle = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]).clamp(-1.0, 1.0).acos();
+    // Opposite ends of the earth: no one way between.
+    if !(1e-9..std::f64::consts::PI - 1e-3).contains(&angle) {
+        return if f < 0.5 { a } else { b };
+    }
+    let (p, q) = (((1.0 - f) * angle).sin() / angle.sin(), (f * angle).sin() / angle.sin());
+    let [x, y, z] = [0, 1, 2].map(|i| p * u[i] + q * v[i]);
+    (y.atan2(x).to_degrees(), z.atan2(x.hypot(y)).to_degrees())
+}
+
 /// The point `meters` from (`lon`, `lat`) along `bearing` (degrees from north), on a sphere
 /// (flat-earth steps are fine for the few kilometers between samples).
 pub fn travel(lon: f64, lat: f64, meters: f64, bearing: f64) -> (f64, f64) {
@@ -232,13 +254,19 @@ mod tests {
         Sample { t, lon, lat, alt: Some(t * 100.0) }
     }
 
+    /// The same place, give or take the bend of a great circle over a degree or two.
+    fn near(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3
+    }
+
     #[test]
     fn interpolates_between_samples() {
         let mut p = SampledPosition::new(120.0, 30.0);
         p.push(s(10.0, 0.0, 0.0));
         p.push(s(20.0, 1.0, 2.0));
         let m = p.at(15.0).unwrap();
-        assert_eq!((m.lon, m.lat, m.alt), (0.5, 1.0, Some(1500.0)));
+        assert!(near((m.lon, m.lat), (0.5, 1.0)), "{m:?}");
+        assert_eq!(m.alt, Some(1500.0));
         // Before the first sample it stays there; after the last, with no velocity, too.
         assert_eq!((p.at(0.0).unwrap().lon, p.at(99.0).unwrap().lat), (0.0, 2.0));
     }
@@ -252,7 +280,7 @@ mod tests {
         }
         let c = p.at(10.0).unwrap();
         assert_eq!((c.lon, c.lat), (1.0, 0.0));
-        assert_eq!(p.at(15.0).unwrap().lat, 0.5);
+        assert!(near((1.0, p.at(15.0).unwrap().lat), (1.0, 0.5)));
     }
 
     #[test]
@@ -286,13 +314,22 @@ mod tests {
     }
 
     #[test]
+    fn far_fixes_are_joined_by_a_great_circle() {
+        let mut p = SampledPosition::new(120.0, 0.0);
+        p.push(s(0.0, -90.0, 80.0));
+        p.push(s(10.0, 90.0, 80.0));
+        assert!(p.at(5.0).unwrap().lat > 89.99, "over the pole, not round it");
+    }
+
+    #[test]
     fn trail_ends_at_the_current_position() {
         let mut p = SampledPosition::new(120.0, 0.0);
         for x in [s(0.0, 0.0, 0.0), s(10.0, 1.0, 0.0), s(20.0, 2.0, 0.0)] {
             p.push(x);
         }
-        assert_eq!(p.trail(15.0, 60.0), vec![(0.0, 0.0), (1.0, 0.0), (1.5, 0.0)]);
-        assert_eq!(p.trail(15.0, 6.0), vec![(1.0, 0.0), (1.5, 0.0)]);
+        let same = |a: Vec<(f64, f64)>, b: &[(f64, f64)]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| near(*a, *b));
+        assert!(same(p.trail(15.0, 60.0), &[(0.0, 0.0), (1.0, 0.0), (1.5, 0.0)]));
+        assert!(same(p.trail(15.0, 6.0), &[(1.0, 0.0), (1.5, 0.0)]));
     }
 
     #[test]

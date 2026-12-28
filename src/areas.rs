@@ -238,3 +238,49 @@ pub fn tile_source_to(tiles: Arc<dyn crate::raster::TileRender>, name: &str, cre
     s.attribution = credit.into();
     Ok(Arc::new(s))
 }
+
+/// The lines of a layer of vector tiles drawn as image tiles, smooth: each from the vector tile
+/// there (the same tiles and disk cache as a vector layer's).
+pub struct LineTiles {
+    /// The vector tiles.
+    pub src: crate::Source,
+    /// Which of their layers.
+    pub layer: String,
+    /// The lines' color.
+    pub color: (u8, u8, u8),
+    /// The zooms drawn, no deeper than the vector tiles go: closer in, drawing a tile per view
+    /// tile would fetch and stroke dozens at once.
+    pub zooms: std::ops::RangeInclusive<u8>,
+}
+
+impl crate::raster::TileRender for LineTiles {
+    fn render(&self, z: u8, x: u32, y: u32, size: u32) -> Option<Vec<u8>> {
+        if !self.zooms.contains(&z) {
+            return None;
+        }
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let bytes = handle.block_on(self.src.tile(z, x, y)).ok()??;
+        let tile = crate::mvt::decode(&bytes).ok()?;
+        let n = (1u64 << z) as f64;
+        // Wider lines closer in.
+        let width = match z {
+            ..=10 => 1.2,
+            11..=14 => 1.8,
+            _ => 2.6,
+        };
+        let mut shape = Shape::lines(self.color, width, false);
+        for layer in tile.layers.iter().filter(|l| l.name == self.layer) {
+            let e = layer.extent.max(1) as f64;
+            for part in layer.features.iter().flat_map(|f| &f.geometry) {
+                let line: Vec<(f64, f64)> = part.iter().map(|p| ((x as f64 + p[0] as f64 / e) / n, (y as f64 + p[1] as f64 / e) / n)).collect();
+                if line.len() >= 2 {
+                    shape.add_world(line);
+                }
+            }
+        }
+        let areas = AreaTiles::default();
+        areas.set(vec![shape]);
+        crate::raster::TileRender::render(&areas, z, x, y, size)
+    }
+}
+

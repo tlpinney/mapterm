@@ -26,6 +26,12 @@ pub enum ToPlugin {
     Click(String, f64, f64, usize),
     /// Another of its layers to show from now on.
     Layer(String),
+    /// Where you are (longitude, latitude), to a plugin that asks for it.
+    You(f64, f64),
+    /// One of the choices it offered in the finder, picked.
+    Choose(String),
+    /// A key pressed that the panel shown takes: the panel's id, and the key (see [`Panel::keys`]).
+    Key(String, String),
 }
 
 impl ToPlugin {
@@ -36,6 +42,9 @@ impl ToPlugin {
             ToPlugin::Select(id, width) => json!({"type": "select", "id": id, "width": width}),
             ToPlugin::Click(id, lon, lat, width) => json!({"type": "click", "id": id, "lon": lon, "lat": lat, "width": width}),
             ToPlugin::Layer(layer) => json!({"type": "layer", "layer": layer}),
+            ToPlugin::You(lon, lat) => json!({"type": "you", "lon": lon, "lat": lat}),
+            ToPlugin::Choose(id) => json!({"type": "choose", "id": id}),
+            ToPlugin::Key(id, key) => json!({"type": "key", "id": id, "key": key}),
         };
         format!("{v}\n")
     }
@@ -46,6 +55,17 @@ impl ToPlugin {
 pub enum FromPlugin {
     /// The whole layer (a FeatureCollection), in place of the last.
     Data(Json),
+    /// Things that move: where they were or will be, and when.
+    Moving(crate::moving::Update),
+    /// What the finder offers besides the things themselves, in place of the last.
+    Choices(Vec<Choice>),
+    /// Who to credit, in place of its attribution.
+    Credit(String),
+    /// Vector tiles to draw from.
+    Tiles(Tiles),
+    /// A place to take the map to (longitude, latitude, and a zoom to be at least at), about
+    /// what's selected.
+    Fly(f64, f64, f64),
     /// What its colors and symbols mean, in place of the last ones.
     Legends(Vec<Legend>),
     /// Pictures at different times, in place of the last ones.
@@ -58,6 +78,24 @@ pub enum FromPlugin {
     Error(String),
 }
 
+/// Something to pick in the finder: a way to show fewer of a plugin's things (a country's
+/// satellites).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Choice {
+    /// What the plugin is told when it's picked.
+    pub id: String,
+    /// What it's called.
+    pub name: String,
+    /// A few words beside it.
+    pub detail: String,
+    /// What it's found by, each on its own; its name, if there are none.
+    pub words: Vec<String>,
+    /// Added to its score, to put it above or below other matches.
+    pub boost: i32,
+    /// Listed before anything's typed.
+    pub first: bool,
+}
+
 /// What the side panel shows for a feature.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Panel {
@@ -67,6 +105,46 @@ pub struct Panel {
     pub title: String,
     /// Its lines, top to bottom.
     pub lines: Vec<TextLine>,
+    /// A picture above them: a JPEG or PNG file (empty: one that's coming).
+    pub image: Option<String>,
+    /// Room for the picture: most of the map's width.
+    pub wide: bool,
+    /// The keys the plugin is told of while the panel is up, each with what it does for the
+    /// panel's last line (empty: not listed). `esc` goes to it once, to go back a step; the
+    /// next closes the panel whatever the plugin does.
+    pub keys: Vec<(String, String)>,
+}
+
+/// Vector tiles a plugin draws from (where there are street-level photos).
+#[derive(Clone, PartialEq)]
+pub struct Tiles {
+    /// With `{z}`, `{x}` and `{y}`. It may hold the user's key: never in a message.
+    pub url: String,
+    /// The deepest there are.
+    pub max_zoom: u8,
+    /// How to draw them: MapLibre style layers, with their `source-layer`.
+    pub style: Vec<Json>,
+    /// Lines to draw smooth, where the terminal shows images.
+    pub smooth: Option<Smooth>,
+}
+
+impl std::fmt::Debug for Tiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tiles").field("max_zoom", &self.max_zoom).finish_non_exhaustive()
+    }
+}
+
+/// Lines of vector tiles drawn as smooth images.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Smooth {
+    /// The tiles' layer that has them.
+    pub layer: String,
+    /// Their color.
+    pub color: (u8, u8, u8),
+    /// From this zoom.
+    pub min_zoom: u8,
+    /// To this one, where `style`'s own lines take over.
+    pub until: f64,
 }
 
 /// A line of text from a plugin; an empty one is a gap.
@@ -86,6 +164,8 @@ pub struct TextLine {
     pub bold: bool,
     /// Dim.
     pub dim: bool,
+    /// Clicked, the map flies there (longitude, latitude).
+    pub go: Option<(f64, f64)>,
     /// More on the same line, each with its own look.
     pub more: Vec<TextLine>,
 }
@@ -119,8 +199,35 @@ impl TextLine {
             color: color(&v["color"]),
             bold: v["bold"] == true,
             dim: v["dim"] == true,
+            go: v["go"][0].as_f64().zip(v["go"][1].as_f64()).filter(|(lon, lat)| lon.abs() <= 180.0 && lat.abs() <= 90.0),
         }
     }
+}
+
+/// `text` with each `{clock:UNIX}` in it (a time, Unix seconds) written as `hhmm` writes it: a
+/// plugin doesn't know the viewer's time zone.
+pub fn clocks(text: &str, hhmm: impl Fn(f64) -> String) -> std::borrow::Cow<'_, str> {
+    const OPEN: &str = "{clock:";
+    if !text.contains(OPEN) {
+        return text.into();
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(OPEN) {
+        out.push_str(before);
+        match after.split_once('}').and_then(|(t, tail)| Some((t.parse::<f64>().ok().filter(|t| t.is_finite())?, tail))) {
+            Some((t, tail)) => {
+                out.push_str(&hhmm(t));
+                rest = tail;
+            }
+            None => {
+                out.push_str(OPEN);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.into()
 }
 
 impl FromPlugin {
@@ -146,13 +253,50 @@ impl FromPlugin {
                     })
                     .collect(),
             ),
+            "moving" => FromPlugin::Moving(crate::moving::Update::parse(&mut v)?),
+            "choices" => FromPlugin::Choices(
+                list(&v["choices"])
+                    .iter()
+                    .take(1000)
+                    .map(|c| Choice {
+                        id: text(&c["id"], 200),
+                        name: text(&c["name"], 100),
+                        detail: text(&c["detail"], 100),
+                        words: list(&c["words"]).iter().take(20).map(|w| text(w, 300)).collect(),
+                        boost: c["boost"].as_i64().unwrap_or(0).clamp(-1000, 100_000) as i32,
+                        first: c["first"] == true,
+                    })
+                    .collect(),
+            ),
+            "credit" => FromPlugin::Credit(text(&v["text"], 200)),
             "frames" => FromPlugin::Frames(crate::frames::Frames::parse(&v)?),
             "status" => FromPlugin::Status(TextLine::parse(&v)),
             "panel" => FromPlugin::Panel(Panel {
                 id: text(&v["id"], 200),
                 title: text(&v["title"], 60),
                 lines: list(&v["lines"]).iter().take(500).map(TextLine::parse).collect(),
+                image: v["image"].as_str().map(str::to_string),
+                wide: v["wide"] == true,
+                keys: list(&v["keys"]).iter().take(20).map(|k| (text(&k["key"], 20), text(&k["does"], 30))).filter(|k| !k.0.is_empty()).collect(),
             }),
+            "tiles" => {
+                let url = v["url"].as_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")).context("tiles: no url")?;
+                let s = &v["smooth"];
+                FromPlugin::Tiles(Tiles {
+                    url: url.to_string(),
+                    max_zoom: v["max_zoom"].as_u64().unwrap_or(14).min(22) as u8,
+                    style: list(&v["style"]),
+                    smooth: s["layer"].as_str().zip(color(&s["color"])).and_then(|(layer, c)| {
+                        let Color::Rgb(r, g, b) = c else { return None };
+                        let (min_zoom, until) = (s["min_zoom"].as_u64().unwrap_or(0).min(22) as u8, s["until"].as_f64().unwrap_or(24.0));
+                        Some(Smooth { layer: layer.to_string(), color: (r, g, b), min_zoom, until })
+                    }),
+                })
+            }
+            "fly" => {
+                let n = |k: &str, max: f64| v[k].as_f64().filter(|x| x.abs() <= max).with_context(|| format!("fly: no {k}"));
+                FromPlugin::Fly(n("lon", 180.0)?, n("lat", 90.0)?, v["zoom"].as_f64().unwrap_or(0.0).clamp(0.0, 22.0))
+            }
             "error" => FromPlugin::Error(text(&v["message"], 500)),
             _ => return Ok(None),
         }))
@@ -225,6 +369,25 @@ pub fn in_force(f: &Json, t: f64) -> bool {
     p["from"].as_f64().is_none_or(|from| t >= from) && p["to"].as_f64().is_none_or(|to| t < to)
 }
 
+/// The map layers that draw a plugin's [`Tiles`] from source `source`; where `smooth` ones are
+/// images, its own lines for them only from where those end.
+pub fn tile_layers(source: &str, t: &Tiles, images: bool) -> Result<Vec<StyleLayer>> {
+    t.style
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut l = l.clone();
+            let o = l.as_object_mut().context("a style layer isn't an object")?;
+            o.insert("id".into(), json!(format!("{source}-{i}")));
+            o.insert("source".into(), json!(source));
+            if let Some(s) = t.smooth.as_ref().filter(|s| images && o.get("source-layer").is_some_and(|x| *x == s.layer)) {
+                o.insert("minzoom".into(), json!(s.until));
+            }
+            Ok(StyleLayer::from_json(&l)?.0)
+        })
+        .collect()
+}
+
 /// The map layers a plugin's `style` asks for (MapLibre style layers), drawing source
 /// `source`: ids prefixed with it, so plugins can't clash with the map or each other. With
 /// what couldn't be used, for the log.
@@ -236,7 +399,8 @@ pub fn style_layers(source: &str, style: &[Json]) -> Result<(Vec<StyleLayer>, Ve
         let own = l["id"].as_str().map_or_else(|| i.to_string(), str::to_string);
         let o = l.as_object_mut().context("a style layer isn't an object")?;
         o.insert("id".into(), json!(format!("{source}-style-{own}")));
-        o.insert("source".into(), json!(source));
+        let moving = o.get("source").is_some_and(|s| s == "moving");
+        o.insert("source".into(), json!(if moving { format!("{source}-moving") } else { source.to_string() }));
         o.remove("source-layer");
         let (layer, w) = StyleLayer::from_json(&l)?;
         layers.push(layer);
@@ -248,6 +412,36 @@ pub fn style_layers(source: &str, style: &[Json]) -> Result<(Vec<StyleLayer>, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panel_can_have_a_picture_and_keys() {
+        let said = FromPlugin::parse(r#"{"type": "panel", "id": "a", "title": "t", "image": "/x.jpg", "wide": true, "keys": [{"key": "tab", "does": "next"}, {"key": "w"}, {}]}"#);
+        let Ok(Some(FromPlugin::Panel(p))) = said else { panic!("{said:?}") };
+        assert_eq!((p.image.as_deref(), p.wide), (Some("/x.jpg"), true));
+        assert_eq!(p.keys, [("tab".to_string(), "next".to_string()), ("w".to_string(), String::new())]);
+        assert_eq!(ToPlugin::Key("a".into(), "tab".into()).line(), "{\"id\":\"a\",\"key\":\"tab\",\"type\":\"key\"}\n");
+    }
+
+    #[test]
+    fn tiles_keep_their_key_and_give_way_to_smooth_lines() {
+        let said = r##"{"type": "tiles", "url": "https://t.example/{z}/{x}/{y}?key=s3cret", "max_zoom": 14,
+            "smooth": {"layer": "ways", "color": "#05cb63", "min_zoom": 6, "until": 15},
+            "style": [{"type": "circle", "source-layer": "dots"}, {"type": "line", "source-layer": "ways", "minzoom": 6}]}"##.replace('\n', " ");
+        let Ok(Some(FromPlugin::Tiles(t))) = FromPlugin::parse(&said) else { panic!() };
+        assert!(!format!("{t:?}").contains("s3cret"));
+        let zooms = |images| tile_layers("p", &t, images).unwrap().iter().map(|l| l.min_zoom).collect::<Vec<_>>();
+        assert_eq!(zooms(false)[1], 6.0);
+        assert_eq!(zooms(true)[1], 15.0);
+        assert!(FromPlugin::parse(r#"{"type": "tiles", "url": "file:///etc/passwd"}"#).is_err());
+    }
+
+    #[test]
+    fn clock_times_are_the_viewers() {
+        let at = |t: f64| format!("<{t}>");
+        assert_eq!(clocks("lands {clock:100} or {clock:200.5}.", at), "lands <100> or <200.5>.");
+        assert_eq!(clocks("{clock:x} {clock:5", at), "{clock:x} {clock:5");
+        assert_eq!(clocks("plain {braces}", at), "plain {braces}");
+    }
 
     #[test]
     fn says() {
