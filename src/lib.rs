@@ -73,9 +73,7 @@ pub mod ais;
 pub mod areas;
 pub mod basemaps;
 pub mod cache;
-pub mod census;
 pub mod clock;
-pub mod closures;
 pub mod cluster;
 pub mod describe;
 pub mod events;
@@ -135,7 +133,6 @@ pub mod timeline;
 pub mod timeseries;
 pub mod upperair;
 pub mod ws;
-pub mod zip;
 
 pub use interact::{Click, Controller};
 pub use layer::{CustomLayer, DrawContext, Markers, PickContext};

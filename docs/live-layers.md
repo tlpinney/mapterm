@@ -1,7 +1,7 @@
 # Live layers
 
 Things that move or change while the map is open: where you are, aircraft, ships and
-satellites, weather, road closures, and what plugins add.
+satellites, weather, directions, and what plugins add.
 
 > **Disclaimer.** mapterm shows other people's data as they publish it, and that data can be
 > late, incomplete or wrong. mapterm is not for navigation, flight planning or emergencies:
@@ -173,40 +173,6 @@ magenta ┃), `,` and `.` step from one to the next, space plays them, `<` and `
 backward and forward, and `.` at the newest goes back to live. It's "weather satellites"
 in `L`, to start while running and turn off and on.
 
-## Census
-
-`--census` (or "census" in `L`) answers a click on the map with the US Census Bureau's
-picture of the place: the census tract there (a neighborhood of a few thousand people),
-the town, county and state it's in, its land area, and its outline on the map. All
-public domain, from the [Census Geocoder](https://geocoding.geo.census.gov) and
-[TIGERweb](https://tigerweb.geo.census.gov), with no key.
-
-With a Census Data API key (free: [sign up](https://api.census.gov/data/key_signup.html),
-then `--census-key-cmd 'pass census/key'` or `CENSUS_API_KEY`), the panel adds a profile
-from the American Community Survey 5-year estimates, the tract beside its county and
-state: population and density, median age, household income and income per person, the
-share in poverty, with a bachelor's degree or more, owner-occupied homes, median rent and
-home value, working from home, the average commute, and born abroad. Small tracts' ACS
-figures have wide margins of error; the county and state columns are there to compare.
-Outlines are kept 90 days and profiles 30 in `~/.cache/mapterm/census`.
-
-`--census-map [MEASURE]` shades the map instead: every county when zoomed out, and from
-zoom 8 every census tract of the states in view, in seven classes (quantiles: about as
-many areas in each) by `density` (the default), `income`, `age`, `rent`, `home-value`,
-`poverty`, `degree`, `wfh` or `population`, with a legend; `C` steps through them. It
-needs no key: it reads the Census Bureau's bulk files, the ACS 5-year tables (2020-2024),
-each the whole country in one 18-27 MB download, and the 2024 cartographic boundary files
-(counties 12 MB, a state's tracts 1-4 MB). Each is downloaded once and kept; of a table,
-only its county and tract rows (about 2 MB). Clicking an area gives its profile, as with
-`--census`.
-
-From zoom 12, `density`, `income`, `poverty` and `population` go a level finer, to block
-groups (a few hundred to a few thousand people each), from the ACS 2020-2024 block groups
-joined to their 2024 shapes that [Source Cooperative](https://source.coop/cboettig/census/acs-2020-2024/blockgroup)
-publishes as PMTiles (public domain): streamed a tile at a time and kept in mapterm's tile
-cache, colored in the tracts' classes so the colors mean the same as you zoom in. The
-other measures aren't in those tiles and stay at tracts.
-
 ## Street-level photos
 
 `--streetview` shows street-level photos from [Mapillary](https://www.mapillary.com)
@@ -366,62 +332,13 @@ entity's availability): live, that's now; with `--radar` paused or playing, the 
 time. The NWS lists only alerts still active, so ones that ended within the radar's two
 hours don't come back.
 
-## Road closures
-
-```
-mapterm --closures --at 39.2,-76.8 -z 8
-mapterm --closures --at 39.68,-76.38 -z 13     # one county's closures, close in
-```
-
-Road closures and work zones from county, city and state feeds (public, no key):
-
-| Source | What |
-|---|---|
-| Maryland's road closure system (MD iMAP / MDOT SHA) | closures counties and cities enter: construction, accidents, parades, special events, farmers markets, block parties; active, and planned ones a week ahead |
-| Montgomery County DOT | its closures, in the same form |
-| Prince William County, VA | its road closures and incidents |
-| Fairfax County, VA | its emergency management office's road hazards and restrictions (the service has been failing its queries; mapterm tries it each time, and says once if it fails) |
-| MDOT SHA, DelDOT, NJDOT / TRANSCOM | work zones in the national WZDx format |
-| VDOT (Virginia), with your own token | its WZDx work zones and its road closures (VaTraffic: construction, incidents, events, with the 511 text), from SmarterRoads |
-
-Each is a line along the road where the source gives one, else a point. Red is a road
-closed, orange restricted access (emergency or local only), amber lanes closed, yellow
-other work zones, and purple a closure planned in the next week. The status line counts
-them (━ 504 closures · 18 planned), and the legend by impact. Where a WZDx feed says all
-lanes are open (or doesn't say) but its description says a lane is closed, the description
-wins.
-
-Click one for the road and cross streets, how much is closed, why (construction, accident,
-parade...), the direction, when, the county or city, the text given, and the source. Every
-feed is asked every 5 minutes.
-
-Virginia's work zones need your own SmarterRoads token: register (free) at
-smarterroads.vdot.virginia.gov, subscribe to the "WorkZone Data eXchange (WZDx)" and "VDOT
-Road Closures" datasets, and either one's Details page shows your token. Keep it in your password manager and give mapterm a
-command that prints it (or set `VDOT_SMARTERROADS_TOKEN`):
-
-```sh
-mapterm --closures --vdot-key-cmd 'pass show vdot/smarterroads-token'
-```
-
-VDOT's agreement doesn't allow sharing a token, so each user registers; mapterm sends it
-only to VDOT's feed and never prints it.
-
-With `--closures` (and no other map asked for) the roads are rendered: Esri's Dark Gray
-Canvas goes underneath as an image (quiet greys made for overlays; Esri's terms apply), and
-the vector map starts on labels only, so road and place names from `mapterm-roads` sit on
-Esri's roads (`v` cycles all, labels only, off). With `--raster` of your own, a `--style`,
-a source or `--light`, that's your map instead; `mapterm-roads` alone draws every road and
-name in greys and cool whites by class with county lines and no warm colors, the closures'.
-For the vector roads as real lines with their widths, `MAPTERM_PIXELS=1` (experimental,
-kitty-graphics terminals). DC, Arlington, Alexandria and Loudoun publish no live
-closures; Virginia's statewide feed needs a key.
-
 ## Plugins
 
 ```
 mapterm --plugin quakes --at 20,-150 -z 2   # earthquakes, the past day
 mapterm --plugin quakes:week                # another of its layers
+mapterm --plugin closures --at 39.2,-76.8 -z 8  # road closures and work zones, MD, VA, DE, NJ
+mapterm --plugin census:income --at 38.9,-77 -z 9 # areas shaded by a measure; C for the next
 mapterm --plugin fires --at 40,-112 -z 4    # US wildfires and their perimeters
 mapterm --plugin tfrs --at 38.9,-77.03 -z 8 # FAA flight restrictions
 mapterm --plugin outages --at 39.6,-76.6 -z 7   # power outages, Pennsylvania and Maryland
@@ -436,11 +353,20 @@ protocol to write one. They're listed in `L` (on and off) and `D` (how each is d
 installed but not running are in `L` too, and enter starts one. Listing them runs nothing.
 The legend, status line and panels they bring show like any other layer's.
 
+Some plugins read a key of yours from the environment: `CENSUS_API_KEY`, or
+`VDOT_SMARTERROADS_TOKEN` for Virginia's road closures. Set the variable, or keep the key in
+your password manager and name a command that prints it; only a plugin that asks for that key
+gets it:
+
+```
+mapterm --plugin census --plugin-key CENSUS_API_KEY 'pass census/key'
+```
+
 ## Directions
 
 ```
 mapterm --route 'Alexandria, VA' 'Annapolis, MD'
-mapterm --route here 38.98,-76.49 --closures       # from where you are, around closed roads
+mapterm --route here 38.98,-76.49 --plugin closures # from where you are, around closed roads
 mapterm --route here 'Great Falls Park' --route-mode bike
 ```
 
@@ -453,7 +379,7 @@ Valhalla gives up to three routes: the fastest is picked, the others are drawn d
 panel lists each with its time, distance and main road; `1`–`3` picks one.
 `--route-mode` is `car` (the default), `bike` or `walk`.
 
-With `--closures`, routes avoid the closed roads near the trip: once the closures are in,
+With `--plugin closures`, routes avoid the closed roads near the trip: once the closures are in,
 the route is asked for again leaving those roads out, and the panel says how many points it
 avoided. Times are estimates, without traffic.
 

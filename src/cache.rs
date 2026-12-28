@@ -123,7 +123,7 @@ fn paths_of(root: &Path, name: &str) -> Vec<PathBuf> {
         _ => {
             let top = entries(root).into_iter().filter(|p| is_old_folder(p));
             let raster = entries(&root.join("raster")).into_iter().filter(|p| is_old_folder(p));
-            top.chain(raster).chain(["geoparquet", "outages", "fcc", "tfrs"].into_iter().flat_map(dir)).collect()
+            top.chain(raster).chain(["geoparquet", "outages", "fcc", "tfrs", "census"].into_iter().flat_map(dir)).collect()
         }
     }
 }

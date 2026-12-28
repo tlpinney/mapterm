@@ -149,13 +149,10 @@ pub const LIVE: &[Live] = &[
     Live { key: "satellites", label: "satellites", detail: "orbits from CelesTrak" },
     Live { key: "balloons", label: "weather balloons", detail: "radiosondes, SondeHub" },
     Live { key: "mapillary", label: "street view", detail: "Mapillary photos: where, and click for one" },
-    Live { key: "census", label: "census", detail: "US tracts: people and homes where you click" },
-    Live { key: "census-map", label: "census map", detail: "counties and tracts shaded by a measure · C" },
     Live { key: "radar", label: "radar", detail: "rain and snow · R" },
     Live { key: "sky", label: "weather satellites", detail: "GOES, Himawari or VIIRS pictures (NASA)" },
     Live { key: "scenes", label: "image history", detail: "Sentinel-2 and Landsat images of this spot, by date" },
     Live { key: "alerts", label: "weather alerts", detail: "NWS warnings and watches" },
-    Live { key: "closures", label: "road closures", detail: "closures and work zones" },
 ];
 
 /// The index in [`LIVE`] of the layer called `key`.

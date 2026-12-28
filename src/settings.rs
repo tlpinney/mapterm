@@ -64,8 +64,8 @@ mod tests {
 
     #[test]
     fn splits_like_a_shell() {
-        let t = "# defaults\n--raster esri-dark   --no-labels\n--census-key-cmd 'pass census/key' # mine\n--at \"38.9, -77.3\"\n";
-        assert_eq!(split(t), vec!["--raster", "esri-dark", "--no-labels", "--census-key-cmd", "pass census/key", "--at", "38.9, -77.3"]);
+        let t = "# defaults\n--raster esri-dark   --no-labels\n--plugin-key CENSUS_API_KEY 'pass census/key' # mine\n--at \"38.9, -77.3\"\n";
+        assert_eq!(split(t), vec!["--raster", "esri-dark", "--no-labels", "--plugin-key", "CENSUS_API_KEY", "pass census/key", "--at", "38.9, -77.3"]);
         assert!(file().ends_with("mapterm/config"));
     }
 }

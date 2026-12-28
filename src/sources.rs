@@ -78,8 +78,6 @@ pub fn live_desc(key: &str) -> Option<Desc> {
         "ships" => ("ships", "aisstream.io (AIS), streamed", TimeKind::Tracks, "AIS: aisstream.io"),
         "satellites" => ("satellites", "CelesTrak orbital elements; SatNOGS for radios", TimeKind::Computed, "Orbits: CelesTrak"),
         "balloons" => ("weather balloons", "SondeHub radiosondes, streamed", TimeKind::Tracks, "Radiosondes: SondeHub"),
-        "census-map" => ("census map", "ACS 5-year bulk tables and boundary files, kept once downloaded", TimeKind::Timeless, crate::census::CREDIT),
-        "census" => ("census", "Census Geocoder, TIGERweb, ACS 5-year (the profile with your key)", TimeKind::Timeless, crate::census::CREDIT),
         "mapillary" => ("street view", "Mapillary coverage tiles (with your token)", TimeKind::Timeless, crate::mapillary::CREDIT),
         "radar" => ("radar", "RainViewer scans, the last two hours", TimeKind::Frames, crate::rainviewer::CREDIT),
         "scenes" => (
@@ -90,7 +88,6 @@ pub fn live_desc(key: &str) -> Option<Desc> {
         ),
         "sky" => ("weather satellites", "NASA GIBS: GOES and Himawari every 10 minutes, VIIRS daily", TimeKind::Frames, crate::gibs::CREDIT),
         "alerts" => ("weather alerts", "NWS api.weather.gov", TimeKind::Intervals, crate::nws::CREDIT),
-        "closures" => ("road closures", "state and county closure feeds, WZDx", TimeKind::Intervals, crate::closures::CREDIT),
         _ => return None,
     };
     Some(Desc { key: key.into(), title: title.into(), origin: origin.into(), time, live: true, latency: None, credit: credit.into() })

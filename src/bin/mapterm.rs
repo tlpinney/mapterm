@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 const USAGE: &str = "mapterm -- a map in your terminal
 
-usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--plugin NAME[:LAYER]] [--closures] [--route FROM TO] [--radar] [--alerts] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
+usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|URL] [--at LAT,LON|here] [-z ZOOM] [--adsb [FEED]] [--ais] [--sats [GROUPS]] [--sondes] [--plugin NAME[:LAYER]] [--route FROM TO] [--radar] [--alerts] [--proxy URL] [--light] [--no-labels] [--snapshot COLSxROWS [--format F | --pick COL,ROW]]
 
   SOURCE        .pmtiles file or URL, .mbtiles file, XYZ template with {z}/{x}/{y}, or
                 TileJSON URL, drawn with mapterm's terminal style (default: OpenFreeMap planet)
@@ -145,18 +145,13 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 text. Areas that name forecast zones fill in as their outlines arrive
                 (one a second, kept 90 days). With --radar, the alerts in force at the
                 radar's time
-  --closures    road closures and work zones (no key): Maryland's county and city closures
-                (construction, accidents, parades, special events; planned ones a week
-                ahead), Montgomery County, Prince William County, Fairfax County, and
-                MD, DE and NJ work zones; red closed, orange restricted, amber lanes,
-                purple planned. Click one for its road, reason, times and source
   --route FROM TO
                 directions, each end `here`, LAT,LON or a place to search for: the
                 route drawn on the map, its distance and time (no traffic) on the status
                 line, and the turn-by-turn steps in a panel (esc hides it, x clears the
                 route). Up to three routes, each with its time: the others dim, 1-3
-                picks one. With --closures, it avoids the closed roads. From Valhalla over
-                OpenStreetMap: FOSSGIS's public server, asked only when you ask, or
+                picks one. It avoids roads a plugin says are closed (--plugin closures).
+                From Valhalla over OpenStreetMap: FOSSGIS's public server, asked only when you ask, or
                 yours with --router URL (also MAPTERM_ROUTER). Or press d after a /
                 search: directions there from your location (else the map's center)
   --route-mode car|bike|walk
@@ -167,33 +162,16 @@ usage: mapterm [SOURCE | --style STYLE] [--geojson FILE|URL]... [--raster NAME|U
                 radio receivers (no key): ▲ climbing, ▼ falling, colored by altitude, with
                 their flight as a trail; click or Tab for readings, frequency and the
                 predicted landing
-  --census      US census data where the map is clicked: the tract (a few thousand
-                people), town, county and state there, the tract's outline, and a profile
-                of the people and homes there beside the county's and the state's
-                (population, density, age, income, poverty, degrees, ownership, rent,
-                home value, working from home, commute, born abroad) from the American
-                Community Survey 5-year estimates. Public domain; the place and outline
-                need no key, the profile a free Census API key
-                (api.census.gov/data/key_signup.html): --census-key-cmd 'pass census/key',
-                else CENSUS_API_KEY
-  --census-map [density|income|age|rent|home-value|poverty|degree|wfh|population]
-                counties (zoomed out) and census tracts (from zoom 8) shaded by a measure
-                from the ACS 5-year estimates (2020-2024), with a legend; C changes the
-                measure. From the Census Bureau's bulk files, no key: each table and
-                boundary file is downloaded once and kept in ~/.cache/mapterm/census.
-                Clicking an area gives its profile, as --census
   --streetview  street-level photos from Mapillary (CC BY-SA 4.0): click the map where
                 nothing else is and the panel shows the nearest photo (an image where the
                 terminal shows them), when and which way it was taken, who took it and its
                 page; tab steps through the others nearby. Needs your Mapillary client token
                 (register an app at mapillary.com/dashboard/developers):
                 --mapillary-key-cmd 'pass mapillary/token', else MAPILLARY_TOKEN
-  --vdot-key-cmd CMD
-                print your VDOT SmarterRoads token with a command (else
-                VDOT_SMARTERROADS_TOKEN): --closures adds Virginia's work zones. Free
-                registration at smarterroads.vdot.virginia.gov; subscribe to the WZDx
-                dataset, and its Details page shows your token. Your own: VDOT's
-                agreement doesn't allow sharing it
+  --plugin-key NAME CMD
+                a command that prints a key a plugin reads from the environment variable
+                NAME (else its value, if it's set): --plugin-key CENSUS_API_KEY
+                'pass census/key'. Only a plugin that asks for that key gets it
   --ais-key-cmd CMD
                 print the aisstream.io API key with a command (else AISSTREAM_API_KEY)
   --adsb-key-cmd CMD
@@ -270,7 +248,7 @@ pickers, in the middle of the map, fzf-style (typing filters, matched letters li
       providers once their key is set): space picks it, enter picks it and closes
   L   what's over it, each on or off (enter or space): the live layers (○ not started yet:
       enter starts it, as its option would at launch: aircraft from adsb.lol, balloons,
-      alerts, closures) and the plugins installed, imagery
+      alerts) and the plugins installed, imagery
       overlays (hillshade, Esri roads and places, NASA's daily picture), data layers,
       labels, the vector map over imagery, legends
   D   the data sources (live feeds and data files): how many features, when each last
@@ -343,12 +321,6 @@ struct Args {
     scenes_cloud: f64,
     /// --sondes: live weather balloons from SondeHub.
     sondes: bool,
-    /// --census: the US Census Bureau's profile of the tract where the map is clicked.
-    census: bool,
-    /// --census-key-cmd: prints the Census Data API key.
-    census_key_cmd: Option<String>,
-    /// --census-map [MEASURE]: counties and tracts shaded by a measure (its index).
-    census_map: Option<usize>,
     /// --overlay: what's drawn over imagery (0 roads and names, 1 names, 2 nothing).
     overlay: Option<u8>,
     /// --streetview: Mapillary's street-level photos where the map is clicked.
@@ -357,8 +329,6 @@ struct Args {
     mapillary_key_cmd: Option<String>,
     /// --alerts: US weather alerts from the NWS.
     alerts: bool,
-    /// --closures: road closures and work zones.
-    closures: bool,
     /// --route FROM TO: directions.
     route: Option<(String, String)>,
     /// --route-mode: car, bike or walk.
@@ -371,8 +341,6 @@ struct Args {
     ais_key_cmd: Option<String>,
     /// --plugin-key NAME CMD: commands that print the keys plugins read from NAME.
     plugin_keys: Vec<(String, String)>,
-    /// --vdot-key-cmd: prints the VDOT SmarterRoads token.
-    vdot_key_cmd: Option<String>,
     /// --adsb-key-cmd: prints the adsb.lol API key.
     adsb_key_cmd: Option<String>,
     /// --adsb-radius: the largest circle asked for, nautical miles.
@@ -436,12 +404,8 @@ fn args() -> Result<Args> {
         sondes: false,
         streetview: false,
         overlay: None,
-        census: false,
-        census_key_cmd: None,
-        census_map: None,
         mapillary_key_cmd: None,
         alerts: false,
-        closures: false,
         route: None,
         route_mode: mapterm::route::Mode::Car,
         router: None,
@@ -451,7 +415,6 @@ fn args() -> Result<Args> {
         sats_color: SatColor::Orbit,
         ais_key_cmd: None,
         plugin_keys: Vec::new(),
-        vdot_key_cmd: None,
         at_here: false,
         location_cmd: None,
         raster_headers: Vec::new(),
@@ -627,14 +590,9 @@ fn args() -> Result<Args> {
             "--nasa-balloons" => bail!("NASA's balloons are a plugin now: --plugin nasa-balloons (or nasa-balloons:all), from mapterm-plugins"),
             "--towers" => bail!("antenna structures are a plugin now: --plugin towers, from mapterm-plugins"),
             "--streetview" | "--mapillary" => a.streetview = true,
-            "--census" => a.census = true,
-            "--census-map" => {
-                // The measure is optional: take the next argument only if it names one.
-                let m = it.next_if(|n| mapterm::census::map_measure(n).is_some());
-                a.census_map = Some(m.and_then(|n| mapterm::census::map_measure(&n)).unwrap_or(0));
-                a.census = true;
-            }
-            "--census-key-cmd" => a.census_key_cmd = Some(it.next().context("--census-key-cmd CMD")?),
+            "--census" => bail!("the census is a plugin now: --plugin census:places, from mapterm-plugins"),
+            "--census-map" => bail!("the census map is a plugin now: --plugin census (or census:income, age, rent...), from mapterm-plugins"),
+            "--census-key-cmd" => bail!("now --plugin-key CENSUS_API_KEY 'CMD'"),
             "--mapillary-key-cmd" => a.mapillary_key_cmd = Some(it.next().context("--mapillary-key-cmd CMD")?),
             "--radar" => a.radar = true,
             "--scenes" | "--image-history" => {
@@ -653,7 +611,7 @@ fn args() -> Result<Args> {
             "--fires" | "--wildfires" => bail!("wildfires are a plugin now: --plugin fires, from mapterm-plugins"),
             "--floods" | "--rivers" | "--gauges" => bail!("river levels are a plugin now: --plugin floods, from mapterm-plugins"),
             "--tfrs" | "--tfr" | "--restrictions" => bail!("flight restrictions are a plugin now: --plugin tfrs, from mapterm-plugins"),
-            "--closures" | "--roads" | "--workzones" => a.closures = true,
+            "--closures" | "--roads" | "--workzones" => bail!("road closures are a plugin now: --plugin closures, from mapterm-plugins"),
             "--traffic" | "--speeds" => bail!("the Maryland traffic speeds are gone from mapterm"),
             "--route" | "--directions" => {
                 let from = it.next().context("--route FROM TO")?;
@@ -706,7 +664,7 @@ fn args() -> Result<Args> {
                 }
                 a.plugin_keys.push((name, it.next().context("--plugin-key NAME 'CMD'")?));
             }
-            "--vdot-key-cmd" => a.vdot_key_cmd = Some(it.next().context("--vdot-key-cmd CMD")?),
+            "--vdot-key-cmd" => bail!("now --plugin-key VDOT_SMARTERROADS_TOKEN 'CMD'"),
             "--adsb-key-cmd" => a.adsb_key_cmd = Some(it.next().context("--adsb-key-cmd CMD")?),
             "--adsb-radius" => {
                 let nm: f64 = it.next().context("--adsb-radius NM")?.parse().context("--adsb-radius NM")?;
@@ -816,10 +774,7 @@ fn live_sources(key: &str) -> &'static [&'static str] {
         "satellites" => &[SATS],
         "balloons" => &[BALLOONS, STATIONS, STATION_LINKS, STATION_AREAS, STATION_LINK_TILES, LAUNCH_SITES],
         "mapillary" => &[MLY, MLY_TILES],
-        "census" => &[CENSUS],
-        "census-map" => &[CMAP, CMAP_TILES, CMAP_BG],
         "alerts" => &[ALERTS, ALERT_TILES],
-        "closures" => &[CLOSURES, CLOSURE_TILES],
         _ => &[],
     }
 }
@@ -1283,13 +1238,6 @@ const SHIPS: &str = "ships";
 const BALLOONS: &str = "balloons";
 /// The stations receiving the balloons, and the lines from the selected balloon to them.
 const STATIONS: &str = "balloon-stations";
-/// The census tract clicked (with --census): its outline.
-const CENSUS: &str = "census-tract";
-/// The census map (--census-map): areas shaded by a measure, and their image tiles.
-const CMAP: &str = "census-map";
-const CMAP_TILES: &str = "census-map-tiles";
-/// The census map's block groups (vector tiles), close in.
-const CMAP_BG: &str = "census-map-bg";
 /// Where Mapillary has street-level photos (with --streetview).
 const MLY: &str = "mapillary-coverage";
 /// Its sequence lines as image tiles, where the terminal shows images.
@@ -1303,12 +1251,9 @@ const STATION_LINK_TILES: &str = "balloon-link-tiles";
 const LAUNCH_SITES: &str = "balloon-launch-sites";
 /// Their color: violet, apart from the stations' green and the predicted path's blue.
 const STATION_LINK_RGB: (u8, u8, u8) = (0xc0, 0x84, 0xfc);
-const CLOSURES: &str = "closures";
 const ROUTE: &str = "route";
 /// The route as an image tile layer (where the terminal shows images).
 const ROUTE_TILES: &str = "route-tiles";
-/// The closures' lines as image tiles drawn here (where the terminal shows images).
-const CLOSURE_TILES: &str = "closure-tiles";
 const BALLOON_TRAIL_IMAGE: u32 = 4_000_000_004;
 /// --sondes draws balloons this many seconds in the past (they report about once a second).
 const SONDE_DELAY: f64 = 5.0;
@@ -1580,7 +1525,7 @@ fn help_sections(on: HelpOn) -> Vec<(&'static str, Vec<(&'static str, &'static s
                 ("B", "places: fly to one, or save this spot"),
                 ("F", "features: fly to a named feature of the data and plugin layers"),
                 ("m", "mouse on or off (off: the terminal selects text and scrolls)"),
-                ("C", "the census map's next measure"),
+                ("C", "a plugin's next look at the same thing (the census map's measures)"),
                 ("1 2", "tabs: the map, a plugin's view of the picked feature (telemetry)"),
                 ("{ }", "the previous or next one, in a one-at-a-time layer (flights)"),
                 ("T", "how a plugin layer is drawn: its variants, then two side by side (tracks)"),
@@ -2457,52 +2402,6 @@ fn draw_alert(f: &mut ratatui::Frame, area: Rect, al: &mapterm::nws::Alert) {
     f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
 }
 
-/// The --closures panel for the selected closure.
-fn draw_closure(f: &mut ratatui::Frame, area: Rect, c: &mapterm::closures::Closure) {
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let now = unix_now();
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(if c.planned(now) { " planned road closure " } else { " road closure " });
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let (r, g, b) = mapterm::closures::rgb(c, now);
-    let key = |k: &str| Span::styled(format!(" {k:<9}"), dim);
-    let title = if c.road.is_empty() { c.event.clone() } else { c.road.clone() };
-    let mut l = vec![Line::from(Span::styled(format!(" {title}"), TStyle::new().fg(Color::Rgb(r, g, b)).add_modifier(Modifier::BOLD)))];
-    if !c.at.is_empty() {
-        l.push(Line::from(Span::raw(format!(" {}", c.at))));
-    }
-    l.push(Line::default());
-    l.push(Line::from(vec![key("closure"), Span::styled(c.impact.label(), TStyle::new().fg(Color::Rgb(r, g, b)))]));
-    if !c.event.is_empty() {
-        l.push(Line::from(vec![key("why"), Span::raw(c.event.clone())]));
-    }
-    if !c.direction.is_empty() {
-        l.push(Line::from(vec![key("direction"), Span::raw(c.direction.clone())]));
-    }
-    let when = match (c.start, c.end) {
-        (Some(s), Some(e)) => format!("{} to {}", day_hhmm(s), day_hhmm(e)),
-        (Some(s), None) => format!("since {}", day_hhmm(s)),
-        (None, Some(e)) => format!("until {}", day_hhmm(e)),
-        (None, None) => String::new(),
-    };
-    if !when.is_empty() {
-        l.push(Line::from(vec![key("when"), Span::raw(when)]));
-    }
-    if !c.jurisdiction.is_empty() {
-        l.push(Line::from(vec![key("where"), Span::raw(c.jurisdiction.clone())]));
-    }
-    if !c.text.is_empty() {
-        l.push(Line::default());
-        l.push(Line::from(Span::raw(format!(" {}", c.text))));
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(format!(" From {}. esc close", c.source), dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
 /// A route end: `here` (your location), `LAT,LON`, or a place to search for.
 async fn route_end(spec: &str, geo: &mapterm::geocode::Geocoder, location_cmd: Option<String>) -> std::result::Result<(f64, f64), String> {
     if spec.eq_ignore_ascii_case("here") {
@@ -3006,12 +2905,10 @@ fn apply_toggles(map: &mut Map, base: &std::collections::HashMap<String, bool>, 
     for id in ids {
         // Live aircraft stay up whatever the overlay shows: imagery with only the planes on
         // it is the clearest view of them.
-        // So do the other live layers: closures, plugins'.
-        let live = id == CLOSURE_TILES
-            || id == ROUTE_TILES
+        // So do the other live layers: plugins'.
+        let live = id == ROUTE_TILES
             || id == ROUTE
             || id == format!("{ROUTE}-line")
-            || [CLOSURES].iter().any(|l| id == *l || id.strip_prefix(l).is_some_and(|r| r.starts_with('-')))
             || [STATIONS, STATION_LINKS, LAUNCH_SITES].contains(&id.as_str())
             || id.starts_with(MLY)
             || id.starts_with(STATION_AREAS)
@@ -3049,64 +2946,13 @@ const STARTABLE: &[(&str, &str)] = &[
     ("aircraft", "--adsb"),
     ("balloons", "--sondes"),
     ("mapillary", "--streetview"),
-    ("census", "--census"),
-    ("census-map", "--census-map"),
     ("alerts", "--alerts"),
-    ("closures", "--closures"),
     ("radar", "--radar"),
     ("sky", "--sky"),
     ("scenes", "--scenes"),
     ("satellites", "--sats"),
     ("ships", "--ais"),
 ];
-
-/// The census tract outline: source and layers [`CENSUS`], under what moves.
-fn add_census(map: &mut Map) -> Result<()> {
-    map.add_source(CENSUS, empty_source()?)?;
-    let before = under(map, MOVING);
-    map.add_layers(mapterm::geojson::overlay_layers(CENSUS, Color::Rgb(0x2d, 0xd4, 0xbf), true), before.as_deref())
-}
-
-/// The census map's source and layers ([`CMAP`]): fills in each area's `color`, with an
-/// outline; where the terminal shows images, as tiles ([`CMAP_TILES`]), the braille ones
-/// hidden. Under the census tract outline, and what moves.
-fn add_census_map(map: &mut Map, tiles: &Arc<mapterm::areas::AreaTiles>) -> Result<()> {
-    let docs = [
-        serde_json::json!({"id": format!("{CMAP}-fill"), "type": "fill", "source": CMAP, "paint": {"fill-color": ["get", "color"], "fill-opacity": 0.55}}),
-        serde_json::json!({"id": format!("{CMAP}-line"), "type": "line", "source": CMAP, "paint": {"line-color": ["get", "color"], "line-width": 1}}),
-    ];
-    let layers: Vec<StyleLayer> = docs.iter().map(|d| StyleLayer::from_json(d).map(|l| l.0)).collect::<Result<_>>()?;
-    let before = under(map, &[CENSUS]).or_else(|| under(map, MOVING));
-    let fills = [format!("{CMAP}-fill"), format!("{CMAP}-line")];
-    let hide: Vec<&str> = fills.iter().map(String::as_str).collect();
-    let tiles = mapterm::kitty::supported()
-        .then(|| mapterm::areas::tile_source(tiles.clone(), "census-map", mapterm::census::CREDIT).map(|s| (CMAP_TILES, MapSource::raster(s), &hide[..])))
-        .transpose()?;
-    add_areas(map, CMAP, mapterm::census::CREDIT, layers, tiles, before.as_deref())
-}
-
-/// What the census map's downloads bring back.
-enum CmapEvent {
-    Counties(Result<Vec<mapterm::census::Shape>>),
-    States(Result<Vec<mapterm::census::Shape>>),
-    Tracts(String, Result<Vec<mapterm::census::Shape>>),
-    Table(String, Result<mapterm::census::Table>),
-    /// The block groups' tiles, opened.
-    BlockGroups(Result<Source>),
-}
-
-/// Fetch something for the census map in the background, once (`key` in `loading`).
-fn cmap_fetch<F>(key: String, loading: &mut std::collections::HashSet<String>, tx: &mpsc::UnboundedSender<CmapEvent>, fut: F)
-where
-    F: std::future::Future<Output = CmapEvent> + Send + 'static,
-{
-    if loading.insert(key) {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let _ = tx.send(fut.await);
-        });
-    }
-}
 
 /// Mapillary's coverage (where there are street-level photos) as source and layers [`MLY`],
 /// under what moves.
@@ -3200,7 +3046,7 @@ fn restyle_plugin(map: &mut Map, i: usize, layers: Vec<StyleLayer>, areas: bool,
 }
 
 /// What's drawn over the area layers (plugins' areas, alerts).
-const OVER_AREAS: &[&str] = &[CLOSURES, CLOSURE_TILES, ROUTE, ROUTE_TILES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
+const OVER_AREAS: &[&str] = &[ROUTE, ROUTE_TILES, SHIPS, BALLOONS, TRAILS, AIRCRAFT, SATS];
 
 /// An empty GeoJSON source.
 fn empty_source() -> Result<MapSource> {
@@ -3229,22 +3075,6 @@ fn add_points(map: &mut Map, id: &str, credit: &str, layer: StyleLayer, before: 
     map.add_source(id, empty_source()?)?;
     map.set_attribution(id, credit)?;
     map.add_layers(vec![layer], before)
-}
-
-/// The road closures' layers: the lines under `lines_before` and, where the terminal shows
-/// images, their tiles under `tiles_before` (the braille lines stay, hidden, for clicking).
-fn add_closures(map: &mut Map, tiles: &Arc<mapterm::areas::AreaTiles>, tiles_before: Option<&str>, lines_before: Option<&str>) -> Result<()> {
-    map.add_source(CLOSURES, empty_source()?)?;
-    map.set_attribution(CLOSURES, mapterm::closures::CREDIT)?;
-    if mapterm::kitty::supported() {
-        map.add_source(CLOSURE_TILES, MapSource::raster(mapterm::areas::tile_source_to(tiles.clone(), "closures", mapterm::closures::CREDIT, 18)?))?;
-        map.add_layers(vec![StyleLayer::raster(CLOSURE_TILES, CLOSURE_TILES)], tiles_before)?;
-    }
-    map.add_layers(mapterm::closures::layers(CLOSURES)?, lines_before)?;
-    if mapterm::kitty::supported() {
-        map.set_visibility(&format!("{CLOSURES}-line"), false)?;
-    }
-    Ok(())
 }
 
 /// The weather balloons over the stations receiving them and the lines between, all under
@@ -3334,24 +3164,6 @@ fn spawn_alerts(
                     None => return,
                 },
             }
-        }
-    });
-}
-
-/// --closures: every feed every 5 minutes (Virginia's with your SmarterRoads token).
-fn spawn_closures(cltx: mpsc::UnboundedSender<(usize, std::result::Result<Vec<mapterm::closures::Closure>, String>)>, vdot_token: Option<String>) {
-    tokio::spawn(async move {
-        loop {
-            for (i, feed) in mapterm::closures::FEEDS.iter().enumerate() {
-                if feed.vdot && vdot_token.is_none() {
-                    continue;
-                }
-                let r = mapterm::closures::fetch(feed, vdot_token.as_deref()).await.map_err(|e| format!("{e:#}"));
-                if cltx.send((i, r)).is_err() {
-                    return;
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(300)).await;
         }
     });
 }
@@ -4081,83 +3893,6 @@ fn nearest_report(line: &serde_json::Value, t: f64) -> Option<(f64, f64)> {
     }
 }
 
-/// The census tract clicked, and its profiles once in (or why they aren't).
-type CensusPick = (mapterm::census::Place, Option<Result<[mapterm::census::Profile; 3], String>>);
-
-/// What the census lookups bring back.
-enum CensusEvent {
-    /// Where the click was, in census geography.
-    Place(Result<mapterm::census::Place>),
-    /// A tract's outline (its GEOID, GeoJSON geometry).
-    Outline(String, Result<serde_json::Value>),
-    /// The tract's, county's and state's profiles (the tract's GEOID).
-    Profiles(String, Result<[mapterm::census::Profile; 3]>),
-}
-
-/// The census panel: where the click was (tract, town, county, state, land area), then a
-/// table of the tract against its county and state, or why there isn't one.
-fn draw_census(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    place: &mapterm::census::Place,
-    profiles: Option<&Result<[mapterm::census::Profile; 3], String>>,
-    keyed: bool,
-) {
-    use mapterm::census::{MEASURES, show};
-    use ratatui::style::Modifier;
-    use ratatui::widgets::{Borders, Wrap};
-    let dim = TStyle::new().fg(Color::DarkGray);
-    let teal = TStyle::new().fg(Color::Rgb(0x2d, 0xd4, 0xbf));
-    let block = Block::new().borders(Borders::LEFT).border_style(dim).title(" census ");
-    let inner = block.inner(area);
-    f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(block, area);
-    let km2 = |m2: f64| if m2 >= 1e7 { format!("{:.0} km²", m2 / 1e6) } else { format!("{:.2} km²", m2 / 1e6) };
-    let mut l = vec![Line::from(Span::styled(format!(" {}", place.tract.name), teal.add_modifier(Modifier::BOLD)))];
-    let mut where_ = Vec::new();
-    if let Some(t) = &place.town {
-        where_.push(t.name.clone());
-    }
-    where_.push(place.county.name.clone());
-    where_.push(place.state.name.clone());
-    l.push(Line::from(Span::raw(format!(" {}", where_.join(", ")))));
-    l.push(Line::from(Span::styled(format!(" {} of land · tract {}", km2(place.tract.land_m2), place.tract.geoid), dim)));
-    l.push(Line::default());
-    match profiles {
-        None if !keyed => {
-            l.push(Line::from(Span::styled(" The numbers come from the Census Bureau's API, which", dim)));
-            l.push(Line::from(Span::styled(" wants a free key:", dim)));
-            l.push(Line::from(Span::styled(format!(" {}", mapterm::census::KEY_SIGNUP), TStyle::new().fg(Color::Rgb(127, 178, 255)))));
-            l.push(Line::from(Span::styled(" then CENSUS_API_KEY or --census-key-cmd", dim)));
-        }
-        None => l.push(Line::from(Span::styled(" looking it up…", dim))),
-        Some(Err(e)) => l.push(Line::from(Span::styled(format!(" {e}"), dim))),
-        Some(Ok([tract, county, state])) => {
-            let col = 12usize;
-            l.push(Line::from(vec![
-                Span::styled(format!(" {:<19}", ""), dim),
-                Span::styled(format!("{:>col$}", "tract"), teal),
-                Span::styled(format!("{:>col$}", "county"), dim),
-                Span::styled(format!("{:>col$}", "state"), dim),
-            ]));
-            for (i, (label, kind, ..)) in MEASURES.iter().enumerate() {
-                let v = |p: &mapterm::census::Profile| show(*kind, p.values.get(i).copied().flatten());
-                l.push(Line::from(vec![
-                    Span::styled(format!(" {label:<19}"), dim),
-                    Span::styled(format!("{:>col$}", v(tract)), TStyle::new().add_modifier(Modifier::BOLD)),
-                    Span::raw(format!("{:>col$}", v(county))),
-                    Span::raw(format!("{:>col$}", v(state))),
-                ]));
-            }
-            l.push(Line::default());
-            l.push(Line::from(Span::styled(format!(" ACS 5-year estimates, {}–{}", tract.year - 4, tract.year), dim)));
-        }
-    }
-    l.push(Line::default());
-    l.push(Line::from(Span::styled(format!(" {} · esc close", mapterm::census::CREDIT), dim)));
-    f.render_widget(Paragraph::new(l).wrap(Wrap { trim: false }), inner);
-}
-
 /// --plugin: what `mapterm-NAME --describe` says, as far as the viewer needs it.
 struct PluginInfo {
     title: String,
@@ -4538,14 +4273,14 @@ fn spawn_radar(rvtx: mpsc::UnboundedSender<Result<mapterm::rainviewer::Scans>>) 
 async fn main() -> Result<()> {
     let mut a = args()?;
     // Live or hazard data on the map: the disclaimer shows with the credits.
-    let live_data = |a: &Args| a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.radar || a.alerts || a.closures;
+    let live_data = |a: &Args| a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || a.radar || a.alerts;
     // The basemap a plugin is best over, where nothing else says.
     let asked = if a.style.is_none() && a.source.is_none() && !a.light { plugin_basemap(&a.plugins).await } else { None };
     let suits = |b: &str| asked.as_deref() == Some(b);
-    // Road closures over rendered roads: Esri's Dark Gray Canvas underneath (quiet greys,
+    // Road closures and the like (a plugin that says so) over rendered roads: Esri's Dark Gray Canvas underneath (quiet greys,
     // made for overlays, no labels of its own), with mapterm's road and place names on top;
     // unless another map was asked for.
-    let closures_raster = (a.closures || suits("roads")) && a.raster.is_none() && a.source.is_none() && a.style.is_none() && !a.light;
+    let closures_raster = suits("roads") && a.raster.is_none() && a.source.is_none() && a.style.is_none() && !a.light;
     if closures_raster {
         a.raster = Some("esri-dark".into());
     }
@@ -4637,7 +4372,7 @@ async fn main() -> Result<()> {
         // satellites alone, the aviation style; unless --light.
         if (a.radar || a.alerts || suits("weather")) && a.source.is_none() && !a.light {
             map = Map::weather(src, schema)?;
-        } else if (a.closures || suits("roads")) && a.source.is_none() && !a.light {
+        } else if suits("roads") && a.source.is_none() && !a.light {
             map = Map::roads(src, schema)?;
         } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || suits("aviation")) && a.source.is_none() && !a.light {
             map = Map::aviation(src, schema)?;
@@ -4659,7 +4394,7 @@ async fn main() -> Result<()> {
     let default_dark = a.style.is_none() && a.source.is_none() && !a.light;
     if (a.radar || a.alerts || suits("weather")) && default_dark {
         styles.push(WEATHER.to_string());
-    } else if (a.closures || suits("roads")) && default_dark {
+    } else if suits("roads") && default_dark {
         styles.push(ROADS.to_string());
     } else if (a.adsb.is_some() || a.ais || a.sats.is_some() || a.sondes || suits("aviation")) && default_dark {
         styles.push(AVIATION.to_string());
@@ -4854,14 +4589,6 @@ async fn main() -> Result<()> {
     if a.sondes {
         let above = map.layer_ids().into_iter().find(|id| *id == TRAILS || *id == AIRCRAFT).map(str::to_string);
         add_balloons(&mut map, &link_tiles, above.as_deref())?;
-    }
-    // Road closures (--closures): under the live layers.
-    let closure_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
-    // Where the terminal shows images, the lines are tiles drawn here, smooth and as wide as a
-    // road; the braille lines stay for clicking (the lookup covers hidden layers).
-    if a.closures {
-        let above = map.layer_ids().into_iter().find(|id| [TRAILS, AIRCRAFT, SHIPS, BALLOONS].contains(id)).map(str::to_string);
-        add_closures(&mut map, &closure_tiles, None, above.as_deref())?;
     }
     // A route (--route, or d after a search): over the closures, under the live layers.
     let route_tiles = std::sync::Arc::new(mapterm::areas::AreaTiles::default());
@@ -5166,7 +4893,7 @@ async fn main() -> Result<()> {
     if let Some((from, to)) = a.route.clone() {
         let (tx, geo, cmd, mode, server) = (routetx.clone(), geocoder.clone(), a.location_cmd.clone(), a.route_mode, router.clone());
         route_asking = true;
-        route_avoid_pending = a.closures || !a.plugins.is_empty();
+        route_avoid_pending = !a.plugins.is_empty();
         tokio::spawn(async move {
             let r = async {
                 let f = route_end(&from, &geo, cmd.clone()).await?;
@@ -5466,29 +5193,6 @@ async fn main() -> Result<()> {
     let mut plugins_installed: Vec<String> = Vec::new();
     // Which draw their polygons as shaded areas (their --describe says).
     let mut plugin_areas: Vec<bool> = Vec::new();
-    // --census: the key (optional: without it, the place and outline only), the place
-    // clicked and its profiles (or why not), and the lookups' answers.
-    let mut census_key = mapterm::raster::find_key(a.census_key_cmd.as_deref(), &["CENSUS_API_KEY"]).ok().flatten();
-    let mut census_pick: Option<CensusPick> = None;
-    let mut census_asking = false;
-    let (censustx, mut censusrx) = mpsc::unbounded_channel::<CensusEvent>();
-    // --census-map: what's downloaded (each once: counties, states, each state's tracts, the
-    // tables), what's under way, what was last drawn, and its legend.
-    let cmap_tiles = Arc::new(mapterm::areas::AreaTiles::default());
-    let mut cmap_counties: Option<Arc<Vec<mapterm::census::Shape>>> = None;
-    let mut cmap_states: Option<Arc<Vec<mapterm::census::Shape>>> = None;
-    let mut cmap_tracts: std::collections::HashMap<String, Arc<Vec<mapterm::census::Shape>>> = std::collections::HashMap::new();
-    let mut cmap_tables: std::collections::HashMap<String, mapterm::census::Table> = std::collections::HashMap::new();
-    let mut cmap_loading: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut cmap_drawn: Option<(mapterm::census::Level, usize, Vec<String>, usize)> = None;
-    let mut cmap_legend: Option<mapterm::legend::Legend> = None;
-    let (cmaptx, mut cmaprx) = mpsc::unbounded_channel::<CmapEvent>();
-    if a.census_map.is_some() {
-        add_census_map(&mut map, &cmap_tiles)?;
-    }
-    if a.census {
-        add_census(&mut map)?;
-    }
     let mut photos: Vec<mapterm::mapillary::Photo> = Vec::new();
     let mut photo_at = 0usize;
     let mut photos_asking = false;
@@ -5537,19 +5241,6 @@ async fn main() -> Result<()> {
     let mut sonde_state = String::new();
     let mut balloons_drawn = Instant::now();
     let mut selected_balloon: Option<String> = None;
-    // --closures: every feed every 5 minutes; drawn again when one arrives, another is
-    // selected, or a minute on (planned closures start).
-    let mut closures: std::collections::HashMap<usize, Vec<mapterm::closures::Closure>> = std::collections::HashMap::new();
-    let mut closures_new = false;
-    let mut closures_drawn = Instant::now();
-    let mut closures_shown_selected: Option<String> = None;
-    let mut selected_closure: Option<String> = None;
-    let mut closure_errors: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let (cltx, mut clrx) = mpsc::unbounded_channel::<(usize, std::result::Result<Vec<mapterm::closures::Closure>, String>)>();
-    if a.closures {
-        // Your own SmarterRoads token, for Virginia's work zones; only ever sent to VDOT's feed.
-        spawn_closures(cltx.clone(), mapterm::raster::find_key(a.vdot_key_cmd.as_deref(), &["VDOT_SMARTERROADS_TOKEN"])?);
-    }
     // `g`: the location helper runs on a blocking task; its answer flies the map there.
     let (ltx, mut lrx) = mpsc::unbounded_channel::<Result<mapterm::locate::Fix>>();
     let mut locating = false;
@@ -5566,13 +5257,10 @@ async fn main() -> Result<()> {
             "satellites" => a.sats.is_some(),
             "balloons" => a.sondes,
             "mapillary" => a.streetview,
-            "census" => a.census,
-            "census-map" => a.census_map.is_some(),
             "radar" => radar.is_some(),
             "sky" => sky.is_some(),
             "scenes" => scenes.is_some(),
             "alerts" => a.alerts,
-            "closures" => a.closures,
             _ => false,
         })
         .map(|(i, _)| i)
@@ -5651,94 +5339,6 @@ async fn main() -> Result<()> {
                     1
                 };
                 r.update(&mut map, clock_t, ahead, clock.is_playing(), &draw_cam, map_area);
-            }
-            // The census map: what the view needs (counties, or the tracts of the states in it,
-            // and the measure's tables), fetched once each; drawn again when that changes.
-            if let Some(mi) = a.census_map.filter(|_| !live_off.contains_key("census-map")) {
-                let m = &mapterm::census::MAP_MEASURES[mi];
-                let level = mapterm::census::Level::at(draw_cam.zoom, m.key);
-                if level == mapterm::census::Level::BlockGroup {
-                    cmap_fetch("blockgroups".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::BlockGroups(Source::open(mapterm::census::BLOCKGROUP_TILES).await) });
-                }
-                cmap_fetch("counties".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::Counties(mapterm::census::counties().await) });
-                cmap_fetch("states".into(), &mut cmap_loading, &cmaptx, async { CmapEvent::States(mapterm::census::states().await) });
-                for t in mapterm::census::tables_for(m) {
-                    let key = format!("table-{t}");
-                    cmap_fetch(key, &mut cmap_loading, &cmaptx, async move { CmapEvent::Table(t.clone(), mapterm::census::bulk_table(&t).await) });
-                }
-                // The states in view (for their tracts).
-                let vp = Viewport::new(&draw_cam, map_area);
-                let (w, n) = vp.cell_to_lonlat(0, 0);
-                let (e, so) = vp.cell_to_lonlat(map_area.width, map_area.height);
-                let in_view = |b: &(f64, f64, f64, f64)| b.0 <= e && b.2 >= w && b.1 <= n && b.3 >= so;
-                let mut states_here: Vec<String> = Vec::new();
-                if level != mapterm::census::Level::County
-                    && let Some(st) = &cmap_states
-                {
-                    states_here = st.iter().filter(|s| in_view(&s.bbox)).map(|s| s.geoid.clone()).collect();
-                    states_here.sort();
-                    for fips in &states_here {
-                        let f = fips.clone();
-                        cmap_fetch(format!("tracts-{fips}"), &mut cmap_loading, &cmaptx, async move { CmapEvent::Tracts(f.clone(), mapterm::census::tracts(&f).await) });
-                    }
-                }
-                let tables_in = mapterm::census::tables_for(m).iter().filter(|t| cmap_tables.contains_key(*t)).count();
-                let loaded: Vec<String> = states_here.iter().filter(|f| cmap_tracts.contains_key(*f)).cloned().collect();
-                let want = (level, mi, if level != mapterm::census::Level::County { loaded.clone() } else { vec![format!("{}", cmap_counties.as_ref().map_or(0, |c| c.len()))] }, tables_in);
-                if cmap_drawn.as_ref() != Some(&want) && tables_in == mapterm::census::tables_for(m).len() {
-                    let shapes: Vec<&mapterm::census::Shape> = match level {
-                        mapterm::census::Level::County => cmap_counties.iter().flat_map(|c| c.iter()).collect(),
-                        _ => loaded.iter().filter_map(|f| cmap_tracts.get(f)).flat_map(|t| t.iter()).collect(),
-                    };
-                    let owned: Vec<mapterm::census::Shape> = shapes.iter().map(|s| (*s).clone()).collect();
-                    let vals = mapterm::census::values(m, &owned, &cmap_tables);
-                    let br = mapterm::census::breaks(vals.values().copied());
-                    // Block groups: the tiles colored by the tracts' classes; the tracts not drawn.
-                    let bg = level == mapterm::census::Level::BlockGroup;
-                    // (Clear otherwise: another measure, or not close enough in.)
-                    let color = mapterm::census::blockgroup_color(m.key, &br).filter(|_| bg).unwrap_or_else(|| serde_json::json!("rgba(0,0,0,0)"));
-                    if map.source(CMAP_BG).is_some() {
-                        for id in [format!("{CMAP_BG}-fill"), format!("{CMAP_BG}-line")] {
-                            let prop = if id.ends_with("fill") { "fill-color" } else { "line-color" };
-                            let _ = map.set_paint(&id, prop, &color);
-                        }
-                    }
-                    let mut counts = [0usize; mapterm::census::RAMP.len()];
-                    let mut feats = Vec::with_capacity(owned.len());
-                    let mut tiles_shapes = Vec::with_capacity(owned.len());
-                    for sh in owned.iter().filter(|_| !bg) {
-                        let Some(v) = vals.get(&sh.geoid) else { continue };
-                        let c = mapterm::census::class(*v, &br);
-                        counts[c] += 1;
-                        let (r, g, b) = mapterm::census::RAMP[c];
-                        feats.push(serde_json::json!({"type": "Feature", "geometry": sh.geometry, "properties": {
-                            "geoid": sh.geoid, "name": sh.name, m.label: mapterm::census::show(m.kind, Some(*v)), "color": format!("#{r:02x}{g:02x}{b:02x}")}}));
-                        let mut shp = mapterm::areas::Shape::new((r, g, b), false);
-                        (shp.fill, shp.line) = (150, 90);
-                        shp.add(&sh.geometry);
-                        tiles_shapes.push(shp);
-                    }
-                    map.set_data(CMAP, &serde_json::json!({"type": "FeatureCollection", "features": feats}))?;
-                    cmap_tiles.set(tiles_shapes);
-                    map.put_raster_tile(CMAP_TILES, None, true);
-                    // The legend: each class's range, high to low, and how many there are.
-                    let mut lg = mapterm::legend::Legend::new(format!("{} · {} · C", m.label, level.name()));
-                    // Block groups: the tracts' classes (their counts are the tracts').
-                    for k in (0..mapterm::census::RAMP.len()).rev() {
-                        let lo = if k == 0 { None } else { br.get(k - 1).copied() };
-                        let hi = br.get(k).copied();
-                        let label = match (lo, hi) {
-                            (None, Some(h)) => format!("under {}", mapterm::census::show(m.kind, Some(h))),
-                            (Some(l), None) => format!("{} and up", mapterm::census::show(m.kind, Some(l))),
-                            (Some(l), Some(h)) => format!("{} – {}", mapterm::census::show(m.kind, Some(l)), mapterm::census::show(m.kind, Some(h))),
-                            (None, None) => "–".into(),
-                        };
-                        let (r, g, b) = mapterm::census::RAMP[k];
-                        lg = lg.entry("■", Color::Rgb(r, g, b), label, Some(counts[k]));
-                    }
-                    cmap_legend = Some(lg);
-                    cmap_drawn = Some(want);
-                }
             }
             // Image history: search when the view's center is somewhere new (15 km on) and has
             // stayed put a moment, close enough in to show them; then the image for the clock.
@@ -6036,10 +5636,9 @@ async fn main() -> Result<()> {
                 let sat = sats.iter().find(|s| Some(s.norad) == selected_sat).and_then(|s| Some((s, s.at(unix_now())?)));
                 let alert = selected_alert.as_ref().and_then(|id| alerts.iter().find(|a| &a.id == id));
                 let show_route = (route_panel && !routes.is_empty()).then_some(routes.as_slice());
-                let closure = selected_closure.as_deref().and_then(|k| closures.values().flatten().find(|c| c.key == k));
                 let site = selected_site.as_deref().and_then(|id| launch_sites.iter().find(|s| s.id == id));
                 let panel_w =
-                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || closure.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() || census_pick.is_some() {
+                    if results || (inspect && !picks.is_empty()) || plane.is_some() || ship.is_some() || sat.is_some() || alert.is_some() || show_route.is_some() || balloon.is_some() || site.is_some() || !photos.is_empty() || selected_plugin.is_some() {
                         // Walking, the photo takes more of the screen.
                         if walking && !photos.is_empty() { (main.width * 3 / 5).max(52.min(main.width)) } else { 52.min(main.width / 2) }
                     } else {
@@ -6062,13 +5661,6 @@ async fn main() -> Result<()> {
                     }
                     if ais_key.is_some() && !fleet.is_empty() && !live_off.contains_key("ships") {
                         legends.push(mapterm::ais::legend(&fleet));
-                    }
-                    if let Some(lg) = cmap_legend.as_ref().filter(|_| a.census_map.is_some() && !live_off.contains_key("census-map")) {
-                        legends.push(lg.clone());
-                    }
-                    if a.closures && !closures.is_empty() && !live_off.contains_key("closures") {
-                        let all: Vec<mapterm::closures::Closure> = closures.values().flatten().cloned().collect();
-                        legends.push(mapterm::closures::legend(&all, unix_now()));
                     }
                     legends.extend(plugin_legends.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).flat_map(|(_, l)| l.clone()));
                     let mut room = m;
@@ -6113,10 +5705,6 @@ async fn main() -> Result<()> {
                         photo_rect = draw_photo(f, panel, &photos, photo_at, dims, loading, kitty, cpx, unix_now());
                         Vec::new()
                     }
-                    _ if let Some((place, profiles)) = census_pick.as_ref() => {
-                        draw_census(f, panel, place, profiles.as_ref(), census_key.is_some());
-                        Vec::new()
-                    }
                     _ if selected_plugin.is_some()
                         && let Some((_, p)) = plugin_panel.as_ref().filter(|(i, p)| plugin_picked.as_ref().is_some_and(|(j, id)| i == j && *id == p.id)) =>
                     {
@@ -6140,10 +5728,6 @@ async fn main() -> Result<()> {
                     }
                     _ if let Some(s) = ship => {
                         draw_ship(f, panel, s, unix_now(), follow, me.as_ref());
-                        Vec::new()
-                    }
-                    _ if let Some(c) = closure => {
-                        draw_closure(f, panel, c);
                         Vec::new()
                     }
                     _ if let Some(al) = alert => {
@@ -6295,14 +5879,6 @@ async fn main() -> Result<()> {
                     spans.push(Span::styled(format!("⮕ {} · {} ", mapterm::route::distance(r.miles), mapterm::route::duration(r.seconds)), st));
                 } else if route_asking {
                     spans.push(Span::styled("⮕ routing… ", TStyle::new().fg(Color::Rgb(0x22, 0xd3, 0xee))));
-                }
-                if a.closures && !live_off.contains_key("closures") {
-                    let st = TStyle::new().fg(Color::Rgb(0xff, 0x7a, 0x32));
-                    let now = unix_now();
-                    let shown = closures.values().flatten().filter(|c| c.shown(now));
-                    let (planned, current): (Vec<_>, Vec<_>) = shown.partition(|c| c.planned(now));
-                    let text = if closures.is_empty() { "━ … ".to_string() } else { format!("━ {} closures · {} planned ", current.len(), planned.len()) };
-                    spans.push(Span::styled(text, st));
                 }
                 for t in plugin_status.iter().enumerate().filter(|(p, _)| !data_off.contains_key(&format!("plugin-{p}"))).filter_map(|(_, t)| t.as_ref()) {
                     spans.push(Span::styled(format!("{} ", t.text), text_style(t)));
@@ -7033,14 +6609,6 @@ async fn main() -> Result<()> {
                     });
                 }
             }
-            // Closures: again when new ones come, another is selected, or a minute on.
-            if a.closures && (closures_new || selected_closure != closures_shown_selected || closures_drawn.elapsed() >= Duration::from_secs(60)) {
-                let all: Vec<mapterm::closures::Closure> = closures.values().flatten().cloned().collect();
-                map.set_data(CLOSURES, &mapterm::closures::features(&all, unix_now(), selected_closure.as_deref()))?;
-                closure_tiles.set(mapterm::closures::shapes(&all, unix_now(), selected_closure.as_deref()));
-                map.put_raster_tile(CLOSURE_TILES, None, true);
-                (closures_new, closures_drawn, closures_shown_selected) = (false, Instant::now(), selected_closure.clone());
-            }
             if a.sondes && !balloons.is_empty() && balloons_drawn.elapsed() >= Duration::from_millis(250) {
                 balloons_drawn = Instant::now();
                 balloons.prune(unix_now());
@@ -7409,19 +6977,6 @@ async fn main() -> Result<()> {
                                     }
                                     adsb_feed = Some(feed);
                                 }
-                                "census-map" => {
-                                    a.census_map = Some(0);
-                                    add_census_map(&mut map, &cmap_tiles)?;
-                                    if !a.census {
-                                        a.census = true;
-                                        add_census(&mut map)?;
-                                    }
-                                }
-                                "census" => {
-                                    a.census = true;
-                                    add_census(&mut map)?;
-                                    census_key = mapterm::raster::find_key(a.census_key_cmd.as_deref(), &["CENSUS_API_KEY"]).ok().flatten();
-                                }
                                 "mapillary" => {
                                     let token = mapterm::raster::find_key(a.mapillary_key_cmd.as_deref(), &["MAPILLARY_TOKEN"])?.context(
                                         "street view needs your Mapillary token: set MAPILLARY_TOKEN or pass --mapillary-key-cmd",
@@ -7451,13 +7006,6 @@ async fn main() -> Result<()> {
                                     if let Some(rx) = nzreq_rx.take() {
                                         spawn_alerts(natx.clone(), rx, nztx.clone());
                                     }
-                                }
-                                "closures" => {
-                                    let token = mapterm::raster::find_key(a.vdot_key_cmd.as_deref(), &["VDOT_SMARTERROADS_TOKEN"])?;
-                                    a.closures = true;
-                                    let before = under(&map, MOVING);
-                                    add_closures(&mut map, &closure_tiles, before.as_deref(), before.as_deref())?;
-                                    spawn_closures(cltx.clone(), token);
                                 }
                                 "scenes" => {
                                     a.scenes = Some(mapterm::scenes::named("optical").expect("a set").to_vec());
@@ -7562,7 +7110,6 @@ async fn main() -> Result<()> {
                                     "satellites" => selected_sat = None,
                                     "balloons" => selected_balloon = None,
                                     "alerts" => selected_alert = None,
-                                    "closures" => selected_closure = None,
                                     _ => {}
                                 }
                             }
@@ -7753,26 +7300,6 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                Some((i, r)) = clrx.recv() => {
-                    let feed = &mapterm::closures::FEEDS[i];
-                    match r {
-                        Ok(c) => {
-                            dlog(|| format!("closures: {}: {}", feed.id, c.len()));
-                            closures.insert(i, c);
-                            closure_errors.remove(&i);
-                            status.entry("closures").or_default().ok(unix_now(), Some(closures.values().map(Vec::len).sum()));
-                            closures_new = true;
-                        }
-                        Err(e) => {
-                            dlog(|| format!("closures: {}: {e}", feed.id));
-                            status.entry("closures").or_default().fail(unix_now(), format!("{}: {e}", feed.source));
-                            // Once per feed until it works again, not every 5 minutes.
-                            if closure_errors.insert(i) {
-                                note = Some((Instant::now(), format!("closures: {}: {e}", feed.source)));
-                            }
-                        }
-                    }
-                }
                 Some((z, g)) = nzrx.recv() => {
                     alert_zones.insert(z, g);
                     alerts_zones_new = true;
@@ -7858,81 +7385,6 @@ async fn main() -> Result<()> {
                             launch_sites = v;
                         }
                         Err(e) => note = Some((Instant::now(), format!("launch sites: {e:#}"))),
-                    }
-                }
-                Some(ev) = cmaprx.recv() => {
-                    let fail = |what: &str, e: anyhow::Error| Some((Instant::now(), format!("census map {what}: {e:#}")));
-                    match ev {
-                        CmapEvent::Counties(Ok(v)) => cmap_counties = Some(Arc::new(v)),
-                        CmapEvent::States(Ok(v)) => cmap_states = Some(Arc::new(v)),
-                        CmapEvent::Tracts(f, Ok(v)) => {
-                            cmap_tracts.insert(f, Arc::new(v));
-                        }
-                        CmapEvent::Table(t, Ok(v)) => {
-                            cmap_tables.insert(t, v);
-                        }
-                        CmapEvent::Counties(Err(e)) => note = fail("counties", e),
-                        CmapEvent::States(Err(e)) => note = fail("states", e),
-                        CmapEvent::Tracts(f, Err(e)) => note = fail(&format!("tracts of {f}"), e),
-                        CmapEvent::Table(t, Err(e)) => note = fail(&format!("table {t}"), e),
-                        CmapEvent::BlockGroups(Ok(src)) => {
-                            // Fills and outlines from zoom 12, under the tract outline; colored
-                            // when the classes are known.
-                            map.add_source(CMAP_BG, MapSource::vector(src))?;
-                            map.set_attribution(CMAP_BG, mapterm::census::BLOCKGROUP_CREDIT)?;
-                            let z = mapterm::census::BLOCKGROUP_ZOOM;
-                            let docs = [
-                                serde_json::json!({"id": format!("{CMAP_BG}-fill"), "type": "fill", "source": CMAP_BG, "source-layer": "blockgroup", "minzoom": z, "paint": {"fill-color": "rgba(0,0,0,0)", "fill-opacity": 0.55}}),
-                                serde_json::json!({"id": format!("{CMAP_BG}-line"), "type": "line", "source": CMAP_BG, "source-layer": "blockgroup", "minzoom": z, "paint": {"line-color": "rgba(0,0,0,0)", "line-width": 1}}),
-                            ];
-                            let layers: Vec<StyleLayer> = docs.iter().map(|d| StyleLayer::from_json(d).map(|l| l.0)).collect::<Result<_>>()?;
-                            let before = under(&map, &[CENSUS]).or_else(|| under(&map, MOVING));
-                            map.add_layers(layers, before.as_deref())?;
-                            cmap_drawn = None;
-                        }
-                        CmapEvent::BlockGroups(Err(e)) => note = fail("block groups", e),
-                    }
-                }
-                Some(ev) = censusrx.recv() => {
-                    match ev {
-                        CensusEvent::Place(Ok(place)) => {
-                            census_asking = false;
-                            let geoid = place.tract.geoid.clone();
-                            let tx = censustx.clone();
-                            let g = geoid.clone();
-                            tokio::spawn(async move {
-                                let _ = tx.send(CensusEvent::Outline(g.clone(), mapterm::census::outline(8, &g).await));
-                            });
-                            if let Some(key) = census_key.clone() {
-                                let (tx, p, g) = (censustx.clone(), place.clone(), geoid.clone());
-                                tokio::spawn(async move {
-                                    let _ = tx.send(CensusEvent::Profiles(g, mapterm::census::profiles(&p, &key).await));
-                                });
-                            }
-                            note = Some((Instant::now(), format!("{} · {}", place.tract.name, place.county.name)));
-                            census_pick = Some((place, None));
-                        }
-                        CensusEvent::Place(Err(e)) => {
-                            census_asking = false;
-                            note = Some((Instant::now(), format!("census: {e:#}")));
-                        }
-                        CensusEvent::Outline(g, r) => {
-                            if census_pick.as_ref().is_some_and(|(p, _)| p.tract.geoid == g) {
-                                match r {
-                                    Ok(geom) => {
-                                        map.set_data(CENSUS, &serde_json::json!({"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": geom, "properties": {}}]}))?;
-                                    }
-                                    Err(e) => note = Some((Instant::now(), format!("census outline: {e:#}"))),
-                                }
-                            }
-                        }
-                        CensusEvent::Profiles(g, r) => {
-                            if let Some((p, slot)) = census_pick.as_mut()
-                                && p.tract.geoid == g
-                            {
-                                *slot = Some(r.map_err(|e| format!("{e:#}")));
-                            }
-                        }
                     }
                 }
                 Some((key, r)) = viewrx.recv() => {
@@ -8875,10 +8327,6 @@ async fn main() -> Result<()> {
                                     }
                                     KeyCode::Esc if selected_site.is_some() && !inspect => selected_site = None,
                                     KeyCode::Esc if selected_plugin.is_some() && !inspect => selected_plugin = None,
-                                    KeyCode::Esc if census_pick.is_some() && !inspect => {
-                                        census_pick = None;
-                                        let _ = map.set_data(CENSUS, &serde_json::json!({"type": "FeatureCollection", "features": []}));
-                                    }
                                     KeyCode::Esc if !photos.is_empty() && !inspect => {
                                         (photos, photo_img) = (Vec::new(), None);
                                         walking = false;
@@ -8889,7 +8337,7 @@ async fn main() -> Result<()> {
                                         photo_at = if k.code == KeyCode::Tab { (photo_at + 1) % n } else { (photo_at + n - 1) % n };
                                         fetch_image(photos[photo_at].clone(), imgtx.clone());
                                     }
-                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_closure.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
+                                    KeyCode::Esc if route.is_some() && route_panel && selected.is_none() && selected_ship.is_none() && selected_sat.is_none() && selected_alert.is_none() && selected_balloon.is_none() && !inspect && !matches!(search, Search::Results { .. }) => {
                                         route_panel = false;
                                     }
                                     KeyCode::Char('g') if !locating => {
@@ -8900,8 +8348,7 @@ async fn main() -> Result<()> {
                                             let _ = tx.send(mapterm::locate::locate(cmd.as_deref()));
                                         });
                                     }
-                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_closure.is_some() || selected_balloon.is_some()) && !inspect => {
-                                        selected_closure = None;
+                                    KeyCode::Esc if (selected.is_some() || selected_ship.is_some() || selected_sat.is_some() || selected_alert.is_some() || selected_balloon.is_some()) && !inspect => {
                                         selected_alert = None;
                                         selected_balloon = None;
                                         selected = None;
@@ -9082,7 +8529,7 @@ async fn main() -> Result<()> {
                                         }
                                     }
                                     // C: a plugin's next layer, where they're looks at the same thing.
-                                    KeyCode::Char('C') if a.census_map.is_none() && (0..plugin_steps.len()).any(|p| plugin_steps[p].0.len() > 1 && !data_off.contains_key(&format!("plugin-{p}"))) => {
+                                    KeyCode::Char('C') if (0..plugin_steps.len()).any(|p| plugin_steps[p].0.len() > 1 && !data_off.contains_key(&format!("plugin-{p}"))) => {
                                         for (p, (steps, at, _)) in plugin_steps.iter_mut().enumerate() {
                                             if steps.len() > 1 && !data_off.contains_key(&format!("plugin-{p}")) {
                                                 *at = (*at + 1) % steps.len();
@@ -9090,13 +8537,6 @@ async fn main() -> Result<()> {
                                                 let _ = plugin_send[p].send(ToPlugin::Layer(steps[*at].0.clone()));
                                             }
                                         }
-                                    }
-                                    // C: the census map's next measure.
-                                    KeyCode::Char('C') if a.census_map.is_some() => {
-                                        let next = (a.census_map.unwrap_or(0) + 1) % mapterm::census::MAP_MEASURES.len();
-                                        a.census_map = Some(next);
-                                        let m = &mapterm::census::MAP_MEASURES[next];
-                                        note = Some((Instant::now(), format!("census map: {} (downloading its table the first time)", m.label)));
                                     }
                                     // 2: the view tab (a plugin's chart of the picked feature).
                                     KeyCode::Char('2') if plugin_views.iter().any(|v| !v.is_empty()) => {
@@ -9467,7 +8907,7 @@ async fn main() -> Result<()> {
                                         if picks.is_empty() {
                                             note = Some((Instant::now(), "nothing here".into()));
                                         }
-                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.sondes || a.closures || a.streetview || a.census || !a.plugins.is_empty() {
+                                    } else if adsb_feed.is_some() || ais_key.is_some() || a.sats.is_some() || a.alerts || a.sondes || a.streetview || !a.plugins.is_empty() {
                                         // A click on (or next to) an aircraft, else a balloon, else a
                                         // ship, selects it.
                                         let vp = Viewport::new(&last_cam, map_area);
@@ -9524,20 +8964,11 @@ async fn main() -> Result<()> {
                                             (selected, selected_ship, selected_sat, selected_balloon, selected_alert) =
                                                 (None, None, None, None, None);
                                             follow = false;
-                                        } else if let Some(k) = (a.closures && !off("closures"))
-                                            .then(|| map.query_features(&last_cam, map_area, dot))
-                                            .and_then(|hits| hits.iter().filter(|p| p.source.as_deref() == Some(CLOSURES)).find_map(|p| p.prop("key").and_then(|v| v.as_str()).map(str::to_string)))
-                                        {
-                                            selected_closure = Some(k);
-                                            (selected, selected_ship, selected_sat, selected_balloon, selected_alert) =
-                                                (None, None, None, None, None);
-                                            follow = false;
                                         } else if plugin_hit.is_some() {
                                             // Over the alerts, which cover whole counties.
-                                            (selected_alert, selected_closure) = (None, None);
+                                            selected_alert = None;
                                             (selected, selected_ship, selected_sat, selected_balloon) = (None, None, None, None);
                                         } else if a.alerts {
-                                            selected_closure = None;
                                             let hits = map.query_features(&last_cam, map_area, dot);
                                             // An alert area under the click: the most severe.
                                             selected_alert = hits
@@ -9560,7 +8991,7 @@ async fn main() -> Result<()> {
                                             || selected_alert.is_some()
 
 
-                                            || selected_closure.is_some()
+
                                             || selected_site.is_some();
                                         // A plugin's feature drawn there, where none of those is.
                                         let hit = plugin_hit.filter(|_| !picked);
@@ -9586,20 +9017,6 @@ async fn main() -> Result<()> {
                                             view_cursor = Some(a + (b - a) * fr);
                                         }
                                         let picked = picked || selected_plugin.is_some();
-                                        // Census: the tract there (before street view, which wants the same click).
-                                        let census_click = a.census && !picked && !off("census") && !census_asking;
-                                        if census_click {
-                                            census_asking = true;
-                                            let tx = censustx.clone();
-                                            let (lon, lat) = (k.lon, k.lat);
-                                            note = Some((Instant::now(), "looking up the census tract here…".into()));
-                                            tokio::spawn(async move {
-                                                let _ = tx.send(CensusEvent::Place(mapterm::census::locate(lon, lat).await));
-                                            });
-                                        } else if picked {
-                                            census_pick = None;
-                                        }
-                                        let picked = picked || census_click;
                                         if let Some(token) = mapillary_token.clone().filter(|_| !picked && !photos_asking && !off("mapillary")) {
                                             photos_asking = true;
                                             (photos, photo_at, photo_img) = (Vec::new(), 0, None);

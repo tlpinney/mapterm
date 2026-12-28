@@ -19,9 +19,9 @@ All notable changes to mapterm are listed here. The format follows
   status line and the panel for the feature clicked. Plugins can also say how they're
   drawn, as MapLibre style layers (`style` in `--describe`), and over which basemap
   (`basemap`). They're in `L` and `D` with the other layers. There are plugins
-  for earthquakes, US wildfires, FAA flight restrictions, power outages, river levels, antenna
-  structures and NASA's balloons (`quakes`, `fires`, `tfrs`, `outages`, `floods`, `towers`,
-  `nasa-balloons`). Those without `serve` work as
+  for earthquakes, US wildfires, FAA flight restrictions, road closures, power outages, river
+  levels, the US census, antenna structures and NASA's balloons (`quakes`, `fires`, `tfrs`,
+  `closures`, `outages`, `floods`, `census`, `towers`, `nasa-balloons`). Those without `serve` work as
   before. `mapterm::plugin`.
 
 - Plugins start from `L`: those installed (programs called `mapterm-NAME` on the PATH) are
@@ -32,6 +32,11 @@ All notable changes to mapterm are listed here. The format follows
   shows them, under every layer's points, each feature with its own color and opacity; a
   click inside one picks the smallest there.
 
+- Plugins can answer a click on any spot (the census tract there), step through looks at the
+  same thing (`C`: the census map's measures), and say which roads are closed, for `--route`
+  to avoid. `--plugin-key NAME 'CMD'` gives a plugin that asks for it a key from your password
+  manager.
+
 - Plugins go through the proxy mapterm does (`--proxy`, `MAPTERM_PROXY`): it's passed to them.
 
 - Settings: your default options in `~/.config/mapterm/config` (or
@@ -39,24 +44,6 @@ All notable changes to mapterm are listed here. The format follows
   session's and the command line's, which win (`--no-config` skips it). `--overlay
   all|names|none` sets what's drawn over imagery to start with, and `--labels` undoes a
   default `--no-labels`. `mapterm::settings`.
-
-- A census map (`--census-map [MEASURE]`, or "census map" in `L`): counties, then census
-  tracts from zoom 8 (each state's as it comes into view), shaded in seven quantile
-  classes by population density, household income, median age, rent, home value,
-  poverty, degrees, working from home or population, with a legend; `C` changes the
-  measure. From the Census Bureau's bulk files (ACS 2020-2024 tables and the 2024
-  cartographic boundaries), no key: each downloaded once and kept (a table's county and
-  tract rows, about 2 MB). Clicking an area gives its profile, as `--census`.
-  From zoom 12, density, income, poverty and population go down to block groups, from
-  Source Cooperative's ACS 2020-2024 block groups (cboettig/census, PMTiles, streamed and
-  kept in the tile cache), colored in the tracts' classes.
-- US census data where the map is clicked (`--census`, or "census" in `L`): the tract, town,
-  county and state there (the Census Geocoder) and the tract's outline (TIGERweb), and with
-  a free Census API key (`--census-key-cmd`, else `CENSUS_API_KEY`) a profile of the people
-  and homes there beside the county's and state's from the ACS 5-year estimates:
-  population, density, age, income, poverty, degrees, ownership, rent, home value, working
-  from home, commute and born abroad. Public domain; outlines kept 90 days, profiles 30.
-  `mapterm::census`.
 
 - Plugin layers that say they're one at a time (`one_at_a_time` in `--describe`) start
   empty: `F` picks one to show (the features sharing its `group`), or all, or none. Where
@@ -163,7 +150,7 @@ All notable changes to mapterm are listed here. The format follows
   `Timeline::badge`.
 
 - Live layers start from `L` while the viewer runs: aircraft (adsb.lol), weather balloons,
-  weather alerts, road closures, radar, satellites and ships (with an aisstream.io key)
+  weather alerts, radar, satellites and ships (with an aisstream.io key)
   are listed even when not started (○), and enter starts one as its option would
   have at launch, in its usual place among the layers. Sessions saved afterwards start it
   too. In the pickers, space types a space once something is typed (as in fzf).
@@ -181,8 +168,8 @@ All notable changes to mapterm are listed here. The format follows
     be switched while the viewer runs; `m`/`M` step through the list, `'` flips back to the
     one before.
   - `L`, what's over it, each on or off: the live layers running (aircraft, ships,
-    satellites, balloons, radar, alerts,
-    closures), plugins, imagery overlays (hillshade drawn as shading, Esri roads and places,
+    satellites, balloons, radar, alerts),
+    plugins, imagery overlays (hillshade drawn as shading, Esri roads and places,
     NASA GIBS's daily picture half transparent), data layers, labels, the vector map over
     imagery, legends (`L` used to toggle the legends alone). Off takes a layer off the map,
     its legend and the status line; its data keeps coming.
@@ -203,7 +190,7 @@ All notable changes to mapterm are listed here. The format follows
 
 - Directions: `--route FROM TO` (each end `here`, `LAT,LON` or a place), or `d` after a `/`
   search, draws the route, its distance and time on the status line, and the turns in a
-  panel (`Esc` hides it, `x` clears it); `--route-mode car|bike|walk`. With `--closures` the
+  panel (`Esc` hides it, `x` clears it); `--route-mode car|bike|walk`. With `--plugin closures` the
   route avoids the closed roads near the trip. From Valhalla over OpenStreetMap: FOSSGIS's
   public server (fair use: only when asked, at most once a second, `X-Client-Id: mapterm`)
   or your own (`--router`, `MAPTERM_ROUTER`). `mapterm::route`.
@@ -211,16 +198,6 @@ All notable changes to mapterm are listed here. The format follows
 - A disclaimer: with a live or hazard layer on, "Not for navigation or emergencies (? more)"
   follows the credits at the bottom of the map, and the `?` key list ends with it in full
   (also in `--help`, the README and the live layers guide).
-- Virginia in `--closures` with your own VDOT SmarterRoads token (`--vdot-key-cmd` or
-  `VDOT_SMARTERROADS_TOKEN`): VDOT's WZDx work zones and its road closures (VaTraffic
-  events: type, location, direction, jurisdiction, lanes, times, the 511 text). The token goes only
-  to that feed, URL-encoded, and is taken out of any error message.
-
-- Road closures as image tiles where the terminal shows images: smooth lines as wide as a
-  road (wider for closed roads), the selected one highlighted; braille elsewhere. The shared
-  area renderer (`mapterm::areas::Shape::lines`) now draws open lines too, and
-  `areas::tile_source_to` takes a max zoom.
-
 ### Removed
 
 - `--outages` and `mapterm::outages`: power outages are a plugin now, `--plugin outages`
@@ -229,7 +206,7 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Fixed
 
-- Shaded areas (alerts, closures and the rest) shown as images could keep a tile
+- Shaded areas (alerts and the rest) shown as images could keep a tile
   drawn from the data before last, leaving an area out until the next change: a tile whose
   areas changed while it was drawn is now drawn again.
 
@@ -245,20 +222,14 @@ All notable changes to mapterm are listed here. The format follows
 - A flaky tile-cache test: its scratch folder is named by process id, and a folder left by
   an earlier run with the same id could hold stale data; it's cleared first now.
 
-- `--closures` renders the roads: unless another map is asked for, Esri's Dark Gray Canvas
+- `--plugin closures` renders the roads: unless another map is asked for, Esri's Dark Gray Canvas
   goes underneath and the vector map starts on labels only. The live overlay layers
   (closures, gauges, fires, quakes) stay up whatever `v` shows, like aircraft and ships.
 
-- `mapterm-roads`, a basemap for looking at roads and the default with `--closures`: every
+- `mapterm-roads`, a basemap for looking at roads and the default with `--plugin closures`: every
   road drawn and named in greys and cool whites by class over dim land and water, with
   county lines, and no warm colors (those are the closures'). `--style mapterm-roads` and
   the `m` cycle pick it too.
-
-- Road closures: `--closures` draws closures and work zones from Maryland's road closure
-  system (counties and cities: construction, accidents, parades, special events; planned
-  ones a week ahead), Montgomery County, Prince William County, Fairfax County, and the
-  WZDx work-zone feeds of MDOT SHA, DelDOT and NJDOT, as lines or points colored by impact.
-  Click one for its road, reason, times and source. Every 5 minutes. `mapterm::closures`.
 
 - Overture Maps themes by name: `--geojson overture-addresses`, `overture-buildings` and
   `overture-places` find the latest release in Overture's STAC catalog and load as the map

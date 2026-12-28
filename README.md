@@ -35,9 +35,8 @@ https://github.com/user-attachments/assets/8bf59b7f-3156-4820-aeeb-2b138fc5bc2b
 - **Live layers:** aircraft from free ADS-B feeds, ships from AIS and weather balloons from
   SondeHub, gliding between reports with trails; satellites placed from their orbits;
   weather radar you can play back over the last two hours and US weather alerts;
-  county road closures and work zones (MD, VA, DE, NJ);
   and your own location. More as plugins: earthquakes, US wildfires, FAA flight
-  restrictions, power outages, river levels, antenna structures, NASA's balloons.
+  restrictions, road closures, the US census, power outages, river levels, antenna structures, NASA's balloons.
 - **Search and inspect:** find a place and fly there; point at anything to see its
   features and properties, and copy them as JSON.
 - **Scriptable:** `--snapshot` prints a frame as text, ANSI or HTML, and `--pick` prints
@@ -156,7 +155,7 @@ out for a run:
 - [Imagery](docs/imagery.md): satellite and aerial layers, keys and limits
 - [Live layers](docs/live-layers.md): your location, weather radar (`--radar`) and alerts (`--alerts`), aircraft (`--adsb`), ships
   (`--ais`), weather balloons (`--sondes`), satellites (`--sats`), data
-  plugins (`--plugin`), road closures (`--closures`),
+  plugins (`--plugin`),
   directions (`--route`)
 - [Use it in your own app](docs/library.md): the library API
 - [Network and proxies](docs/network.md): `--proxy` (SOCKS5 or HTTP) for everything
