@@ -1691,7 +1691,7 @@ fn draw_inspector(f: &mut ratatui::Frame, area: Rect, picks: &[mapterm::Pick], s
 /// Cell size in pixels, when the terminal reports its pixel size (needed for SGR-pixels mouse).
 fn cell_px() -> Option<(f64, f64)> {
     let ws = crossterm::terminal::window_size().ok()?;
-    (ws.width > 0 && ws.height > 0 && ws.columns > 0 && ws.rows > 0).then(|| (ws.width as f64 / ws.columns as f64, ws.height as f64 / ws.rows as f64))
+    (ws.width > 0 && ws.height > 0 && ws.columns > 0 && ws.rows > 0).then_some((ws.width as f64 / ws.columns as f64, ws.height as f64 / ws.rows as f64))
 }
 
 /// Turn SGR-pixels mouse reporting (DEC 1016) on or off. While on, mouse positions arrive in
