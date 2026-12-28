@@ -68,8 +68,6 @@
 
 #![warn(missing_docs)]
 
-pub mod adsb;
-pub mod ais;
 pub mod areas;
 pub mod basemaps;
 pub mod cache;
@@ -96,10 +94,9 @@ pub mod legend;
 pub mod locate;
 pub mod map;
 pub mod mapbox;
-pub mod mapillary;
 pub mod mbtiles;
-pub mod msbuildings;
 pub mod moving;
+pub mod msbuildings;
 pub mod mvt;
 pub mod overture;
 pub mod pbf;
@@ -113,13 +110,10 @@ pub mod proxy;
 pub mod raster;
 pub mod render;
 pub mod route;
-pub mod satellites;
-pub mod satnogs;
 pub mod sessions;
 pub mod settings;
 pub mod shp;
 pub mod smooth;
-pub mod sondehub;
 pub mod source;
 pub mod sources;
 pub mod spec;
@@ -129,8 +123,6 @@ pub mod tilecache;
 pub mod timelayer;
 pub mod timeline;
 pub mod timeseries;
-pub mod upperair;
-pub mod ws;
 
 pub use interact::{Click, Controller};
 pub use layer::{CustomLayer, DrawContext, Markers, PickContext};

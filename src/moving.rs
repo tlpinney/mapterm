@@ -70,7 +70,12 @@ impl Update {
             let (t, d) = (&v["timing"], Timing::default());
             let secs = |k: &str, or: f64, max: f64| t[k].as_f64().map_or(or, |x| x.clamp(0.0, max));
             const DAY: f64 = 86400.0;
-            Timing { delay: secs("delay", d.delay, DAY), trail: secs("trail", d.trail, DAY), keep: secs("keep", d.keep, DAY), ahead: secs("ahead", d.ahead, DAY) }
+            Timing {
+                delay: secs("delay", d.delay, DAY),
+                trail: secs("trail", d.trail, DAY),
+                keep: secs("keep", d.keep, DAY),
+                ahead: secs("ahead", d.ahead, DAY),
+            }
         });
         let gone = v["gone"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect();
         let mut things = Vec::new();
@@ -85,14 +90,15 @@ impl Update {
                     .take(MOST_FIXES)
                     .map(|s| {
                         let n = |i: usize| s[i].as_f64().filter(|x| x.is_finite());
-                        let (t, lon, lat) = (n(0).context("a fix without a time")?, n(1).context("a fix without a longitude")?, n(2).context("a fix without a latitude")?);
+                        let (t, lon, lat) =
+                            (n(0).context("a fix without a time")?, n(1).context("a fix without a longitude")?, n(2).context("a fix without a latitude")?);
                         Ok(Sample { t, lon, lat, alt: n(3) })
                     })
                     .collect::<Result<Vec<Sample>>>()
                     .context("moving")?;
                 // As of the last of the fixes: new ones without any mean it has none.
-                let velocity = (!at.is_empty() || t.get("speed").is_some())
-                    .then(|| Some(Velocity { speed: t["speed"].as_f64()?, bearing: t["bearing"].as_f64()? }));
+                let velocity =
+                    (!at.is_empty() || t.get("speed").is_some()).then(|| Some(Velocity { speed: t["speed"].as_f64()?, bearing: t["bearing"].as_f64()? }));
                 let properties = match t["properties"].take() {
                     Json::Object(o) => Some(o),
                     _ => None,

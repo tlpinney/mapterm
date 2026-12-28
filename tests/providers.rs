@@ -13,49 +13,6 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 
 #[test]
 #[ignore = "nightly provider check"]
-fn celestrak_orbits() {
-    block_on(async {
-        // The smallest useful group, once a night (CelesTrak asks for one download per update).
-        let l = mapterm::satellites::load("stations").await.expect("CelesTrak stations");
-        assert!(l.sats.len() >= 5, "only {} station elements", l.sats.len());
-        assert!(l.sats.iter().any(|s| s.name.contains("ISS")), "no ISS");
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
-fn satnogs_transmitters() {
-    block_on(async {
-        let (by_sat, ..) = mapterm::satnogs::load().await.expect("SatNOGS DB");
-        assert!(by_sat.len() > 300, "only {} satellites with transmitters", by_sat.len());
-        // The ISS (25544) has transmitters.
-        assert!(by_sat.get(&25544).is_some_and(|t| !t.is_empty()), "no ISS transmitters");
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
-fn adsb_lol_aircraft() {
-    block_on(async {
-        let feed = mapterm::adsb::Feed::named("lol").expect("adsb.lol");
-        let a = mapterm::adsb::fetch(&feed, -77.04, 38.85, 40.0).await.expect("adsb.lol answer");
-        assert!(!a.aircraft.is_empty(), "no aircraft around DC");
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
-fn sondehub_balloons() {
-    block_on(async {
-        // Central Europe launches several a day; the last six hours within 1,500 km.
-        let t = mapterm::sondehub::fetch_near(50.0, 10.0, 1_500_000.0, 6 * 3600).await.expect("SondeHub");
-        assert!(!t.is_empty(), "no balloons over central Europe in six hours");
-        assert!(t.iter().all(|t| !t.serial.is_empty()), "serials missing");
-    });
-}
-
-#[test]
-#[ignore = "nightly provider check"]
 fn overture_addresses_catalog() {
     block_on(async {
         let url = mapterm::overture::collection_url("overture-addresses").await.expect("Overture catalog");

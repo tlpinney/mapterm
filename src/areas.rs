@@ -283,4 +283,3 @@ impl crate::raster::TileRender for LineTiles {
         crate::raster::TileRender::render(&areas, z, x, y, size)
     }
 }
-

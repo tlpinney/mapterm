@@ -8,6 +8,18 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Changed
 
+- Aircraft, ships, satellites, weather balloons (with their launch sites and receiving
+  stations) and street view are plugins now, like every other dataset: `--plugin aircraft`,
+  `ships`, `satellites`, `sondes`, `streetview`, from mapterm-plugins. The old options
+  (`--adsb`, `--ais`, `--sats`, `--sondes`, `--streetview` and theirs) say which to use, and
+  sessions saved with them still open. Keys go by `--plugin-key ADSB_LOL_KEY 'CMD'`
+  (`AISSTREAM_API_KEY`, `MAPILLARY_TOKEN`) and settings by the new `--plugin-set`:
+  `ADSB_FEED`, `ADSB_RADIUS`, `SATELLITES_GROUPS`, `SATELLITES_COUNTRY`, `SATELLITES_COLOR`.
+  `C` instead of `o` steps through the satellites' colors. `--snapshot` no longer shows
+  aircraft. From the library, the modules `adsb`, `ais`, `satellites`, `satnogs`, `sondehub`,
+  `upperair`, `mapillary` and `ws` are gone, and `basemaps::LIVE`, `sources::Desc` and
+  `sources::TimeKind`; `Session::live_off` is `plugins_off`.
+
 - `m` turns the mouse off and on (off, the terminal selects text and scrolls; the status
   line says so); the next base map moved to `M` (`'` goes back, `b` lists them).
 
@@ -42,6 +54,18 @@ All notable changes to mapterm are listed here. The format follows
 - Plugins can bring pictures of the map at different times, which mapterm loads, fades and
   plays on its clock, marked on the timeline (`mapterm::frames`), and features in force only
   from a time to a time.
+
+- Plugins can have things that move (`mapterm::moving`): a plugin says where each was, or will
+  be, and when, and mapterm glides them, draws their trails (or thousands of them as dots, to
+  the pixel), follows the one selected (`f`), steps through them (`tab`) and finds them by name
+  (`p`), with choices of the plugin's own to narrow them down.
+
+- A plugin's panel can have a picture, keys of its own, and lines that fly the map somewhere
+  when clicked; a plugin can draw from vector tiles, with smooth lines where the terminal shows
+  images, take the map along with what's selected, and ask where you are.
+
+- `--plugin-set NAME VALUE` gives a plugin a setting. Sessions remember which plugins were
+  turned off.
 
 - Plugins go through the proxy mapterm does (`--proxy`, `MAPTERM_PROXY`): it's passed to them.
 

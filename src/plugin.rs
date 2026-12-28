@@ -415,7 +415,9 @@ mod tests {
 
     #[test]
     fn a_panel_can_have_a_picture_and_keys() {
-        let said = FromPlugin::parse(r#"{"type": "panel", "id": "a", "title": "t", "image": "/x.jpg", "wide": true, "keys": [{"key": "tab", "does": "next"}, {"key": "w"}, {}]}"#);
+        let said = FromPlugin::parse(
+            r#"{"type": "panel", "id": "a", "title": "t", "image": "/x.jpg", "wide": true, "keys": [{"key": "tab", "does": "next"}, {"key": "w"}, {}]}"#,
+        );
         let Ok(Some(FromPlugin::Panel(p))) = said else { panic!("{said:?}") };
         assert_eq!((p.image.as_deref(), p.wide), (Some("/x.jpg"), true));
         assert_eq!(p.keys, [("tab".to_string(), "next".to_string()), ("w".to_string(), String::new())]);
@@ -426,7 +428,8 @@ mod tests {
     fn tiles_keep_their_key_and_give_way_to_smooth_lines() {
         let said = r##"{"type": "tiles", "url": "https://t.example/{z}/{x}/{y}?key=s3cret", "max_zoom": 14,
             "smooth": {"layer": "ways", "color": "#05cb63", "min_zoom": 6, "until": 15},
-            "style": [{"type": "circle", "source-layer": "dots"}, {"type": "line", "source-layer": "ways", "minzoom": 6}]}"##.replace('\n', " ");
+            "style": [{"type": "circle", "source-layer": "dots"}, {"type": "line", "source-layer": "ways", "minzoom": 6}]}"##
+            .replace('\n', " ");
         let Ok(Some(FromPlugin::Tiles(t))) = FromPlugin::parse(&said) else { panic!() };
         assert!(!format!("{t:?}").contains("s3cret"));
         let zooms = |images| tile_layers("p", &t, images).unwrap().iter().map(|l| l.min_zoom).collect::<Vec<_>>();

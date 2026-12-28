@@ -358,7 +358,7 @@ impl Schema {
 /// The source id the built-in styles draw from.
 pub const BASEMAP: &str = "basemap";
 
-/// A dark, quiet style for watching aircraft (`mapterm-aviation`, the default with `--adsb`):
+/// A dark, quiet style for watching aircraft (`mapterm-aviation`, used by plugins that ask for it):
 /// what a flight tracker shows. Land and water are dim, only motorways and trunk roads and the
 /// larger places are drawn, and airports stand out: their codes from z7 (international) or
 /// z9, runways as bright lines from z10, taxiways and aprons closer in. Nothing is brighter

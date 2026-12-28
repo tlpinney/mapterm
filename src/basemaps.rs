@@ -131,38 +131,13 @@ pub const OVERLAYS: &[Overlay] = &[
     Overlay { preset: "gibs", label: "today from space", detail: "yesterday's MODIS, clouds and smoke (NASA)", opacity: 0.55, shade: false },
 ];
 
-/// A live layer the switcher turns on and off (when it was started).
-#[derive(Clone, Copy, Debug)]
-pub struct Live {
-    /// Its name in the viewer (`aircraft`, `radar`, ...).
-    pub key: &'static str,
-    /// Its name in the switcher.
-    pub label: &'static str,
-    /// A few words about it.
-    pub detail: &'static str,
-}
-
-/// The live layers, in the switcher's order.
-pub const LIVE: &[Live] = &[
-    Live { key: "aircraft", label: "aircraft", detail: "ADS-B, live" },
-    Live { key: "ships", label: "ships", detail: "AIS, live" },
-    Live { key: "satellites", label: "satellites", detail: "orbits from CelesTrak" },
-    Live { key: "balloons", label: "weather balloons", detail: "radiosondes, SondeHub" },
-    Live { key: "mapillary", label: "street view", detail: "Mapillary photos: where, and click for one" },
-];
-
-/// The index in [`LIVE`] of the layer called `key`.
-pub fn live_index(key: &str) -> Option<usize> {
-    LIVE.iter().position(|l| l.key == key)
-}
-
 /// Which picker it is: `b` picks the one base map; `L` turns on and off what's drawn over it;
 /// `--resume` opens a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picker {
     /// The base map: one style or one imagery.
     Base,
-    /// What's over the base map: live layers, imagery overlays, data layers, the map's names.
+    /// What's over the base map: imagery overlays, data layers, plugins, the map's names.
     Layers,
     /// Saved sessions and recent runs.
     Sessions,
@@ -201,8 +176,6 @@ pub enum Row {
     Legends,
     /// An imagery overlay on or off (its index in [`OVERLAYS`]).
     Overlay(usize),
-    /// A live layer on or off (its index in [`LIVE`]), when it was started.
-    Live(usize),
     /// A data layer or plugin on or off (`--geojson`, `--plugin` and the like; its index in [`Switcher::data`]).
     Data(usize),
     /// A plugin installed but not running, to start (its index in [`Switcher::plugins`]).
@@ -243,8 +216,6 @@ pub struct Switcher {
     pub sel: usize,
     /// The base map shown when it opened (an index into the list).
     pub opened_on: usize,
-    /// The live layers running, which have rows (indices in [`LIVE`]).
-    pub live: Vec<usize>,
     /// The data layers' names.
     pub data: Vec<String>,
     /// The plugins installed, and whether each is running (then it's in `data`).
@@ -263,7 +234,6 @@ impl Switcher {
             total: 0,
             sel: 0,
             opened_on: 0,
-            live: Vec::new(),
             data: Vec::new(),
             plugins: Vec::new(),
             sessions: Vec::new(),
@@ -279,11 +249,10 @@ impl Switcher {
         s
     }
 
-    /// The layers picker: the `live` layers running (indices in [`LIVE`]), the imagery
-    /// overlays, the `data` layers, the `plugins` installed that can be started, and the map's
+    /// The layers picker: the imagery overlays, the `data` layers, the `plugins` installed that can be started, and the map's
     /// names, overlay and legends.
-    pub fn layers(live: &[usize], data: Vec<String>, plugins: Vec<(String, bool)>) -> Self {
-        let mut s = Switcher { live: live.to_vec(), data, plugins, ..Switcher::new(Picker::Layers) };
+    pub fn layers(data: Vec<String>, plugins: Vec<(String, bool)>) -> Self {
+        let mut s = Switcher { data, plugins, ..Switcher::new(Picker::Layers) };
         s.refilter(&[]);
         s.total = s.rows.len();
         s
@@ -303,10 +272,9 @@ impl Switcher {
         }
     }
 
-    /// The data sources picker: the `live` layers running (indices in [`LIVE`]) and the
-    /// `data` layers.
-    pub fn sources(live: &[usize], data: Vec<String>) -> Self {
-        let mut s = Switcher { live: live.to_vec(), data, ..Switcher::new(Picker::Sources) };
+    /// The data sources picker: the `data` layers.
+    pub fn sources(data: Vec<String>) -> Self {
+        let mut s = Switcher { data, ..Switcher::new(Picker::Sources) };
         s.refilter(&[]);
         s.total = s.rows.len();
         s
@@ -355,7 +323,6 @@ impl Switcher {
             Row::Vector => (VECTOR_ROW.0.into(), VECTOR_ROW.1.into()),
             Row::Legends => (LEGENDS_ROW.0.into(), LEGENDS_ROW.1.into()),
             Row::Overlay(i) => (OVERLAYS[i].label.into(), format!("{} imagery overlay", OVERLAYS[i].detail)),
-            Row::Live(i) => (LIVE[i].label.into(), format!("{} {} live", LIVE[i].detail, LIVE[i].key)),
             Row::Data(i) => (self.data[i].clone(), "data layer".into()),
             Row::Plugin(i) => (self.plugins[i].0.clone(), "plugin".into()),
             Row::SaveAs => match (self.query.trim(), self.kind) {
@@ -372,13 +339,9 @@ impl Switcher {
         let keep = self.row().filter(|_| self.query.is_empty());
         let all: Vec<Row> = match self.kind {
             Picker::Base => (0..list.len()).map(Row::Base).collect(),
-            // Live layers first (what's turned on and off most), then imagery overlays, the
-            // data, and the map's own parts.
-            Picker::Layers => self
-                .live
-                .iter()
-                .map(|&i| Row::Live(i))
-                .chain((0..OVERLAYS.len()).map(Row::Overlay))
+            // Imagery overlays, the data, plugins, and the map's own parts.
+            Picker::Layers => (0..OVERLAYS.len())
+                .map(Row::Overlay)
                 .chain((0..self.data.len()).map(Row::Data))
                 .chain((0..self.plugins.len()).filter(|&i| !self.plugins[i].1).map(Row::Plugin))
                 .chain([Row::Labels, Row::Vector, Row::Legends])
@@ -386,7 +349,7 @@ impl Switcher {
             Picker::Sessions => (0..self.sessions.len()).map(Row::Session).collect(),
             Picker::Places => (0..self.sessions.len()).map(Row::Place).collect(),
             Picker::Features => (0..self.sessions.len()).map(Row::Feature).collect(),
-            Picker::Sources => self.live.iter().map(|&i| Row::Live(i)).chain((0..self.data.len()).map(Row::Data)).collect(),
+            Picker::Sources => (0..self.data.len()).map(Row::Data).collect(),
         };
         let mut scored: Vec<(i32, usize, Row, Vec<usize>)> = all
             .into_iter()
@@ -500,28 +463,22 @@ mod tests {
 
     #[test]
     fn layers_picker() {
-        let ships = live_index("ships").unwrap();
-        let balloons = live_index("balloons").unwrap();
-        let mut s = Switcher::layers(&[ships, balloons], vec!["parcels".into()], Vec::new());
-        assert_eq!(s.rows[0], Row::Live(ships), "live layers first");
+        let mut s = Switcher::layers(vec!["parcels".into()], Vec::new());
         assert!(s.rows.contains(&Row::Data(0)) && s.rows.contains(&Row::Legends) && s.rows.contains(&Row::Overlay(0)));
         assert!(!s.rows.iter().any(|r| matches!(r, Row::Base(_))));
-        s.query = "weather b".into();
-        s.refilter(&[]);
-        assert_eq!(s.row(), Some(Row::Live(balloons)));
         s.query = "hillsh".into();
         s.refilter(&[]);
         assert_eq!(s.row(), Some(Row::Overlay(0)));
         s.query = "parc".into();
         s.refilter(&[]);
         assert_eq!(s.row(), Some(Row::Data(0)));
-        assert!(!Switcher::layers(&[], Vec::new(), Vec::new()).rows.iter().any(|r| matches!(r, Row::Live(_) | Row::Data(_))));
+        assert!(!Switcher::layers(Vec::new(), Vec::new()).rows.iter().any(|r| matches!(r, Row::Data(_))));
     }
 
     #[test]
     fn plugins_start_from_layers() {
         let plugins = |tfrs| vec![("quakes".to_string(), true), ("tfrs".to_string(), tfrs)];
-        let mut s = Switcher::layers(&[], vec!["Earthquakes".into()], plugins(false));
+        let mut s = Switcher::layers(vec!["Earthquakes".into()], plugins(false));
         assert!(s.rows.contains(&Row::Plugin(1)) && !s.rows.contains(&Row::Plugin(0)), "only those not running");
         s.sel = s.rows.iter().position(|r| *r == Row::Plugin(1)).unwrap();
         s.update(vec!["Earthquakes".into(), "tfrs".into()], plugins(true));
@@ -532,12 +489,11 @@ mod tests {
 
     #[test]
     fn sources_picker() {
-        let balloons = live_index("balloons").unwrap();
-        let mut s = Switcher::sources(&[balloons], vec!["parcels".into()]);
-        assert_eq!(s.rows, vec![Row::Live(balloons), Row::Data(0)]);
+        let mut s = Switcher::sources(vec!["roads".into(), "parcels".into()]);
+        assert_eq!(s.rows, vec![Row::Data(0), Row::Data(1)]);
         s.query = "parc".into();
         s.refilter(&[]);
-        assert_eq!(s.row(), Some(Row::Data(0)));
+        assert_eq!(s.row(), Some(Row::Data(1)));
     }
 
     #[test]

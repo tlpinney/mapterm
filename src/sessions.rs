@@ -1,7 +1,7 @@
 //! Named sessions: what the viewer shows, saved under a name (`S`) to open again later
 //! (`--session NAME`, or the `b` switcher). A session keeps the options mapterm was started
-//! with, which start its live layers again, and what changed since: the view, the base map,
-//! the imagery overlays, the layers turned off, the vector overlay.
+//! with, which start its plugins again, and what changed since: the view, the base map, the
+//! imagery overlays, the plugins turned off, the vector overlay.
 //!
 //! Every run is also kept when it ends, in a history of the last [`HISTORY_KEEP`]
 //! (`--continue` opens the latest, `--resume` lists them with the named ones).
@@ -34,8 +34,8 @@ pub struct Session {
     pub base: Option<String>,
     /// Imagery overlays on, by provider name.
     pub overlays: Vec<String>,
-    /// Live layers turned off, by key.
-    pub live_off: Vec<String>,
+    /// Plugins turned off, as they were started (`radar`, `tfrs:laanc`).
+    pub plugins_off: Vec<String>,
     /// The vector map over imagery: 0 all, 1 names only, 2 none.
     pub vector: u8,
     /// When it was saved (Unix seconds).
@@ -72,6 +72,59 @@ pub fn keep_args(args: &[String]) -> Vec<String> {
     out
 }
 
+/// `args` with the options of layers that are plugins now as the plugins, so a session saved
+/// before still opens.
+fn with_plugins(args: Vec<String>) -> Vec<String> {
+    /// The option, its plugin, and what of the words after it are layers.
+    const PLUGINS: [(&str, &str); 21] = [
+        ("--adsb", "aircraft"),
+        ("--ais", "ships"),
+        ("--sats", "satellites"),
+        ("--sondes", "sondes"),
+        ("--streetview", "streetview"),
+        ("--quakes", "quakes"),
+        ("--fires", "fires"),
+        ("--tfrs", "tfrs"),
+        ("--outages", "outages"),
+        ("--floods", "floods"),
+        ("--closures", "closures"),
+        ("--towers", "towers"),
+        ("--nasa-balloons", "nasa-balloons"),
+        ("--census", "census:places"),
+        ("--census-map", "census"),
+        ("--radar", "radar"),
+        ("--alerts", "alerts"),
+        ("--sky", "sky"),
+        ("--scenes", "scenes"),
+        ("--satellites", "satellites"),
+        ("--mapillary", "streetview"),
+    ];
+    const KEYS: [(&str, &str); 4] = [
+        ("--adsb-key-cmd", "ADSB_LOL_KEY"),
+        ("--ais-key-cmd", "AISSTREAM_API_KEY"),
+        ("--mapillary-key-cmd", "MAPILLARY_TOKEN"),
+        ("--census-key-cmd", "CENSUS_API_KEY"),
+    ];
+    let mut out = Vec::new();
+    let mut it = args.into_iter().peekable();
+    while let Some(a) = it.next() {
+        if let Some((_, plugin)) = PLUGINS.iter().find(|(flag, _)| *flag == a) {
+            // Those that took a word after them: a feed, a group.
+            let word = it.next_if(|w| matches!(a.as_str(), "--adsb" | "--sats" | "--satellites") && !w.starts_with('-'));
+            let layer = word.filter(|w| w.bytes().all(|b| b.is_ascii_alphanumeric())).map(|w| format!(":{w}")).unwrap_or_default();
+            out.extend(["--plugin".to_string(), format!("{plugin}{layer}")]);
+        } else if let Some((_, key)) = KEYS.iter().find(|(flag, _)| *flag == a) {
+            out.extend(["--plugin-key".to_string(), key.to_string()]);
+            out.extend(it.next());
+        } else if a == "--traffic" {
+            // Gone.
+        } else {
+            out.push(a);
+        }
+    }
+    out
+}
+
 /// Whether `name` can name a session (a file name: letters, digits, `-`, `_`, `.` and spaces,
 /// not starting with a dot).
 pub fn valid_name(name: &str) -> bool {
@@ -96,7 +149,7 @@ impl Session {
             "view": { "lon": self.lon, "lat": self.lat, "zoom": self.zoom },
             "base": self.base,
             "overlays": self.overlays,
-            "live_off": self.live_off,
+            "plugins_off": self.plugins_off,
             "vector": self.vector,
             "saved_at": self.saved_at,
             "created_at": self.created_at,
@@ -113,13 +166,13 @@ impl Session {
         Ok(Session {
             // Its own name (a run in the history is filed by time but keeps the session's).
             name: v["name"].as_str().filter(|n| valid_name(n)).unwrap_or(name).to_string(),
-            args: strings("args"),
+            args: with_plugins(strings("args")),
             lon: num("lon")?,
             lat: num("lat")?,
             zoom: num("zoom")?,
             base: v["base"].as_str().map(str::to_string),
             overlays: strings("overlays"),
-            live_off: strings("live_off"),
+            plugins_off: strings("plugins_off"),
             vector: v["vector"].as_u64().unwrap_or(0).min(2) as u8,
             saved_at: v["saved_at"].as_f64().unwrap_or(0.0),
             created_at: v["created_at"].as_f64().or(v["saved_at"].as_f64()).unwrap_or(0.0),
@@ -137,11 +190,14 @@ impl Session {
     /// What it shows, in a few words: the layers its options start, and its base map.
     pub fn summary(&self) -> String {
         let mut words: Vec<String> = Vec::new();
-        for a in &self.args {
-            if let Some(flag) = a.strip_prefix("--")
+        let mut args = self.args.iter();
+        while let Some(a) = args.next() {
+            if a == "--plugin" {
+                words.extend(args.next().filter(|p| !self.plugins_off.contains(p)).cloned());
+            } else if let Some(flag) = a.strip_prefix("--")
                 && !flag.contains("cmd")
+                && !flag.starts_with("plugin-")
                 && !matches!(flag, "light" | "no-labels" | "utc" | "raster-cache")
-                && !self.live_off.iter().any(|k| flag.starts_with(k.as_str()))
             {
                 words.push(flag.to_string());
             }
@@ -299,6 +355,28 @@ mod tests {
     }
 
     #[test]
+    fn sessions_saved_before_plugins_still_open() {
+        let old = s(&["--adsb", "fi", "--sats", "--ais", "--adsb-key-cmd", "pass x", "--traffic", "--quakes", "--raster", "esri"]);
+        let now = [
+            "--plugin",
+            "aircraft:fi",
+            "--plugin",
+            "satellites",
+            "--plugin",
+            "ships",
+            "--plugin-key",
+            "ADSB_LOL_KEY",
+            "pass x",
+            "--plugin",
+            "quakes",
+            "--raster",
+            "esri",
+        ];
+        assert_eq!(with_plugins(old), s(&now));
+        assert_eq!(with_plugins(s(&now)), s(&now));
+    }
+
+    #[test]
     fn ago_reads_naturally() {
         assert_eq!(ago(1000.0, 1030.0), "just now");
         assert_eq!(ago(0.0, 600.0), "10 min ago");
@@ -319,13 +397,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let a = Session {
             name: "frederick".into(),
-            args: s(&["--closures"]),
+            args: s(&["--plugin", "closures", "--plugin", "radar"]),
             lon: -77.41,
             lat: 39.414,
             zoom: 12.5,
             base: Some("esri".into()),
             overlays: s(&["esri-hillshade"]),
-            live_off: s(&["traffic"]),
+            plugins_off: s(&["radar"]),
             vector: 1,
             saved_at: 1_800_000_000.0,
             created_at: 1_799_000_000.0,
@@ -334,7 +412,7 @@ mod tests {
         a.save_in(&dir).unwrap();
         assert_eq!(load_in(&dir, "frederick").unwrap(), a);
         assert_eq!(list_in(&dir), vec!["frederick".to_string()]);
-        assert_eq!(a.command_line(), s(&["--closures", "--at", "39.414000,-77.410000", "-z", "12.50"]));
+        assert_eq!(a.command_line(), s(&["--plugin", "closures", "--plugin", "radar", "--at", "39.414000,-77.410000", "-z", "12.50"]));
         let e = load_in(&dir, "nope").unwrap_err();
         assert!(format!("{e:#}").contains("saved: frederick"));
         assert_eq!(a.summary(), "closures on esri");

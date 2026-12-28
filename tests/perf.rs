@@ -189,22 +189,41 @@ impl Lcg {
     }
 }
 
-/// `n` aircraft in readsb JSON around DC, `step` updates along their tracks.
-fn aircraft_json(n: usize, step: f64) -> Vec<u8> {
-    let mut r = Lcg(7);
-    let ac: Vec<Json> = (0..n)
+/// A plugin's `moving` message: `n` things around DC, every one `step`s of 10 s along its way
+/// from `t0`, with trails.
+fn moving(n: usize, seed: u64, knots: f64, t0: f64, steps: std::ops::Range<usize>) -> Json {
+    let mut r = Lcg(seed);
+    let things: Vec<Json> = (0..n)
         .map(|i| {
-            let (lon, lat, track, gs) = (-77.25 + r.next() * 0.45, 38.7 + r.next() * 0.4, r.next() * 360.0, 150.0 + r.next() * 350.0);
-            let d = gs / 3600.0 * 10.0 * step / 60.0;
-            json!({"hex": format!("{i:06x}"), "flight": format!("TST{i}"), "t": "B738",
-                   "lat": lat + d * track.to_radians().cos(), "lon": lon + d * track.to_radians().sin() / 38.9f64.to_radians().cos(),
-                   "alt_baro": 1000.0 + r.next() * 38000.0, "gs": gs, "track": track, "seen_pos": 0.5})
+            let (lon, lat, bearing, speed) = (-77.25 + r.next() * 0.45, 38.7 + r.next() * 0.4, r.next() * 360.0, knots * (0.3 + r.next()) / 1.944);
+            let at: Vec<Json> = steps
+                .clone()
+                .map(|k| {
+                    let d = speed * 10.0 * k as f64 / 111_320.0;
+                    json!([
+                        t0 + 10.0 * k as f64,
+                        lon + d * bearing.to_radians().sin() / 38.9f64.to_radians().cos(),
+                        lat + d * bearing.to_radians().cos(),
+                        r.next() * 38000.0
+                    ])
+                })
+                .collect();
+            json!({"id": format!("{seed}-{i}"), "at": at, "speed": speed, "bearing": bearing,
+                   "properties": {"glyph": "→", "label": format!("TST{i}"), "color": "#ff9f43", "trail": "#ff9f43", "detail": "aircraft · B738"}})
         })
         .collect();
-    serde_json::to_vec(&json!({"ac": ac})).unwrap()
+    json!({"type": "moving", "timing": {"delay": 11, "trail": 90, "keep": 600, "ahead": 30}, "things": things})
 }
 
-/// 300 aircraft and 500 ships on the map: updates, GeoJSON, drawing, and trail images.
+fn said(m: &Json) -> mapterm::moving::Update {
+    match mapterm::plugin::FromPlugin::parse(&m.to_string()) {
+        Ok(Some(mapterm::plugin::FromPlugin::Moving(u))) => u,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 300 fast things and 500 slow ones on the map, from two plugins: what they say, GeoJSON,
+/// drawing, and trail images; and 17,000 satellites as dots.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "nightly performance test"]
 async fn live_layers() {
@@ -212,50 +231,32 @@ async fn live_layers() {
     let cam = Camera::new(-77.03, 38.89, 12.0);
     let _ = map.load_tiles(&cam, AREA).await;
     let empty = json!({"type": "FeatureCollection", "features": []});
-    map.add_source("aircraft", MapSource::geojson(&empty).unwrap()).unwrap();
-    map.add_source("ships", MapSource::geojson(&empty).unwrap()).unwrap();
-    map.add_layers(vec![mapterm::ais::layer("ships", "ships"), mapterm::adsb::layer("aircraft", "aircraft")], None).unwrap();
+    for id in ["ships", "aircraft"] {
+        map.add_source(id, MapSource::geojson(&empty).unwrap()).unwrap();
+        map.add_layers(vec![mapterm::moving::layer(id, id)], None).unwrap();
+    }
 
     // Twelve rounds of updates, 10 s apart, so the trails have points.
-    let mut tracks = mapterm::adsb::Tracks::default();
-    let mut fleet = mapterm::ais::Fleet::default();
-    let mut r = Lcg(11);
-    let ships: Vec<(u32, f64, f64, f64, f64)> =
-        (0..500).map(|i| (300_000_000 + i, -77.1 + r.next() * 0.2, 38.8 + r.next() * 0.15, r.next() * 360.0, r.next() * 15.0)).collect();
-    let (mut update_ms, mut t) = (Vec::new(), 1_000_000.0);
+    let (mut air, mut sea) = (mapterm::moving::Moving::default(), mapterm::moving::Moving::default());
+    let (t0, mut update_ms) = (1_000_000.0, Vec::new());
     for step in 0..12 {
-        t += 10.0;
-        let body = aircraft_json(300, step as f64);
+        let (a, b) = (moving(300, 7, 400.0, t0, step..step + 1), moving(500, 11, 12.0, t0, step..step + 1));
         let s = Instant::now();
-        tracks.update(mapterm::adsb::parse(&body).unwrap(), t);
-        for &(mmsi, lon, lat, cog, sog) in &ships {
-            let d = sog / 3600.0 * 10.0 * step as f64 / 60.0;
-            fleet.apply(
-                mapterm::ais::Update::Position {
-                    mmsi,
-                    lat: lat + d * cog.to_radians().cos(),
-                    lon: lon + d * cog.to_radians().sin(),
-                    sog: Some(sog),
-                    cog: Some(cog),
-                    heading: None,
-                    status: Some(0),
-                    name: Some(format!("SHIP {mmsi}")),
-                },
-                t,
-            );
-        }
+        air.apply(said(&a));
+        sea.apply(said(&b));
         update_ms.push(s.elapsed().as_secs_f64() * 1000.0);
     }
+    let t = t0 + 110.0;
 
     // The viewer's 4-a-second refresh: GeoJSON for both layers, then a frame.
     let counter = Counter::default();
     let mut term = terminal(&counter);
     let (mut data_ms, mut frame_ms) = (Vec::new(), Vec::new());
     for i in 0..40 {
-        let now = t - 11.0 + i as f64 * 0.25;
+        let now = t + i as f64 * 0.25;
         let s = Instant::now();
-        map.set_data("aircraft", &tracks.points(now)).unwrap();
-        map.set_data("ships", &fleet.points(now)).unwrap();
+        map.set_data("aircraft", &air.points(now)).unwrap();
+        map.set_data("ships", &sea.points(now)).unwrap();
         data_ms.push(s.elapsed().as_secs_f64() * 1000.0);
         let s = Instant::now();
         term.draw(|f| f.render_widget(map.view(&cam), AREA)).unwrap();
@@ -265,42 +266,57 @@ async fn live_layers() {
     // One trail image of each, at a typical retina cell size.
     let vp = mapterm::Viewport::new(&cam, AREA);
     let (cell, w, h) = ((18.0, 36.0), 160 * 18, 48 * 36);
+    let trails = |m: &mapterm::moving::Moving| {
+        let s = Instant::now();
+        let rgba = mapterm::timeseries::render_trails(m.trail_paths(t), t - 11.0, 90.0, &vp, w, h, cell);
+        assert!(rgba.chunks(4).any(|p| p[3] > 0), "trails drawn");
+        s.elapsed().as_secs_f64() * 1000.0
+    };
+    let (air_ms, sea_ms) = (trails(&air), trails(&sea));
+
+    // As many as there are satellites, as dots, which the viewer draws up to 15 times a second.
+    let mut sky = mapterm::moving::Moving::default();
+    let many = moving(17_000, 13, 14_000.0, t0, 11..14);
     let s = Instant::now();
-    let air = mapterm::timeseries::render_trails(mapterm::adsb::trail_paths(&tracks), t - 11.0, 90.0, &vp, w, h, cell);
-    let air_ms = s.elapsed().as_secs_f64() * 1000.0;
-    let s = Instant::now();
-    let sea = mapterm::timeseries::render_trails(fleet.trail_paths(), t - 10.0, 600.0, &vp, w, h, cell);
-    let sea_ms = s.elapsed().as_secs_f64() * 1000.0;
-    assert!(air.chunks(4).any(|p| p[3] > 0) && sea.chunks(4).any(|p| p[3] > 0), "trails drawn");
+    sky.apply(said(&many));
+    let sky_ms = s.elapsed().as_secs_f64() * 1000.0;
+    let mut dots_ms = Vec::new();
+    for i in 0..10 {
+        let s = Instant::now();
+        assert!(!sky.render_dots(t + 11.0 + i as f64 * 0.1, &vp, w, h, cell, true, None).is_empty());
+        dots_ms.push(s.elapsed().as_secs_f64() * 1000.0);
+    }
 
     let mut m = Metrics::default();
     m.bytes.insert("per refresh frame".into(), counter.0.load(Ordering::Relaxed) as f64 / 40.0);
-    m.ms.insert("update 300 aircraft + 500 ships".into(), percentile(&update_ms, 50.0));
+    m.ms.insert("update 300 + 500 things".into(), percentile(&update_ms, 50.0));
     m.ms.insert("GeoJSON refresh p50".into(), percentile(&data_ms, 50.0));
     m.ms.insert("frame with live layers p95".into(), percentile(&frame_ms, 95.0));
-    m.ms.insert("aircraft trail image".into(), air_ms);
-    m.ms.insert("ship trail image".into(), sea_ms);
+    m.ms.insert("300 fast trails image".into(), air_ms);
+    m.ms.insert("500 slow trails image".into(), sea_ms);
+    m.ms.insert("take in 17,000 satellites".into(), sky_ms);
+    m.ms.insert("17,000 satellites as dots p50".into(), percentile(&dots_ms, 50.0));
     check("live_layers", m);
 }
 
-/// A local ADS-B feed for the viewer: the same 60 aircraft, a little further on each request.
-fn fake_feed() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for (n, stream) in listener.incoming().enumerate() {
-            let Ok(mut s) = stream else { continue };
-            let mut buf = [0u8; 4096];
-            let _ = std::io::Read::read(&mut s, &mut buf);
-            let body = aircraft_json(60, n as f64);
-            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-            let _ = s.write_all(&body);
-        }
-    });
-    port
+/// A plugin that has 60 things on their way for the next minute, and says no more. Its path.
+fn fake_plugin(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let describe = json!({"name": "fake", "title": "Fake aircraft", "attribution": "nobody", "refresh_secs": 60, "serve": true,
+                          "layers": [{"name": "all", "title": "all", "geometry": "Point", "moving": true}]});
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    std::fs::write(dir.join("describe.json"), describe.to_string()).unwrap();
+    std::fs::write(dir.join("moving.json"), format!("{}\n", moving(60, 7, 400.0, now - 30.0, 0..12))).unwrap();
+    let path = dir.join("mapterm-fake");
+    let at = dir.display();
+    // `serve` ends when its stdin does, as a plugin must.
+    let script = format!("#!/bin/sh\ncase \"$1\" in\n--describe) cat '{at}/describe.json' ;;\nserve) cat '{at}/moving.json'; cat > /dev/null ;;\nesac\n");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
 }
 
-/// The viewer itself on a pseudo-terminal, over the pinned tiles with a local ADS-B feed:
+/// The viewer itself on a pseudo-terminal, over the pinned tiles with a plugin's aircraft:
 /// pans after the trails are up. Trail images must not be redrawn while the map moves
 /// (each is a full-screen image the terminal must take in), and must come back after.
 #[test]
@@ -309,13 +325,15 @@ fn viewer_pans() {
     let dir = std::env::temp_dir().join(format!("mapterm-perf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (log, typescript) = (dir.join("viewer.log"), dir.join("typescript"));
-    let feed = format!("http://127.0.0.1:{}/{{lat}}/{{lon}}/{{nm}}", fake_feed());
-    // Two polls (10 s apart) before the pans, so the trails have points; pans at 25 to 27 s.
-    let demo = "right@25,right@25.4,right@25.8,left@26.2,down@26.6,up@27,q@32";
+    let plugin = fake_plugin(&dir);
+    let demo = "right@5,right@5.4,right@5.8,left@6.2,down@6.6,up@7,q@12";
     let cmd = format!(
-        "stty cols 120 rows 40; MAPTERM_LOG='{}' MAPTERM_DEMO='{demo}' MAPTERM_GRAPHICS=kitty MAPTERM_KITTY_MEDIUM=direct '{}' '{FIXTURE}' --adsb '{feed}' --at 38.89,-77.03 -z 12",
+        "stty cols 120 rows 40; XDG_CONFIG_HOME='{}' MAPTERM_LOG='{}' MAPTERM_DEMO='{demo}' MAPTERM_GRAPHICS=kitty MAPTERM_KITTY_MEDIUM=direct '{}' '{FIXTURE}' --plugin '{}' --at 38.89,-77.03 -z 12",
+        // Its history stays out of yours.
+        dir.join("config").display(),
         log.display(),
         env!("CARGO_BIN_EXE_mapterm"),
+        plugin.display(),
     );
     // `script` gives the viewer a terminal; its BSD and util-linux flags differ.
     let mut script = std::process::Command::new("script");
@@ -329,12 +347,12 @@ fn viewer_pans() {
     assert!(status.success() && text.contains("demo: right"), "the viewer didn't run its script ({status}):\n{text}");
     let times = |pat: &str| -> Vec<f64> { text.lines().filter(|l| l.contains(pat)).filter_map(|l| l.split_whitespace().next()?.parse().ok()).collect() };
     let trails = times("trails:");
-    let during = trails.iter().filter(|t| (25.0..27.1).contains(*t)).count();
-    let after = trails.iter().filter(|t| **t > 27.1).count();
-    let polls = times("adsb: asking").len();
+    let during = trails.iter().filter(|t| (5.0..7.1).contains(*t)).count();
+    let after = trails.iter().filter(|t| **t > 7.1).count();
+    let before = trails.iter().filter(|t| **t < 5.0).count();
     let sent = std::fs::metadata(&typescript).map(|m| m.len()).unwrap_or(0) as f64;
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(polls >= 2, "the fake feed was asked {polls} times");
+    assert!(before >= 1, "no trail image before the pans (trail draws at {trails:?})");
     assert!(after >= 1, "the trail image didn't come back after the pans (trail draws at {trails:?})");
     assert!(during <= 3, "trail images drawn {during} times during 2 s of panning (at {trails:?})");
     let mut m = Metrics::default();

@@ -39,5 +39,4 @@ your own address can't.
 mapterm::proxy::set("socks5h://127.0.0.1:1080")?; // before the first request
 ```
 
-or set `MAPTERM_PROXY`. `mapterm::source::http_client()` and `mapterm::ws::connect` then
-use it.
+or set `MAPTERM_PROXY`. `mapterm::source::http_client()` then uses it.
