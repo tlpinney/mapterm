@@ -6,18 +6,27 @@ All notable changes to mapterm are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-02
+
+Live data comes from plugins now: aircraft, ships, satellites, weather balloons, radar, alerts
+and outages moved out of mapterm into
+[mapterm-plugins](https://github.com/tlpinney/mapterm-plugins), with earthquakes, wildfires,
+river levels, road closures, the census and more beside them. Plus directions, sessions, saved
+places, pickers for base maps and layers, and default options in a config file.
+
+**Upgrading from 0.6:** `--adsb`, `--ais`, `--sats`, `--sondes`, `--radar`, `--alerts` and
+`--outages` no longer work by themselves. Install the plugins you want, then use `--plugin NAME`.
+
 ### Changed
 
-- Aircraft, ships, satellites, weather balloons (with their launch sites and receiving
-  stations) and street view are plugins now, like every other dataset: `--plugin aircraft`,
+- Aircraft, ships, satellites and weather balloons (now with their launch sites and receiving
+  stations) are plugins now, like every other dataset, and street view is a new one: `--plugin aircraft`,
   `ships`, `satellites`, `sondes`, `streetview`, from mapterm-plugins. The old options
-  (`--adsb`, `--ais`, `--sats`, `--sondes`, `--streetview` and theirs) say which to use, and
-  sessions saved with them still open. Keys go by `--plugin-key ADSB_LOL_KEY 'CMD'`
+  (`--adsb`, `--ais`, `--sats`, `--sondes` and theirs) say which to use. Keys go by `--plugin-key ADSB_LOL_KEY 'CMD'`
   (`AISSTREAM_API_KEY`, `MAPILLARY_TOKEN`) and settings by the new `--plugin-set`:
   `ADSB_FEED`, `ADSB_RADIUS`, `SATELLITES_GROUPS`, `SATELLITES_COUNTRY`, `SATELLITES_COLOR`.
-  `C` instead of `o` steps through the satellites' colors. From the library, the modules `adsb`, `ais`, `satellites`, `satnogs`, `sondehub`,
-  `upperair`, `mapillary` and `ws` are gone, and `basemaps::LIVE`, `sources::Desc` and
-  `sources::TimeKind`; `Session::live_off` is `plugins_off`.
+  `C` instead of `o` steps through the satellites' colors. From the library, the modules
+  `adsb`, `ais`, `satellites`, `satnogs`, `sondehub` and `ws` are gone.
 
 - `m` turns the mouse off and on (off, the terminal selects text and scrolls; the status
   line says so); the next base map moved to `M` (`'` goes back, `b` lists them).
@@ -28,6 +37,8 @@ All notable changes to mapterm are listed here. The format follows
   seconds, 30 at most) and says on stderr what's missing. In `--format png` their points are
   dots and weather radar goes over the map. From the library, `Map::raster_over` draws
   overlays on an image; `Map::raster_rgba` leaves them out.
+- `--snapshot` draws the `--route` too, fits the view to it without `--at`, and gives its
+  distance and time on stderr.
 - Plugins that stay running (`serve` in the plugin protocol): mapterm starts
   `mapterm-NAME serve` once and they talk in JSON lines. mapterm says what area is in view
   and which feature is clicked; the plugin sends its layer when it changes, a legend, a
@@ -106,57 +117,11 @@ All notable changes to mapterm are listed here. The format follows
   credit and refresh interval, then the layer it prints, again each interval, drawn like
   `--geojson`. The plugin keeps its own cache; its stderr goes to the log.
 
-- Street-level photos (`--streetview`) from Mapillary (CC BY-SA 4.0): click the map where
-  nothing else is and the panel shows the nearest photo within 50 m (as an image where the
-  terminal shows them), when and which way it was taken, who took it and its Mapillary page;
-  tab steps through the others, and the map marks where it was taken. Needs your own
-  Mapillary client token (`--mapillary-key-cmd`, else `MAPILLARY_TOKEN`); photos are kept a
-  week by id, their expiring links never. Walk mode (`w` with a photo shown): W/S (or ↑/↓)
-  step along the street, following the photographer's sequence and then the nearest photo
-  ahead, A/D (←/→) turn onto a photo facing left or right, Q/E older and newer photos of the
-  spot, esc leaves; the map follows, the photo takes more of the screen. Where there are
-  photos shows as a coverage layer (green: dots zoomed out, then the sequences' lines), from Mapillary's tiles kept in the tile cache. "street view" in `L`
-  starts it while running (with your token) and turns it off and on; off, clicks don't
-  look for photos. Where the terminal shows images, the sequence lines are smooth
-  image lines (drawn from the same cached vector tiles), the braille ones hidden.
-  `mapterm::mapillary`.
-
-- Weather balloon launch sites (with `--sondes`): NOAA's upper-air stations still
-  launching (~800 worldwide, from the IGRA station list, public domain, cached 30 days) as
-  ⊙. Click one for its WMO number, how long it's launched, its usual launch times and the
-  next one, and the balloons followed that went up from it; a balloon's panel says which
-  site it was launched from. `mapterm::upperair`.
-
-- The lines from a selected weather balloon to the stations hearing it are violet, apart
-  from the stations' green and the predicted path's blue, and drawn as smooth image lines
-  where the terminal shows images. The predicted landing's label has a solid background, so
-  it reads over any map or imagery.
-
-- Balloons and airships in the ADS-B feed: aircraft whose emitter category is B2 (lighter
-  than air), or typed `BALL` when they send no category, show as ◓ instead of an arrow (big
-  scientific and stratospheric balloons carry transponders), counted on the status line.
-  Every aircraft's panel names its category (light airplane, rotorcraft, glider, drone, ...).
-
 - Saved places (`B`): a picker of places you saved, filtered fzf-style; enter flies there
   (at the zoom it was saved at). Its first row saves the spot (the pointer's, else the
   center) under what's typed; ctrl-d twice forgets one. Saved places come first in `/`
   search, and `--at NAME` starts at one. Kept in `~/.config/mapterm/places.json`.
   `mapterm::places`.
-
-- Clicking a receiving station in a weather balloon's panel flies the map to it, centered in
-  the part of the map the panel doesn't cover.
-- Receiving stations are shown, measured from and kept only as an area (the middle of a
-  ~5 km grid cell), the way a phone's approximate location works: operators report where
-  their radio is, often their home. From zoom 9 the area itself is drawn, faintly, the
-  station somewhere inside. A cache from an earlier version is replaced on load.
-
-- Weather balloon receiving stations (`--sondes`): the amateur stations that hear the
-  balloons, from the reports themselves (each says which station heard it, where the station
-  is, its antenna and the signal strength). ⌂ on the map, green while hearing a balloon,
-  callsigns from zoom 7. A selected balloon shows lines to the stations hearing it, and its
-  panel lists them with their distance and signal. Stations are kept on disk for 30 days
-  (`~/.cache/mapterm/sondehub/stations.json`, "stations" in `--cache`), so they show before
-  any balloon is heard.
 
 - `K` shows or hides the legends (they're also a row in `L`).
 
@@ -165,12 +130,6 @@ All notable changes to mapterm are listed here. The format follows
   start of the timeline. The radar part says only the scan shown and how old it is
   (`☂ scan 08:10 EST (9 min old)`), so a live map no longer looks stopped in the past.
   `Timeline::badge`.
-
-- Live layers start from `L` while the viewer runs: aircraft (adsb.lol), weather balloons,
-  satellites and ships (with an aisstream.io key)
-  are listed even when not started (○), and enter starts one as its option would
-  have at launch, in its usual place among the layers. Sessions saved afterwards start it
-  too. In the pickers, space types a space once something is typed (as in fzf).
 
 - Data sources (`D`): each live feed and data file with how many features it has, when it
   last updated and how often it does (learned as it runs), its last error, and how it
@@ -182,11 +141,9 @@ All notable changes to mapterm are listed here. The format follows
   best first, a count of matches):
   - `b`, the base map: one of the map styles or imagery (satellite and aerial photos; keyed
     providers once their key is set). Space picks, Enter picks and closes. Imagery can now
-    be switched while the viewer runs; `m`/`M` step through the list, `'` flips back to the
+    be switched while the viewer runs; `M` steps through the list, `'` flips back to the
     one before.
-  - `L`, what's over it, each on or off: the live layers running (aircraft, ships,
-    satellites, balloons),
-    plugins, imagery overlays (hillshade drawn as shading, Esri roads and places,
+  - `L`, what's over it, each on or off: plugins, imagery overlays (hillshade drawn as shading, Esri roads and places,
     NASA GIBS's daily picture half transparent), data layers, labels, the vector map over
     imagery, legends (`L` used to toggle the legends alone). Off takes a layer off the map,
     its legend and the status line; its data keeps coming.
@@ -215,6 +172,24 @@ All notable changes to mapterm are listed here. The format follows
 - A disclaimer: with a live or hazard layer on, "Not for navigation or emergencies (? more)"
   follows the credits at the bottom of the map, and the `?` key list ends with it in full
   (also in `--help`, the README and the live layers guide).
+
+- `mapterm-roads`, a basemap for looking at roads and the default with `--plugin closures`: every
+  road drawn and named in greys and cool whites by class over dim land and water, with
+  county lines, and no warm colors (those are the closures'). `--style mapterm-roads` and
+  `b` pick it too.
+
+- Overture Maps themes by name: `--geojson overture-addresses`, `overture-buildings` and
+  `overture-places` find the latest release (in Overture's STAC catalog, or its public bucket
+  when that fails) and load as the map moves. From zoom 17, address points are labeled with their house numbers (`number` or
+  `housenumber`), and a feature's label is its name, else its number and street.
+  `mapterm::overture`.
+
+- `/` searches the data layers on the map before the geocoder: an address by number and
+  street (`1600 penn`), a street by name (`vermont ave`, one result framing its addresses),
+  or a feature by name, with common street abbreviations taken as the same
+  (`mapterm::geocode::search_features`). They're listed first, and still found when the
+  geocoder can't be reached.
+
 ### Removed
 
 - `--radar` and `--alerts` (`mapterm::rainviewer`, `mapterm::nws`): weather radar and US
@@ -227,14 +202,6 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Fixed
 
-- `--snapshot` draws the `--route`, fits the view to it without `--at`, and gives its distance
-  and time on stderr; it was left out without a word.
-- The picked route is drawn over the others where they share a road, also in terminals
-  without images; the dim ones could cover it.
-- `overture-addresses`, `overture-buildings` and `overture-places` load when Overture's STAC
-  catalog fails (since 2027-01-01 its releases answer 410 Gone): mapterm lists the same files
-  in Overture's public bucket (`overture::bucket_files`) and reads each one's area from its
-  last 16 KB. They also find their saved index again, so only the first start reads it.
 - Shaded areas (alerts and the rest) shown as images could keep a tile
   drawn from the data before last, leaving an area out until the next change: a tile whose
   areas changed while it was drawn is now drawn again.
@@ -243,33 +210,6 @@ All notable changes to mapterm are listed here. The format follows
   Planetary Computer are), not only WGS84; projected ones are still refused. A layer from a
   URL with a query string (an access token) is named after its file, not the token's end.
 
-- Layers turned off in `L` no longer catch clicks (an outage area, a restriction, a quake...
-  under the pointer was still picked).
-- Weather balloon receiving stations no longer disappear with the map's
-  names (`n`) or the overlay over imagery (`v`); like the other live layers, they stay.
-
-- A flaky tile-cache test: its scratch folder is named by process id, and a folder left by
-  an earlier run with the same id could hold stale data; it's cleared first now.
-
-- `--plugin closures` renders the roads: unless another map is asked for, Esri's Dark Gray Canvas
-  goes underneath and the vector map starts on labels only. The live overlay layers
-  (closures, gauges, fires, quakes) stay up whatever `v` shows, like aircraft and ships.
-
-- `mapterm-roads`, a basemap for looking at roads and the default with `--plugin closures`: every
-  road drawn and named in greys and cool whites by class over dim land and water, with
-  county lines, and no warm colors (those are the closures'). `--style mapterm-roads` and
-  the `m` cycle pick it too.
-
-- Overture Maps themes by name: `--geojson overture-addresses`, `overture-buildings` and
-  `overture-places` find the latest release in Overture's STAC catalog and load as the map
-  moves. From zoom 17, address points are labeled with their house numbers (`number` or
-  `housenumber`), and a feature's label is its name, else its number and street.
-  `mapterm::overture`.
-- `/` searches the data layers on the map before the geocoder: an address by number and
-  street (`1600 penn`), a street by name (`vermont ave`, one result framing its addresses),
-  or a feature by name, with common street abbreviations taken as the same
-  (`mapterm::geocode::search_features`). They're listed first, and still found when the
-  geocoder can't be reached.
 ## [0.6.0] - 2026-11-26
 
 Power outages: customers without power by county across the US from ODIN, and by town and
@@ -906,7 +846,8 @@ cargo install --git https://github.com/tlpinney/mapterm --tag v0.1.0-alpha.1
 - GeoJSON sources with a spatial index and point clustering; tiles loaded in the
   background with retries; kitty image memory kept within a budget; source attribution.
 
-[Unreleased]: https://github.com/tlpinney/mapterm/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/tlpinney/mapterm/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/tlpinney/mapterm/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/tlpinney/mapterm/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/tlpinney/mapterm/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/tlpinney/mapterm/compare/v0.3.0...v0.4.0
