@@ -586,6 +586,9 @@ pub struct Dataset {
     pub min_zoom: f64,
     /// Chunks loaded, with their feature counts.
     loaded: std::collections::HashMap<(usize, usize), usize>,
+    /// What its index is saved as, where that isn't the spec it was opened with (a short
+    /// name's collection, in the latest release).
+    index: Option<String>,
 }
 
 struct DFile {
@@ -683,14 +686,60 @@ impl Dataset {
     /// A dataset from `spec`: a GeoParquet file URL, or a STAC collection's URL (a
     /// `collection.json` whose items have a Parquet asset).
     pub async fn open(spec: &str) -> Result<Dataset> {
-        // An Overture short name: the latest release's collection.
-        let resolved;
-        let spec = if crate::overture::is_spec(spec) {
-            resolved = crate::overture::collection_url(spec).await?;
-            resolved.as_str()
-        } else {
-            spec
+        if !crate::overture::is_spec(spec) {
+            return Self::open_url(spec).await;
+        }
+        // An Overture short name: the latest release's collection, or if the catalog can't be
+        // read, the same files in its bucket.
+        let url = crate::overture::collection_url(spec).await;
+        let opened = match &url {
+            Ok(u) => Self::open_url(u).await,
+            Err(e) => Err(anyhow::anyhow!("{e:#}")),
         };
+        let (mut ds, index) = match opened {
+            Ok(ds) => (ds, url?),
+            Err(e) => {
+                let files = crate::overture::bucket_files(spec).await.map_err(|b| anyhow::anyhow!("{e:#}; and {b:#}"))?;
+                let index = files[0].rsplit_once('/').map_or(files[0].as_str(), |(dir, _)| dir).to_string();
+                let ds = match fresh_index(&index) {
+                    Some((name, rows)) => Self::indexed(name, rows),
+                    None => Self::listed(spec.to_ascii_lowercase(), files, &index),
+                };
+                (ds, index)
+            }
+        };
+        ds.index = Some(index);
+        Ok(ds)
+    }
+
+    /// A dataset of `items` (STAC items or Parquet files) to read, but those in the index saved
+    /// as `index`.
+    fn listed(name: String, items: Vec<String>, index: &str) -> Dataset {
+        // Item boxes are cached on disk (a release doesn't change); until then, the world.
+        let cached = load_items_cache(index);
+        let world = [-180.0, -90.0, 180.0, 90.0];
+        let files = items
+            .into_iter()
+            .map(|item| match cached.get(&item) {
+                Some((url, bbox)) => {
+                    DFile { url: Some(url.clone()), bbox: *bbox, item: Some(item), unread: false, meta: None, tile: None, len: 0, etag: None, failed: false }
+                }
+                None => DFile { item: Some(item), unread: true, url: None, bbox: world, meta: None, tile: None, len: 0, etag: None, failed: false },
+            })
+            .collect();
+        Dataset { name, files, client: crate::source::http_client(), min_zoom: 14.0, loaded: Default::default(), index: None }
+    }
+
+    /// A dataset from its saved index.
+    fn indexed(name: String, rows: Vec<IndexRow>) -> Dataset {
+        let files = rows
+            .into_iter()
+            .map(|(item, url, bbox)| DFile { url: Some(url), bbox, item: Some(item), unread: false, meta: None, tile: None, len: 0, etag: None, failed: false })
+            .collect();
+        Dataset { name, files, client: crate::source::http_client(), min_zoom: 14.0, loaded: Default::default(), index: None }
+    }
+
+    async fn open_url(spec: &str) -> Result<Dataset> {
         let client = crate::source::http_client();
         let world = [-180.0, -90.0, 180.0, 90.0];
         let path = spec.split(['?', '#']).next().unwrap_or(spec).to_ascii_lowercase();
@@ -715,31 +764,17 @@ impl Dataset {
                     }
                 })
                 .collect();
-            return Ok(Dataset { name: "microsoft-buildings".into(), files, client, min_zoom: 14.0, loaded: Default::default() });
+            return Ok(Dataset { name: "microsoft-buildings".into(), files, client, min_zoom: 14.0, loaded: Default::default(), index: None });
         }
         if path.ends_with(".parquet") || path.ends_with(".geoparquet") {
             let file = spec.split(['?', '#']).next().unwrap_or(spec).rsplit('/').next().unwrap_or(spec);
             let name = file.split('.').next().unwrap_or(file).to_string();
             let f = DFile { item: None, unread: false, url: Some(spec.to_string()), bbox: world, meta: None, tile: None, len: 0, etag: None, failed: false };
-            return Ok(Dataset { name, files: vec![f], client, min_zoom: 14.0, loaded: Default::default() });
+            return Ok(Dataset { name, files: vec![f], client, min_zoom: 14.0, loaded: Default::default(), index: None });
         }
         // A collection read within the week: its saved index, without fetching anything.
         if let Some((name, rows)) = fresh_index(spec) {
-            let files = rows
-                .into_iter()
-                .map(|(item, url, bbox)| DFile {
-                    url: Some(url),
-                    bbox,
-                    item: Some(item),
-                    unread: false,
-                    meta: None,
-                    tile: None,
-                    len: 0,
-                    etag: None,
-                    failed: false,
-                })
-                .collect();
-            return Ok(Dataset { name, files, client, min_zoom: 14.0, loaded: Default::default() });
+            return Ok(Self::indexed(name, rows));
         }
         let doc = get_json(&client, spec).await?;
         if doc["type"] != "Collection" {
@@ -761,18 +796,7 @@ impl Dataset {
             bail!("{spec}: more than {MAX_ITEMS} items");
         }
         let name = doc["id"].as_str().unwrap_or("dataset").to_string();
-        // Item boxes are cached on disk (a release doesn't change); until then, the world.
-        let cached = load_items_cache(spec);
-        let files = items
-            .into_iter()
-            .map(|item| match cached.get(&item) {
-                Some((url, bbox)) => {
-                    DFile { url: Some(url.clone()), bbox: *bbox, item: Some(item), unread: false, meta: None, tile: None, len: 0, etag: None, failed: false }
-                }
-                None => DFile { item: Some(item), unread: true, url: None, bbox: world, meta: None, tile: None, len: 0, etag: None, failed: false },
-            })
-            .collect();
-        Ok(Dataset { name, files, client, min_zoom: 14.0, loaded: Default::default() })
+        Ok(Self::listed(name, items, spec))
     }
 
     /// The jobs for a view (lon/lat box, with its center), nearest first. Empty below
@@ -820,6 +844,11 @@ impl Dataset {
                 match job {
                     Job::Item(_) => {
                         let item = item.context("no item")?;
+                        // A file listed without a STAC item: its box is in the file.
+                        if item.ends_with(".parquet") {
+                            let bbox = tail_bbox(&client, &item).await?.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+                            return Ok(Output::Item { url: item, bbox });
+                        }
                         let doc = get_json(&client, &item).await?;
                         let url = parquet_asset(&doc).with_context(|| format!("{item}: no https Parquet asset"))?;
                         let b = &doc["bbox"];
@@ -978,9 +1007,11 @@ impl Dataset {
     /// Save the item index (each item's Parquet URL and box) once every item is read, so the
     /// next start of this collection needn't read them again.
     pub fn save_index(&self, spec: &str) {
-        if self.files.iter().all(|f| f.item.is_none()) || self.items_unread() > 0 {
+        // (One that failed is still unread: an index without it would hide it for a week.)
+        if self.files.iter().all(|f| f.item.is_none()) || self.files.iter().any(|f| f.unread) {
             return;
         }
+        let spec = self.index.as_deref().unwrap_or(spec);
         let rows: Vec<Json> =
             self.files.iter().filter(|f| !f.unread).filter_map(|f| Some(json!({"item": f.item.as_ref()?, "url": f.url.as_ref()?, "bbox": f.bbox}))).collect();
         let path = items_cache_path(spec);
@@ -1014,6 +1045,50 @@ fn file_meta(arrow: parquet::arrow::arrow_reader::ArrowReaderMetadata) -> Result
     let covering = col["covering"]["bbox"]["xmin"][0].as_str().map(str::to_string);
     let read = Arc::new(Read { column: geo.primary_column.clone(), keep: None, covering });
     Ok((FileMeta { arrow, read, groups }, file_bbox))
+}
+
+/// How much of a file's end is read for its box: the file's own metadata comes last in the
+/// footer, after that of its chunks (up to megabytes).
+const TAIL: u64 = 16 << 10;
+
+/// The lon/lat box a remote GeoParquet file gives for itself, from its last bytes alone (None:
+/// not in them). Tried a few times, as one file missed leaves a hole in the map.
+async fn tail_bbox(client: &reqwest::Client, url: &str) -> Result<Option<Bbox>> {
+    let mut tries = 0;
+    loop {
+        let got = async {
+            let r = client.get(url).header(reqwest::header::RANGE, format!("bytes=-{TAIL}")).send().await?.error_for_status()?;
+            anyhow::ensure!(r.status() == reqwest::StatusCode::PARTIAL_CONTENT, "the server must support ranges");
+            Ok(r.bytes().await?)
+        };
+        match got.await {
+            Ok(b) => {
+                FETCHED.fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                return Ok(bbox_in(&b));
+            }
+            Err(e) if tries == 2 => return Err(e.context(url.to_string())),
+            Err(_) => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(500 * tries)).await;
+            }
+        }
+    }
+}
+
+/// The `bbox` of the `geo` metadata (JSON) somewhere in `bytes`: four numbers, or six with
+/// heights. (A covering's `bbox` is an object, not a list.)
+fn bbox_in(bytes: &[u8]) -> Option<Bbox> {
+    let text = String::from_utf8_lossy(bytes);
+    text.match_indices("\"bbox\"").find_map(|(at, key)| {
+        let list = text[at + key.len()..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('[')?;
+        let n: Vec<f64> = list.split_once(']')?.0.split(',').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+        let b = match n[..] {
+            [w, s, e, n] => [w, s, e, n],
+            [w, s, _, e, n, _] => [w, s, e, n],
+            _ => return None,
+        };
+        b.iter().all(|v| v.is_finite()).then_some(b)
+    })
 }
 
 /// The https URL of an item's Parquet asset (preferring the first listed).
@@ -1238,6 +1313,7 @@ mod tests {
             client: crate::source::http_client(),
             min_zoom: 14.0,
             loaded: Default::default(),
+            index: None,
         };
         let view = [-1.0, -1.0, 1.0, 1.0];
         assert!(ds.wanted(view, 13.0).is_empty(), "below the min zoom");
@@ -1266,6 +1342,35 @@ mod tests {
         std::fs::write(&path, br#"{"files": [{"item": "i0", "url": "u", "bbox": [1, 2, 3, 4]}]}"#).unwrap();
         assert!(fresh_index(&spec).is_none(), "an index from before names were saved");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_short_names_index_is_found_again() {
+        let index = format!("https://example.invalid/release-{}/type=t", std::process::id());
+        let items = ["https://x/a.parquet", "https://x/b.parquet"].map(str::to_string).to_vec();
+        let mut ds = Dataset::listed("short".into(), items, &index);
+        ds.index = Some(index.clone());
+        let found = |i: usize| Done(Job::Item(i), Ok(Output::Item { url: format!("u{i}"), bbox: [1.0, 2.0, 3.0, 4.0] }));
+        ds.apply(found(0)).unwrap();
+        assert!(ds.apply(Done(Job::Item(1), Err(anyhow::anyhow!("lost")))).is_err());
+        ds.save_index("short");
+        assert!(fresh_index(&index).is_none(), "not saved without the file that failed");
+        ds.apply(found(1)).unwrap();
+        ds.save_index("short");
+        let (_, rows) = fresh_index(&index).expect("saved as the release's, not the short name");
+        std::fs::remove_file(items_cache_path(&index)).unwrap();
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn a_files_box_from_its_last_bytes() {
+        let covering = r#""covering":{"bbox":{"xmin":["bbox","xmin"]}}"#;
+        let tail = |b: &str| [&[0xffu8, 0, 0x15][..], format!(r#"geo{{"columns":{{"geometry":{{{covering},"bbox": {b}}}}}}}PAR1"#).as_bytes()].concat();
+        assert_eq!(bbox_in(&tail("[-176.5, -44, 1e1, 21.5]")), Some([-176.5, -44.0, 10.0, 21.5]));
+        assert_eq!(bbox_in(&tail("[1, 2, 0, 3, 4, 900]")), Some([1.0, 2.0, 3.0, 4.0]), "with heights");
+        assert_eq!(bbox_in(&tail("[1, 2]")), None);
+        assert_eq!(bbox_in(&tail("[1, 2, 3, 4")), None, "cut off");
+        assert_eq!(bbox_in(b"no metadata"), None);
     }
 
     #[test]

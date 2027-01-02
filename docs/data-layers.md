@@ -54,7 +54,8 @@ Overture's 257 GB. With `--bbox W,S,E,N` a layer is instead read once for that a
 
 `overture-addresses`, `overture-buildings` and `overture-places` are those Overture Maps
 themes in its latest release, found from its STAC catalog when the layer opens, so a
-command keeps working as Overture publishes a new release each month. They load as the
+command keeps working as Overture publishes a new release each month. If the catalog can't
+be read, mapterm lists the same files in Overture's public bucket instead. They load as the
 map moves like any collection. Overture's addresses come largely from OpenAddresses and
 national address files (each feature carries its source and license; `i` shows them).
 From zoom 17, address points are labeled with their house numbers (further out they're
