@@ -8,6 +8,9 @@ With `--plugin` the frame waits for the plugins' data: usually 3 to 6 seconds af
 start, 30 at most. What couldn't be shown in that time (or why there's nothing: no key, zoomed
 out too far) is a warning on stderr; the map is printed anyway.
 
+With `--route FROM TO` the route is drawn, and without `--at` the view fits it. Its distance and
+time go to stderr (`route: drive 42 mi, 46 min`), as does the reason when there's none.
+
 `--format describe` describes the view instead of drawing it: its center, size and bounds;
 every visible label with what it is (`transportation_name/primary`, `poi/cafe`, ...), its
 cell, lon/lat and direction and distance from the center; what covers the view (water,

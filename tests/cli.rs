@@ -264,3 +264,85 @@ fn snapshots_show_plugins() {
     assert!(missing.status.success() && !missing.stdout.is_empty());
     assert!(said(&missing).contains("warning: plugin not-a-plugin-there-is"), "{}", said(&missing));
 }
+
+/// A router that answers every request with a route across the fixture tile and an alternate along the same road (or, `found`
+/// false, with Valhalla's error), as Valhalla does. Returns its URL.
+fn fake_router(found: bool) -> String {
+    use std::io::{Read, Write};
+    // Google's polyline encoding, at Valhalla's six digits.
+    let mut shape = String::new();
+    let mut last = (0i64, 0i64);
+    for (lat, lon) in [(38.8815, -77.0285), (38.88248, -77.02515), (38.8835, -77.0215)] {
+        let p = ((lat * 1e6_f64).round() as i64, (lon * 1e6_f64).round() as i64);
+        for d in [p.0 - last.0, p.1 - last.1] {
+            let mut v = if d < 0 { !(d << 1) } else { d << 1 };
+            while v >= 0x20 {
+                shape.push((((v & 0x1f) | 0x20) as u8 + 63) as char);
+                v >>= 5;
+            }
+            shape.push((v as u8 + 63) as char);
+        }
+        last = p;
+    }
+    let (status, body) = if found {
+        (
+            "200 OK",
+            serde_json::json!({
+                "trip": {"summary": {"length": 3.25, "time": 600}, "legs": [{"shape": shape, "maneuvers": []}]},
+                "alternates": [{"trip": {"summary": {"length": 4.0, "time": 700}, "legs": [{"shape": shape, "maneuvers": []}]}}]
+            }),
+        )
+    } else {
+        ("400 Bad Request", serde_json::json!({"error_code": 442, "error": "No path could be found for input"}))
+    };
+    let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.to_string().len());
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { return };
+            // The whole request, or closing would cut the answer off.
+            let (mut req, mut buf) = (Vec::new(), [0u8; 4096]);
+            loop {
+                let n = c.read(&mut buf).unwrap_or(0);
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                    let len = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse::<usize>().ok()).unwrap_or(0);
+                    body.len() >= len
+                });
+                if n == 0 || whole {
+                    break;
+                }
+            }
+            let _ = c.write_all(reply.as_bytes());
+        }
+    });
+    url
+}
+
+#[test]
+fn snapshots_show_the_route() {
+    let (router, none) = (fake_router(true), fake_router(false));
+    let pm = pmtiles().to_str().unwrap();
+    let ends = ["--route", "38.8815,-77.0285", "38.8835,-77.0215", "--router"];
+    let run = |view: &[&str], router: &str| mapterm(&[&[pm][..], view, &ends, &[router]].concat());
+    let here = ["--at", AT, "-z", "14.6", "--snapshot", "100x30", "--format", "ansi"];
+    let said = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    let cyan = "38;2;34;211;238";
+    let out = run(&here, &router);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(cyan), "the route's color\n{}", said(&out));
+    assert!(said(&out).contains("route: drive 3.2 mi, 10 min"), "{}", said(&out));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("38;2;100;116;139"), "the alternate, along the same road, is under it");
+    let png = run(&["--at", AT, "-z", "14.6", "--snapshot", "100x30", "--format", "png"], &router);
+    let img = image::load_from_memory(&png.stdout).unwrap().to_rgba8();
+    let count = |c: [u8; 4]| img.pixels().filter(|p| p.0 == c).count();
+    assert!(count([34, 211, 238, 255]) > 1000 && count([100, 116, 139, 255]) == 0, "and in an image");
+    // Without --at, the view is of the route.
+    let out = run(&["--snapshot", "100x30", "--format", "describe"], &router);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("38.882"), "{}", String::from_utf8_lossy(&out.stdout));
+    // None: the map still, and why.
+    let out = run(&here, &none);
+    assert!(out.status.success() && !String::from_utf8_lossy(&out.stdout).contains(cyan));
+    assert!(said(&out).contains("warning: route: Valhalla: No path could be found"), "{}", said(&out));
+}
