@@ -161,7 +161,9 @@ for comments; anything given on the command line (or by a session) wins over the
     --no-labels
     --overlay none
   --snapshot   render one frame to stdout as text and exit. With --plugin it waits for
-                their data (a few seconds, 30 at most) and says on stderr what's missing
+                their data (a few seconds, 30 at most) and says on stderr what's missing.
+                With --route the route is in it (and the view, without --at); its distance
+                and time go to stderr
   --format      with --snapshot: text (default), ansi (24-bit color), html (a <pre> fragment),
                 describe (the view in words: labels, areas and roads with positions) or
                 png (the view as an image, 16 x 34 pixels per cell, over any --raster
@@ -1550,6 +1552,42 @@ async fn route_end(spec: &str, geo: &mapterm::geocode::Geocoder, location_cmd: O
     }
     let places = geo.search(spec, None, 1).await.map_err(|e| format!("{spec}: {e:#}"))?;
     places.first().map(|p| (p.lon, p.lat)).ok_or_else(|| format!("no place found for {spec}"))
+}
+
+/// The order `n` routes are drawn in: the others, then the one picked, on top.
+fn route_order(n: usize, pick: usize) -> Vec<usize> {
+    (0..n).filter(|i| *i != pick).chain((pick < n).then_some(pick)).collect()
+}
+
+/// Routes as map data: the others dim, the one picked bright and on top.
+fn route_features(routes: &[mapterm::route::Route], pick: usize) -> serde_json::Value {
+    let features: Vec<serde_json::Value> = route_order(routes.len(), pick)
+        .into_iter()
+        .map(|i| serde_json::json!({"type": "Feature", "geometry": routes[i].geometry(), "properties": {"color": if i == pick { "#22d3ee" } else { "#64748b" }}}))
+        .collect();
+    serde_json::json!({"type": "FeatureCollection", "features": features})
+}
+
+/// The server routes are asked of: --router, MAPTERM_ROUTER, or the public one.
+fn router_url(a: &Args) -> String {
+    a.router.clone().or_else(|| std::env::var("MAPTERM_ROUTER").ok().filter(|r| !r.is_empty())).unwrap_or_else(|| mapterm::route::PUBLIC.to_string())
+}
+
+/// Routes found, and the ends they were asked between.
+type Trip = (Vec<mapterm::route::Route>, (f64, f64), (f64, f64));
+
+/// --route, for a snapshot: the routes and their ends (None: not asked for, or none found,
+/// which goes to stderr).
+async fn snapshot_route(a: &Args) -> Option<Trip> {
+    let (from, to) = a.route.as_ref()?;
+    let asked = async {
+        let geo = mapterm::geocode::Geocoder::from_env().map_err(|e| format!("{e:#}"))?;
+        let f = route_end(from, &geo, a.location_cmd.clone()).await?;
+        let t = route_end(to, &geo, a.location_cmd.clone()).await?;
+        let r = mapterm::route::route(&router_url(a), f, t, a.route_mode, &[]).await.map_err(|e| format!("{e:#}"))?;
+        if r.is_empty() { Err("none found".to_string()) } else { Ok((r, f, t)) }
+    };
+    asked.await.map_err(|e| eprintln!("warning: route: {e}")).ok()
 }
 
 /// The directions panel: the trip, then each step with its distance.
@@ -3075,6 +3113,9 @@ enum PluginEvent {
     Failed(usize, anyhow::Error),
 }
 
+/// Plugins' points (longitude, latitude, color) and each one's data.
+type SnapData = (Vec<(f64, f64, Color)>, Vec<Option<serde_json::Value>>);
+
 /// How long a snapshot waits for its plugins, at most.
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(30);
 
@@ -3112,10 +3153,10 @@ impl SnapPlugin {
 
 /// Start the plugins asked for and put what they have for this view on the map, for a
 /// snapshot; what couldn't be shown goes to stderr. Returns their points, each with its color,
-/// for an image (which has no symbols).
-async fn snapshot_plugins(map: &mut Map, a: &Args, cam: &Camera, area: Rect, me: Option<(f64, f64)>) -> Result<Vec<(f64, f64, Color)>> {
+/// for an image (which has no symbols), and their data.
+async fn snapshot_plugins(map: &mut Map, a: &Args, cam: &Camera, area: Rect, me: Option<(f64, f64)>) -> Result<SnapData> {
     if a.plugins.is_empty() || area.width == 0 || area.height == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let vp = Viewport::new(cam, area);
     let (west, north) = vp.cell_to_lonlat(0, 0);
@@ -3254,7 +3295,7 @@ async fn snapshot_plugins(map: &mut Map, a: &Args, cam: &Camera, area: Rect, me:
             eprintln!("warning: plugin {name}: {missing} features left out (their shapes didn't come in time)");
         }
     }
-    Ok(points)
+    Ok((points, docs))
 }
 
 /// Draw `points` (longitude, latitude, color) as dots on an image of this view made of
@@ -3562,14 +3603,16 @@ async fn main() -> Result<()> {
     {
         let empty = serde_json::json!({"type": "FeatureCollection", "features": []});
         map.add_source(ROUTE, MapSource::geojson(&empty)?)?;
-        if mapterm::kitty::supported() {
+        // (A snapshot draws the line itself, whatever terminal it's run in.)
+        let images = mapterm::kitty::supported() && a.snapshot.is_none();
+        if images {
             map.add_source(ROUTE_TILES, MapSource::raster(mapterm::areas::tile_source_to(route_tiles.clone(), "route", mapterm::route::CREDIT, 18)?))?;
             map.add_layer(mapterm::StyleLayer::raster(ROUTE_TILES, ROUTE_TILES))?;
         }
         let line =
             serde_json::json!({"id": format!("{ROUTE}-line"), "type": "line", "source": ROUTE, "paint": {"line-color": ["get", "color"], "line-width": 3}});
         map.add_layers(vec![mapterm::StyleLayer::from_json(&line)?.0], None)?;
-        if mapterm::kitty::supported() {
+        if images {
             map.set_visibility(&format!("{ROUTE}-line"), false)?;
         }
     }
@@ -3607,7 +3650,33 @@ async fn main() -> Result<()> {
         if png.is_some() || a.format == "png" {
             map.pixel_mode = Some((PNG_CELL.0 as f64, PNG_CELL.1 as f64));
         }
-        let points = snapshot_plugins(&mut map, &a, &cam, area, me.as_ref().map(|f| (f.lon, f.lat))).await?;
+        // The route first: without --at, the view is of it.
+        let mut trip = snapshot_route(&a).await;
+        let mut cam = cam;
+        if let Some((routes, ..)) = trip.as_ref().filter(|_| a.at.is_none()) {
+            let all = mapterm::route::Route { line: routes.iter().flat_map(|r| r.line.iter().copied()).collect(), ..Default::default() };
+            if let Some(b) = all.bounds() {
+                let (lon, lat, z) = mapterm::geojson::fit(b, w, h, 18.0);
+                cam = Camera::new(lon, lat, a.zoom.unwrap_or(z));
+            }
+        }
+        let (points, docs) = snapshot_plugins(&mut map, &a, &cam, area, me.as_ref().map(|f| (f.lon, f.lat))).await?;
+        if let Some((routes, f, t)) = trip.as_mut() {
+            // Asked again around the closed roads, now they're known.
+            let avoid = mapterm::route::avoid_closed(closed_roads(&docs), *f, *t);
+            if !avoid.is_empty() {
+                match mapterm::route::route(&router_url(&a), *f, *t, a.route_mode, &avoid).await {
+                    Ok(r) if !r.is_empty() => *routes = r,
+                    Ok(_) => eprintln!("warning: route: none found around the closed roads; this one may use them"),
+                    Err(e) => eprintln!("warning: route: {e:#}; this one may use closed roads"),
+                }
+            }
+            map.set_data(ROUTE, &route_features(routes, 0))?;
+            let r = &routes[0];
+            let avoided = if r.avoided > 0 { format!(", avoiding {} closed points", r.avoided) } else { String::new() };
+            let (far, long) = (mapterm::route::distance(r.miles), mapterm::route::duration(r.seconds));
+            eprintln!("route: {} {far}, {long}{avoided} ({})", r.mode.verb(), mapterm::route::CREDIT);
+        }
         for req in map.tile_requests(&cam, area) {
             let r = req.load().await;
             if let Err(e) = map.insert_loaded(&req.source, req.id, r) {
@@ -3827,8 +3896,7 @@ async fn main() -> Result<()> {
     let mut found: Option<mapterm::geocode::Place> = None;
     // Directions: the route, whether its panel shows, its ends (to ask again around closures
     // once they're in), and the answers.
-    let router =
-        a.router.clone().or_else(|| std::env::var("MAPTERM_ROUTER").ok().filter(|r| !r.is_empty())).unwrap_or_else(|| mapterm::route::PUBLIC.to_string());
+    let router = router_url(&a);
     let mut route: Option<mapterm::route::Route> = None;
     // All the routes Valhalla gave (the best, then alternates), and which one is picked.
     let mut routes: Vec<mapterm::route::Route> = Vec::new();
@@ -5030,13 +5098,8 @@ async fn main() -> Result<()> {
             }
             // The route: drawn when a new one comes (or it's cleared).
             if route_new {
-                // The others dim, the picked one bright and on top.
-                let order: Vec<usize> = (0..routes.len()).filter(|i| *i != route_pick).chain((route_pick < routes.len()).then_some(route_pick)).collect();
-                let features: Vec<serde_json::Value> = order
-                    .iter()
-                    .map(|&i| serde_json::json!({"type": "Feature", "geometry": routes[i].geometry(), "properties": {"color": if i == route_pick { "#22d3ee" } else { "#64748b" }}}))
-                    .collect();
-                map.set_data(ROUTE, &serde_json::json!({"type": "FeatureCollection", "features": features}))?;
+                let order = route_order(routes.len(), route_pick);
+                map.set_data(ROUTE, &route_features(&routes, route_pick))?;
                 let shapes: Vec<mapterm::areas::Shape> = order
                     .iter()
                     .map(|&i| {

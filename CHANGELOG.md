@@ -227,6 +227,8 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Fixed
 
+- `--snapshot` draws the `--route`, fits the view to it without `--at`, and gives its distance
+  and time on stderr; it was left out without a word.
 - `overture-addresses`, `overture-buildings` and `overture-places` load when Overture's STAC
   catalog fails (since 2027-01-01 its releases answer 410 Gone): mapterm lists the same files
   in Overture's public bucket (`overture::bucket_files`) and reads each one's area from its
