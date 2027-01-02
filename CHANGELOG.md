@@ -227,6 +227,10 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Fixed
 
+- `overture-addresses`, `overture-buildings` and `overture-places` load when Overture's STAC
+  catalog fails (since 2027-01-01 its releases answer 410 Gone): mapterm lists the same files
+  in Overture's public bucket (`overture::bucket_files`) and reads each one's area from its
+  last 16 KB. They also find their saved index again, so only the first start reads it.
 - Shaded areas (alerts and the rest) shown as images could keep a tile
   drawn from the data before last, leaving an area out until the next change: a tile whose
   areas changed while it was drawn is now drawn again.

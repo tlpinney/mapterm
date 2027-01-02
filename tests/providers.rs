@@ -24,3 +24,14 @@ fn overture_addresses_catalog() {
         assert!(doc["links"].as_array().is_some_and(|l| l.iter().filter(|l| l["rel"] == "item").count() > 10), "few items");
     });
 }
+
+/// What the Overture layers fall back to when the catalog can't be read.
+#[test]
+#[ignore = "nightly provider check"]
+fn overture_addresses_bucket() {
+    block_on(async {
+        let files = mapterm::overture::bucket_files("overture-addresses").await.expect("Overture's bucket");
+        assert!(files.len() > 10, "few files: {}", files.len());
+        assert!(files.iter().all(|f| f.contains("/theme=addresses/type=address/") && f.ends_with(".parquet")), "{}", files[0]);
+    });
+}
