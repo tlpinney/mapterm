@@ -17,7 +17,8 @@ fn overture_addresses_catalog() {
     block_on(async {
         let url = mapterm::overture::collection_url("overture-addresses").await.expect("Overture catalog");
         assert!(url.starts_with("https://stac.overturemaps.org/") && url.ends_with("/addresses/address/collection.json"), "{url}");
-        let text = mapterm::source::http_client().get(&url).send().await.expect("collection").text().await.expect("text");
+        let resp = mapterm::source::http_client().get(&url).send().await.expect("collection");
+        let text = resp.error_for_status().expect("collection").text().await.expect("text");
         let doc: serde_json::Value = serde_json::from_str(&text).expect("JSON");
         assert_eq!(doc["type"], "Collection");
         assert!(doc["links"].as_array().is_some_and(|l| l.iter().filter(|l| l["rel"] == "item").count() > 10), "few items");
