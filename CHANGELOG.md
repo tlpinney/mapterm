@@ -15,8 +15,7 @@ All notable changes to mapterm are listed here. The format follows
   sessions saved with them still open. Keys go by `--plugin-key ADSB_LOL_KEY 'CMD'`
   (`AISSTREAM_API_KEY`, `MAPILLARY_TOKEN`) and settings by the new `--plugin-set`:
   `ADSB_FEED`, `ADSB_RADIUS`, `SATELLITES_GROUPS`, `SATELLITES_COUNTRY`, `SATELLITES_COLOR`.
-  `C` instead of `o` steps through the satellites' colors. `--snapshot` no longer shows
-  aircraft. From the library, the modules `adsb`, `ais`, `satellites`, `satnogs`, `sondehub`,
+  `C` instead of `o` steps through the satellites' colors. From the library, the modules `adsb`, `ais`, `satellites`, `satnogs`, `sondehub`,
   `upperair`, `mapillary` and `ws` are gone, and `basemaps::LIVE`, `sources::Desc` and
   `sources::TimeKind`; `Session::live_off` is `plugins_off`.
 
@@ -25,6 +24,10 @@ All notable changes to mapterm are listed here. The format follows
 
 ### Added
 
+- `--snapshot` shows plugins' layers, as `--plugin` asks: it waits for their data (a few
+  seconds, 30 at most) and says on stderr what's missing. In `--format png` their points are
+  dots and weather radar goes over the map. From the library, `Map::raster_over` draws
+  overlays on an image; `Map::raster_rgba` leaves them out.
 - Plugins that stay running (`serve` in the plugin protocol): mapterm starts
   `mapterm-NAME serve` once and they talk in JSON lines. mapterm says what area is in view
   and which feature is clicked; the plugin sends its layer when it changes, a legend, a

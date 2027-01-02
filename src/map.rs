@@ -1431,25 +1431,45 @@ impl Map {
     /// style's background (white without one), each blended by its `raster-opacity` and
     /// sampled smoothly; a tile not loaded is stood in for by a loaded ancestor. RGBA rows,
     /// or None when no raster layer is shown. For image exports (`--format png`).
+    /// [Overlays](RasterSource::overlay) aren't in it: they go over the map
+    /// ([`Map::raster_over`]).
     pub fn raster_rgba(&self, cam: &Camera, area: Rect, w: u32, h: u32) -> Option<Vec<u8>> {
-        let ctx = Ctx { zoom: cam.zoom, geom: GeomType::Unknown, props: &[], state: &[] };
-        let layers: Vec<(&RasterTiles, f64)> = self
-            .layers
-            .iter()
-            .filter_map(|e| match e {
-                Entry::Style(l) if l.kind == Kind::Raster && l.shown_at(cam.zoom) => {
-                    let Some(MapSource::Raster(r)) = self.source(l.source.as_deref()?) else { return None };
-                    let o = l.paint_expr("raster-opacity").and_then(|e| e.eval(&ctx).as_num()).unwrap_or(1.0).clamp(0.0, 1.0);
-                    (o > 0.0).then_some((r, o))
-                }
-                _ => None,
-            })
-            .collect();
+        let layers = self.raster_shown(cam, false);
         if layers.is_empty() || w == 0 || h == 0 {
             return None;
         }
         let (r0, g0, b0) = self.background(cam.zoom).map(|c| c.to_u8()).unwrap_or((255, 255, 255));
         let mut img: Vec<u8> = std::iter::repeat_n([r0, g0, b0, 255], (w * h) as usize).flatten().collect();
+        self.blend_rasters(&layers, cam, area, &mut img, w, h);
+        Some(img)
+    }
+
+    /// Draw the shown raster [overlays](RasterSource::overlay) (weather radar) over `img`, a
+    /// `w` x `h` RGBA image of this view, as [`Map::raster_rgba`] draws imagery.
+    pub fn raster_over(&self, cam: &Camera, area: Rect, img: &mut [u8], w: u32, h: u32) {
+        let layers = self.raster_shown(cam, true);
+        if !layers.is_empty() && img.len() == w as usize * h as usize * 4 {
+            self.blend_rasters(&layers, cam, area, img, w, h);
+        }
+    }
+
+    /// The raster layers shown at this zoom, overlays or the others, with their opacity.
+    fn raster_shown(&self, cam: &Camera, overlay: bool) -> Vec<(&RasterTiles, f64)> {
+        let ctx = Ctx { zoom: cam.zoom, geom: GeomType::Unknown, props: &[], state: &[] };
+        self.layers
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Style(l) if l.kind == Kind::Raster && l.shown_at(cam.zoom) => {
+                    let Some(MapSource::Raster(r)) = self.source(l.source.as_deref()?) else { return None };
+                    let o = l.paint_expr("raster-opacity").and_then(|e| e.eval(&ctx).as_num()).unwrap_or(1.0).clamp(0.0, 1.0);
+                    (o > 0.0 && r.src.overlay == overlay).then_some((r, o))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn blend_rasters(&self, layers: &[(&RasterTiles, f64)], cam: &Camera, area: Rect, img: &mut [u8], w: u32, h: u32) {
         let vp = Viewport::new(cam, area);
         let (dw, dh) = (area.width as f64 * 2.0, area.height as f64 * 4.0);
         // World x by column and y by row (Mercator: x is linear, y isn't).
@@ -1465,7 +1485,7 @@ impl Map {
                 to_world(lon, lat).1
             })
             .collect();
-        for (r, opacity) in layers {
+        for &(r, opacity) in layers {
             let rz = self.raster_zoom(&r.src, cam);
             let n = (1u64 << rz) as f64;
             let mut last: Option<(TileId, StandIn)> = None;
@@ -1496,7 +1516,6 @@ impl Map {
                 }
             }
         }
-        Some(img)
     }
 
     /// Store a tile loaded with [`TileRequest::load`]. A failed load returns its error and the
@@ -3492,6 +3511,26 @@ mod tests {
         let img = map.raster_rgba(&Camera::new(0.0, 0.0, 2.0), Rect::new(0, 0, 10, 5), 160, 170).unwrap();
         assert_eq!(img.len(), 160 * 170 * 4);
         assert_eq!(&img[(85 * 160 + 80) * 4..(85 * 160 + 80) * 4 + 4], &[255, 0, 0, 255], "the middle is the tile's red");
+    }
+
+    #[test]
+    fn raster_overlays_draw_over_an_image() {
+        let mut map = Map::new();
+        let mut src = crate::raster::RasterSource::new("https://radar.example/{z}/{x}/{y}.png", false, 2).unwrap();
+        src.overlay = true;
+        map.add_source("radar", MapSource::raster(Arc::new(src))).unwrap();
+        map.add_layer(StyleLayer::raster("radar", "radar")).unwrap();
+        map.set_paint("radar", "raster-opacity", &serde_json::json!(0.5)).unwrap();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(256, 256, image::Rgba([255, 0, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let Some((_, MapSource::Raster(r))) = map.sources.iter_mut().find(|(id, _)| id == "radar") else { panic!() };
+        r.tiles.insert((0, 0, 0), Some(crate::raster::decode(&png).unwrap()));
+        let (cam, area) = (Camera::new(0.0, 0.0, 2.0), Rect::new(0, 0, 10, 5));
+        assert!(map.raster_rgba(&cam, area, 160, 170).is_none(), "not under the map");
+        let mut img = [0u8, 0, 255, 255].repeat(160 * 170);
+        map.raster_over(&cam, area, &mut img, 160, 170);
+        let at = (85 * 160 + 80) * 4;
+        assert_eq!(&img[at..at + 4], &[128, 0, 128, 255], "half red over the map's blue");
     }
 
     #[test]

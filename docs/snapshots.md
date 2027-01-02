@@ -4,6 +4,10 @@
 `ansi`, `html`, `describe` or `png`, and `--pick COL,ROW` prints the features at a spot as
 JSON (see [Inspect](data-layers.md#inspect)).
 
+With `--plugin` the frame waits for the plugins' data: usually 3 to 6 seconds after they
+start, 30 at most. What couldn't be shown in that time (or why there's nothing: no key, zoomed
+out too far) is a warning on stderr; the map is printed anyway.
+
 `--format describe` describes the view instead of drawing it: its center, size and bounds;
 every visible label with what it is (`transportation_name/primary`, `poi/cafe`, ...), its
 cell, lon/lat and direction and distance from the center; what covers the view (water,
@@ -16,7 +20,8 @@ models read that better than any picture of the map, for few tokens: about 1,700
 busy street view (500 for a quiet one), against ~6,600 for the braille text.
 
 `--format png` draws the view as an image, 16 x 34 pixels per cell (100 x 30 is 1600 x
-1020; ~1,600-2,000 tokens to a model), with smooth fills and lines but no labels, over
+1020; ~1,600-2,000 tokens to a model), with smooth fills and lines but no labels (plugins'
+points, such as aircraft, are dots), over
 any `--raster` imagery (fetched at the image's resolution; fills that would hide it are
 left out, as in the viewer). Pair it
 with `--format describe` when road layout or other shapes matter.
