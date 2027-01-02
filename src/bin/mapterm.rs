@@ -160,11 +160,12 @@ for comments; anything given on the command line (or by a session) wins over the
     --raster esri-dark
     --no-labels
     --overlay none
-  --snapshot   render one frame to stdout as text and exit
+  --snapshot   render one frame to stdout as text and exit. With --plugin it waits for
+                their data (a few seconds, 30 at most) and says on stderr what's missing
   --format      with --snapshot: text (default), ansi (24-bit color), html (a <pre> fragment),
                 describe (the view in words: labels, areas and roads with positions) or
                 png (the view as an image, 16 x 34 pixels per cell, over any --raster
-                imagery, no labels; to stdout)
+                imagery, no labels, plugins' points as dots; to stdout)
   --pick        with --snapshot: print the features under that cell as JSON lines instead
 
 keys (MapLibre conventions): wheel zooms at cursor · drag pans (with inertia) ·
@@ -1815,8 +1816,8 @@ fn plugin_sources(i: usize) -> [String; 6] {
     ["", "-tiles", "-moving", "-trails", "-cover", "-cover-lines"].map(|part| format!("plugin-{i}{part}"))
 }
 
-/// The vector tiles plugin `i` draws from, under what moves.
-fn add_cover(map: &mut Map, i: usize, t: &mapterm::plugin::Tiles, credit: &str) -> Result<()> {
+/// The vector tiles plugin `i` draws from, under what moves; `images`: the terminal shows them.
+fn add_cover(map: &mut Map, i: usize, t: &mapterm::plugin::Tiles, credit: &str, images: bool) -> Result<()> {
     let [.., cover, lines] = plugin_sources(i);
     if map.source(&cover).is_some() {
         return Ok(());
@@ -1828,7 +1829,6 @@ fn add_cover(map: &mut Map, i: usize, t: &mapterm::plugin::Tiles, credit: &str) 
     let hush = |e: anyhow::Error| anyhow::anyhow!("{}", format!("{e:#}").replace(&t.url, "(its tiles)"));
     map.add_source(&cover, MapSource::vector(src)).map_err(hush)?;
     let before = under(map, &[]);
-    let images = mapterm::kitty::supported();
     if let Some(s) = t.smooth.as_ref().filter(|_| images) {
         let tiles = mapterm::areas::LineTiles { src: Source::xyz(&t.url), layer: s.layer.clone(), color: s.color, zooms: s.min_zoom..=t.max_zoom };
         let src = mapterm::areas::tile_source_to(Arc::new(tiles), &lines, credit, t.max_zoom)?;
@@ -1868,15 +1868,15 @@ const TRAILS_IMAGE: u32 = 4_000_001_000;
 const DOTS_IMAGE: u32 = 4_000_002_000;
 
 /// Plugin `i`'s moving things, drawn as `layers` say (none: the usual way), and their trails,
-/// over everything else. Where the terminal shows images the trails are one.
-fn add_moving(map: &mut Map, i: usize, layers: Vec<StyleLayer>, credit: &str) -> Result<()> {
+/// over everything else. Where the terminal shows images (`images`) the trails are one.
+fn add_moving(map: &mut Map, i: usize, layers: Vec<StyleLayer>, credit: &str, images: bool) -> Result<()> {
     let [_, _, things, trails, ..] = plugin_sources(i);
     map.add_source(&things, empty_source()?)?;
     map.add_source(&trails, empty_source()?)?;
     map.set_attribution(&things, credit)?;
     let before = map.layer_ids().contains(&OVERLAYS).then_some(OVERLAYS);
     map.add_layers(vec![mapterm::moving::trail_layer(&trails, &trails)], before)?;
-    if mapterm::kitty::supported() {
+    if images {
         map.set_visibility(&trails, false)?;
     }
     map.add_layers(if layers.is_empty() { vec![mapterm::moving::layer(&things, &things)] } else { layers }, before)
@@ -1891,13 +1891,13 @@ fn over_areas(map: &Map) -> Option<String> {
 }
 
 /// Add plugin `i`'s layers to the map as any data's are drawn, until it says how it looks.
-/// Where the terminal shows images, its lines and outlines are smooth image lines (the
+/// Where the terminal shows images (`images`), its lines and outlines are smooth image lines (the
 /// braille ones hidden), in the tiles returned; points and names stay text.
-fn add_plugin(map: &mut Map, i: usize, color: Color) -> Result<Option<Arc<mapterm::areas::AreaTiles>>> {
+fn add_plugin(map: &mut Map, i: usize, color: Color, images: bool) -> Result<Option<Arc<mapterm::areas::AreaTiles>>> {
     let id = format!("plugin-{i}");
     map.add_source(&id, empty_source()?)?;
     let before = under(map, &[]);
-    let tiles = if mapterm::kitty::supported() {
+    let tiles = if images {
         let t = Arc::new(mapterm::areas::AreaTiles::default());
         let src = mapterm::areas::tile_source_to(t.clone(), &format!("{id}-lines"), "", 18)?;
         map.add_source(format!("{id}-tiles"), MapSource::raster(src))?;
@@ -3075,6 +3075,214 @@ enum PluginEvent {
     Failed(usize, anyhow::Error),
 }
 
+/// How long a snapshot waits for its plugins, at most.
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(30);
+
+/// A plugin as a snapshot has it so far.
+struct SnapPlugin {
+    name: String,
+    info: Option<PluginInfo>,
+    moving: mapterm::moving::Moving,
+    pictures: Option<(mapterm::timelayer::TimeRaster, f64)>,
+    tiles: bool,
+    status: String,
+    error: Option<String>,
+    /// When it last said something, and when it first had something to draw.
+    heard: Option<Instant>,
+    drew: Option<Instant>,
+}
+
+impl SnapPlugin {
+    /// Whether it has said all it's likely to for this view. The protocol has no word for
+    /// that, and plugins send what they kept first, then what's new: so once it's been quiet a
+    /// while, longer if it has drawn nothing yet or some of its features (`partly`) still have
+    /// no shape. Things that move may never go quiet: a few seconds of those will do.
+    fn settled(&self, doc: Option<&serde_json::Value>, partly: bool) -> bool {
+        let quiet = self.heard.map_or(Duration::ZERO, |t| t.elapsed());
+        match self.drew {
+            Some(_) if partly => quiet >= Duration::from_secs(15),
+            Some(t) => quiet >= Duration::from_secs(3) || t.elapsed() >= Duration::from_secs(6),
+            None if self.error.is_some() => quiet >= Duration::from_secs(1),
+            // Nothing here, it says.
+            None if doc.is_some() => quiet >= Duration::from_secs(6),
+            None => false,
+        }
+    }
+}
+
+/// Start the plugins asked for and put what they have for this view on the map, for a
+/// snapshot; what couldn't be shown goes to stderr. Returns their points, each with its color,
+/// for an image (which has no symbols).
+async fn snapshot_plugins(map: &mut Map, a: &Args, cam: &Camera, area: Rect, me: Option<(f64, f64)>) -> Result<Vec<(f64, f64, Color)>> {
+    if a.plugins.is_empty() || area.width == 0 || area.height == 0 {
+        return Ok(Vec::new());
+    }
+    let vp = Viewport::new(cam, area);
+    let (west, north) = vp.cell_to_lonlat(0, 0);
+    let (east, south) = vp.cell_to_lonlat(area.width - 1, area.height - 1);
+    let view = ToPlugin::View((west, south, east, north), cam.zoom);
+    let (tx, mut rx) = mpsc::unbounded_channel::<PluginEvent>();
+    let n = a.plugins.len();
+    let (mut plugins, mut sends, mut colors) = (Vec::new(), Vec::new(), Vec::new());
+    let mut docs: Vec<Option<serde_json::Value>> = vec![None; n];
+    let mut show = vec![Show::All; n];
+    let mut variants: Vec<Vec<String>> = vec![Vec::new(); n];
+    for (i, spec) in a.plugins.iter().enumerate() {
+        let (name, layer) = spec.split_once(':').map_or((spec.as_str(), None), |(n, l)| (n, Some(l.to_string())));
+        let color = mapterm::geojson::PALETTE[(a.geojson.len() + i) % mapterm::geojson::PALETTE.len()];
+        add_plugin(map, i, color, false)?;
+        colors.push(color);
+        plugins.push(SnapPlugin {
+            name: name.to_string(),
+            info: None,
+            moving: mapterm::moving::Moving::default(),
+            pictures: None,
+            tiles: false,
+            status: String::new(),
+            error: None,
+            heard: None,
+            drew: None,
+        });
+        let (sendtx, sendrx) = mpsc::unbounded_channel();
+        sends.push(sendtx);
+        spawn_plugin(i, name.to_string(), layer, a.plugin_keys.clone(), a.plugin_sets.clone(), tx.clone(), sendrx);
+    }
+    let shapeless = |doc: &Option<serde_json::Value>| doc.iter().filter_map(|d| d["features"].as_array()).flatten().filter(|f| f["geometry"].is_null()).count();
+    let began = Instant::now();
+    loop {
+        for (p, doc) in plugins.iter_mut().zip(&docs) {
+            let some = doc.as_ref().and_then(|d| d["features"].as_array()).is_some_and(|f| f.iter().any(|f| !f["geometry"].is_null()));
+            // (Moving things are drawn a little behind: the first may not be on the map yet.)
+            let moving = || p.moving.points(unix_now())["features"].as_array().is_some_and(|f| !f.is_empty());
+            if p.drew.is_none() && (some || p.pictures.is_some() || p.tiles || moving()) {
+                p.drew = Some(Instant::now());
+            }
+        }
+        let settled = plugins.iter().zip(&docs).all(|(p, doc)| p.settled(doc.as_ref(), shapeless(doc) > 0));
+        if settled || began.elapsed() >= SNAPSHOT_WAIT {
+            break;
+        }
+        let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await else { continue };
+        let (PluginEvent::Started(i) | PluginEvent::Said(i, _) | PluginEvent::Info(i, _) | PluginEvent::Data(i, _) | PluginEvent::Failed(i, _)) = &ev;
+        let i = *i;
+        let p = &mut plugins[i];
+        p.heard = Some(Instant::now());
+        match ev {
+            PluginEvent::Started(_) => {
+                let _ = sends[i].send(view.clone());
+                if let Some((lon, lat)) = me.filter(|_| p.info.as_ref().is_some_and(|x| x.location)) {
+                    let _ = sends[i].send(ToPlugin::You(lon, lat));
+                }
+            }
+            PluginEvent::Info(_, info) => {
+                let (layers, warnings) = mapterm::plugin::style_layers(&format!("plugin-{i}"), &info.style)?;
+                for w in warnings {
+                    dlog(|| format!("plugin {}: style: {w}", i + 1));
+                }
+                let (moving, layers): (Vec<_>, Vec<_>) = layers.into_iter().partition(|l| l.source.as_deref().is_some_and(moves));
+                if !info.style.is_empty() {
+                    restyle_plugin(map, i, layers, info.areas, info.lines)?;
+                }
+                if info.moving {
+                    add_moving(map, i, moving, &info.attribution, false)?;
+                }
+                if info.one_at_a_time {
+                    show[i] = Show::None;
+                }
+                variants[i] = info.variants.clone();
+                p.info = Some(info);
+            }
+            PluginEvent::Data(_, doc) | PluginEvent::Said(_, FromPlugin::Data(doc)) => docs[i] = Some(doc),
+            PluginEvent::Said(_, FromPlugin::Moving(u)) => p.moving.apply(u),
+            PluginEvent::Said(_, FromPlugin::Frames(f)) => match f.sources() {
+                Ok(sources) if !sources.is_empty() => {
+                    let before = over_pictures(map);
+                    let (raster, start) = p.pictures.get_or_insert_with(|| (mapterm::timelayer::TimeRaster::new(format!("plugin-{i}-frames"), f.opacity), 0.0));
+                    raster.set_frames(map, sources, f.last_for, before.as_deref())?;
+                    *start = f.start.unwrap_or(f64::INFINITY);
+                }
+                Ok(_) => {}
+                Err(e) => p.error = Some(format!("{e:#}")),
+            },
+            PluginEvent::Said(_, FromPlugin::Tiles(t)) => match add_cover(map, i, &t, "", false) {
+                Ok(()) => p.tiles = true,
+                Err(e) => p.error = Some(format!("{e:#}")),
+            },
+            PluginEvent::Said(_, FromPlugin::Status(t)) => p.status = t.text,
+            PluginEvent::Said(_, FromPlugin::Error(e)) => p.error = Some(e),
+            PluginEvent::Said(..) => {}
+            PluginEvent::Failed(_, e) => p.error = Some(format!("{e:#}")),
+        }
+    }
+    let now = unix_now();
+    let variant: Vec<Option<String>> = variants.iter().map(|v| v.first().cloned()).collect();
+    let mut points = Vec::new();
+    for (i, p) in plugins.iter_mut().enumerate() {
+        let timed = p.info.as_ref().is_some_and(|x| x.timed);
+        show_plugin(map, i, &docs, &show, &variant, &variants, &[], &colors, &[], timed.then_some(now))?;
+        let things = p.moving.points(now);
+        if p.info.as_ref().is_some_and(|x| x.moving) {
+            let [_, _, id, trails, ..] = plugin_sources(i);
+            map.set_data(&id, &things)?;
+            if p.moving.timing().trail > 0.0 {
+                map.set_data(&trails, &p.moving.trails(now))?;
+            }
+        }
+        if let Some((raster, start)) = p.pictures.as_mut() {
+            raster.update(map, start.min(now), 0, false, cam, area);
+        }
+        let drawn = |f: &&serde_json::Value| plugin_shows(f, show.get(i), variant[i].as_ref()) && (!timed || mapterm::plugin::in_force(f, now));
+        let still = docs[i].iter().filter_map(|d| d["features"].as_array()).flatten().filter(drawn);
+        for f in still.chain(things["features"].as_array().into_iter().flatten()).filter(|f| f["geometry"]["type"] == "Point") {
+            let (c, rgb) = (&f["geometry"]["coordinates"], f["properties"]["color"].as_str().and_then(|c| c.parse().ok()));
+            if let (Some(lon), Some(lat)) = (c[0].as_f64(), c[1].as_f64()) {
+                points.push((lon, lat, rgb.unwrap_or(colors[i])));
+            }
+        }
+        // What's missing from the picture, and why.
+        let name = &p.name;
+        let missing = shapeless(&docs[i]);
+        if let Some(e) = &p.error {
+            eprintln!("warning: plugin {name}: {e}");
+        } else if show[i] == Show::None {
+            eprintln!("warning: plugin {name}: this layer shows one thing at a time, picked in the viewer: none in a snapshot");
+        } else if p.drew.is_none() {
+            let why = if docs[i].is_some() || p.moving.timing().trail > 0.0 { "nothing to draw here" } else { "no data in time" };
+            let said = if p.status.is_empty() { String::new() } else { format!(" ({})", p.status) };
+            eprintln!("warning: plugin {name}: {why}{said}");
+        } else if missing > 0 {
+            eprintln!("warning: plugin {name}: {missing} features left out (their shapes didn't come in time)");
+        }
+    }
+    Ok(points)
+}
+
+/// Draw `points` (longitude, latitude, color) as dots on an image of this view made of
+/// [`PNG_CELL`]s: symbols are text, which an image doesn't have.
+fn draw_points(img: &mut [u8], w: u32, h: u32, cam: &Camera, area: Rect, points: &[(f64, f64, Color)]) {
+    let vp = Viewport::new(cam, area);
+    let (sx, sy) = (PNG_CELL.0 as f64 / 2.0, PNG_CELL.1 as f64 / 4.0);
+    // A dark rim, so they show on any map.
+    let (r, rim) = (5.0, 1.5);
+    for &(lon, lat, color) in points {
+        let Color::Rgb(cr, cg, cb) = color else { continue };
+        let (x, y) = vp.dot_ll(lon, lat);
+        let (x, y) = (x * sx, y * sy);
+        let span = |c: f64, max: u32| ((c - r - rim - 1.0).max(0.0) as u32)..((c + r + rim + 1.0).clamp(0.0, max as f64) as u32);
+        for py in span(y, h) {
+            for px in span(x, w) {
+                let d = (px as f64 + 0.5 - x).hypot(py as f64 + 0.5 - y);
+                let (fill, all) = ((r + 0.5 - d).clamp(0.0, 1.0), (r + rim + 0.5 - d).clamp(0.0, 1.0));
+                let o = (py * w + px) as usize * 4;
+                for (k, c) in [cr, cg, cb].into_iter().enumerate() {
+                    let dot = c as f64 * fill + 16.0 * (1.0 - fill);
+                    img[o + k] = (dot * all + img[o + k] as f64 * (1.0 - all)).round() as u8;
+                }
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut a = args()?;
@@ -3399,6 +3607,7 @@ async fn main() -> Result<()> {
         if png.is_some() || a.format == "png" {
             map.pixel_mode = Some((PNG_CELL.0 as f64, PNG_CELL.1 as f64));
         }
+        let points = snapshot_plugins(&mut map, &a, &cam, area, me.as_ref().map(|f| (f.lon, f.lat))).await?;
         for req in map.tile_requests(&cam, area) {
             let r = req.load().await;
             if let Err(e) = map.insert_loaded(&req.source, req.id, r) {
@@ -3462,7 +3671,9 @@ async fn main() -> Result<()> {
         if let Some(f) = &last {
             // Over the imagery when there is any, else over white.
             let under = map.raster_rgba(&cam, area, area.width as u32 * PNG_CELL.0, area.height as u32 * PNG_CELL.1);
-            let (img, w, h) = compose_png(f, area, under);
+            let (mut img, w, h) = compose_png(f, area, under);
+            map.raster_over(&cam, area, &mut img, w, h);
+            draw_points(&mut img, w, h, &cam, area, &points);
             if let Some(path) = &png {
                 image::save_buffer(path, &img, w, h, image::ExtendedColorType::Rgba8)?;
                 eprintln!("pixels: {} tiles drawn, {} placed, {:.1} ms -> {path}", f.new.len(), f.placed.len(), t.elapsed().as_secs_f64() * 1000.0);
@@ -4883,7 +5094,7 @@ async fn main() -> Result<()> {
                 };
                 let i = plugin_docs.len();
                 let color = mapterm::geojson::PALETTE[(a.geojson.len() + i) % mapterm::geojson::PALETTE.len()];
-                let tiles = add_plugin(&mut map, i, color)?;
+                let tiles = add_plugin(&mut map, i, color, mapterm::kitty::supported())?;
                 // What the toggles (n, v) leave as it is now.
                 base.extend(base_visibility(&map).into_iter().filter(|(l, _)| l.starts_with(&format!("plugin-{i}-"))));
                 if tiles.is_some() && !kitty {
@@ -5281,7 +5492,7 @@ async fn main() -> Result<()> {
                                 }
                             }
                             if info.moving {
-                                if let Err(e) = add_moving(&mut map, i, moving_layers, &info.attribution) {
+                                if let Err(e) = add_moving(&mut map, i, moving_layers, &info.attribution, mapterm::kitty::supported()) {
                                     note = Some((Instant::now(), format!("{}: {e:#}", info.title)));
                                 }
                                 base.extend(base_visibility(&map).into_iter().filter(|(l, _)| l.starts_with(&format!("plugin-{i}-"))));
@@ -5432,7 +5643,7 @@ async fn main() -> Result<()> {
                             }
                             FromPlugin::Tiles(t) => {
                                 let credit = map.source(&format!("plugin-{i}")).and_then(MapSource::attribution).unwrap_or_default().to_string();
-                                match add_cover(&mut map, i, &t, &credit) {
+                                match add_cover(&mut map, i, &t, &credit, mapterm::kitty::supported()) {
                                     Ok(()) => {
                                         plugin_health[i].ok(unix_now(), None);
                                         hide_again(&mut map, i, &mut data_off)?;

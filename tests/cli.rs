@@ -213,3 +213,54 @@ fn local_maplibre_style() {
     let picks = ok(&["--style", path.to_str().unwrap(), "--snapshot", "100x30", "--pick", "50,15"]);
     assert!(picks.contains("\"_source\":\"omt\""), "{picks}");
 }
+
+/// A plugin that draws an area, a place and a plane (and has one feature without a shape) once
+/// it's told the view, then stays quiet until its input closes.
+#[cfg(unix)]
+fn fake_plugin() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let describe = serde_json::json!({"name": "fake", "title": "Fake", "serve": true, "layers": [{"name": "all", "moving": true}]});
+    let square = serde_json::json!([[[-77.0285, 38.8815], [-77.0265, 38.8815], [-77.0265, 38.8835], [-77.0285, 38.8835], [-77.0285, 38.8815]]]);
+    let data = serde_json::json!({"type": "data", "features": {"type": "FeatureCollection", "features": [
+        {"type": "Feature", "id": "a", "geometry": {"type": "Polygon", "coordinates": square}, "properties": {}},
+        {"type": "Feature", "id": "p", "geometry": {"type": "Point", "coordinates": [-77.02515, 38.88248]}, "properties": {"name": "FAKEPLACE", "color": "#ff00ff"}}
+    ]}});
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let moving = serde_json::json!({"type": "moving", "things": [
+        {"id": "x", "at": [[now - 600.0, -77.0235, 38.8815], [now + 600.0, -77.0235, 38.8815]], "properties": {"name": "FAKEPLANE", "glyph": "✈", "color": "#00ff00"}}
+    ]});
+    let path = tmp("mapterm-fake");
+    let script =
+        format!("#!/bin/sh\nif [ \"$1\" = --describe ]; then\necho '{describe}'\nexit\nfi\nread -r view\necho '{data}'\necho '{moving}'\ncat > /dev/null\n");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+#[cfg(unix)]
+fn snapshots_show_plugins() {
+    let plugin = fake_plugin();
+    let plugin = plugin.to_str().unwrap();
+    let view = [pmtiles().to_str().unwrap(), "--at", AT, "-z", "14.6", "--snapshot", "100x30"];
+    let run = |extra: &[&str]| mapterm(&[&view[..], extra].concat());
+    // (At once: each waits a few seconds for the plugin to go quiet.)
+    let (text, png, missing) = std::thread::scope(|s| {
+        let text = s.spawn(|| run(&["--plugin", plugin]));
+        let png = s.spawn(|| run(&["--plugin", plugin, "--format", "png"]));
+        let missing = s.spawn(|| run(&["--plugin", "not-a-plugin-there-is"]));
+        (text.join().unwrap(), png.join().unwrap(), missing.join().unwrap())
+    });
+    let said = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    let out = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(out.contains("FAKEPLACE") && out.contains('✈'), "{out}\n{}", said(&text));
+    assert!(!said(&text).contains("warning"), "{}", said(&text));
+    // In an image: dots in their colors.
+    let img = image::load_from_memory(&png.stdout).unwrap().to_rgba8();
+    for (color, what) in [([255, 0, 255, 255], "the place"), ([0, 255, 0, 255], "the plane")] {
+        assert!(img.pixels().any(|p| p.0 == color), "{what} is in the image\n{}", said(&png));
+    }
+    // One that can't run: the map still, and why it's without.
+    assert!(missing.status.success() && !missing.stdout.is_empty());
+    assert!(said(&missing).contains("warning: plugin not-a-plugin-there-is"), "{}", said(&missing));
+}
