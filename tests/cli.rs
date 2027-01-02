@@ -265,7 +265,7 @@ fn snapshots_show_plugins() {
     assert!(said(&missing).contains("warning: plugin not-a-plugin-there-is"), "{}", said(&missing));
 }
 
-/// A router that answers every request with one route across the fixture tile (or, `found`
+/// A router that answers every request with a route across the fixture tile and an alternate along the same road (or, `found`
 /// false, with Valhalla's error), as Valhalla does. Returns its URL.
 fn fake_router(found: bool) -> String {
     use std::io::{Read, Write};
@@ -285,7 +285,13 @@ fn fake_router(found: bool) -> String {
         last = p;
     }
     let (status, body) = if found {
-        ("200 OK", serde_json::json!({"trip": {"summary": {"length": 3.25, "time": 600}, "legs": [{"shape": shape, "maneuvers": []}]}}))
+        (
+            "200 OK",
+            serde_json::json!({
+                "trip": {"summary": {"length": 3.25, "time": 600}, "legs": [{"shape": shape, "maneuvers": []}]},
+                "alternates": [{"trip": {"summary": {"length": 4.0, "time": 700}, "legs": [{"shape": shape, "maneuvers": []}]}}]
+            }),
+        )
     } else {
         ("400 Bad Request", serde_json::json!({"error_code": 442, "error": "No path could be found for input"}))
     };
@@ -327,6 +333,11 @@ fn snapshots_show_the_route() {
     let out = run(&here, &router);
     assert!(String::from_utf8_lossy(&out.stdout).contains(cyan), "the route's color\n{}", said(&out));
     assert!(said(&out).contains("route: drive 3.2 mi, 10 min"), "{}", said(&out));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("38;2;100;116;139"), "the alternate, along the same road, is under it");
+    let png = run(&["--at", AT, "-z", "14.6", "--snapshot", "100x30", "--format", "png"], &router);
+    let img = image::load_from_memory(&png.stdout).unwrap().to_rgba8();
+    let count = |c: [u8; 4]| img.pixels().filter(|p| p.0 == c).count();
+    assert!(count([34, 211, 238, 255]) > 1000 && count([100, 116, 139, 255]) == 0, "and in an image");
     // Without --at, the view is of the route.
     let out = run(&["--snapshot", "100x30", "--format", "describe"], &router);
     assert!(String::from_utf8_lossy(&out.stdout).contains("38.882"), "{}", String::from_utf8_lossy(&out.stdout));

@@ -1563,7 +1563,7 @@ fn route_order(n: usize, pick: usize) -> Vec<usize> {
 fn route_features(routes: &[mapterm::route::Route], pick: usize) -> serde_json::Value {
     let features: Vec<serde_json::Value> = route_order(routes.len(), pick)
         .into_iter()
-        .map(|i| serde_json::json!({"type": "Feature", "geometry": routes[i].geometry(), "properties": {"color": if i == pick { "#22d3ee" } else { "#64748b" }}}))
+        .map(|i| serde_json::json!({"type": "Feature", "geometry": routes[i].geometry(), "properties": {"picked": i == pick, "color": if i == pick { "#22d3ee" } else { "#64748b" }}}))
         .collect();
     serde_json::json!({"type": "FeatureCollection", "features": features})
 }
@@ -1807,7 +1807,7 @@ fn apply_toggles(map: &mut Map, base: &std::collections::HashMap<String, bool>, 
         // The route and what plugins draw their own way stay up whatever the overlay shows:
         // imagery with only the planes on it is the clearest view of them.
         let own = ["-style-", "-moving", "-trails", "-cover"].iter().any(|part| id.contains(part));
-        if id == ROUTE_TILES || id == ROUTE || id == format!("{ROUTE}-line") || (id.starts_with("plugin-") && own) {
+        if id == ROUTE_TILES || id == ROUTE || id == format!("{ROUTE}-line") || id == format!("{ROUTE}-others") || (id.starts_with("plugin-") && own) {
             continue;
         }
         let Some(l) = map.layer(&id) else { continue };
@@ -3609,11 +3609,16 @@ async fn main() -> Result<()> {
             map.add_source(ROUTE_TILES, MapSource::raster(mapterm::areas::tile_source_to(route_tiles.clone(), "route", mapterm::route::CREDIT, 18)?))?;
             map.add_layer(mapterm::StyleLayer::raster(ROUTE_TILES, ROUTE_TILES))?;
         }
-        let line =
-            serde_json::json!({"id": format!("{ROUTE}-line"), "type": "line", "source": ROUTE, "paint": {"line-color": ["get", "color"], "line-width": 3}});
-        map.add_layers(vec![mapterm::StyleLayer::from_json(&line)?.0], None)?;
-        if images {
-            map.set_visibility(&format!("{ROUTE}-line"), false)?;
+        // The picked one in a layer over the others': lines in one layer aren't always drawn
+        // in their order, and routes share roads.
+        for (part, picked) in [("others", false), ("line", true)] {
+            let id = format!("{ROUTE}-{part}");
+            let line = serde_json::json!({"id": id, "type": "line", "source": ROUTE, "filter": ["==", ["get", "picked"], picked],
+                "paint": {"line-color": ["get", "color"], "line-width": 3}});
+            map.add_layers(vec![mapterm::StyleLayer::from_json(&line)?.0], None)?;
+            if images {
+                map.set_visibility(&id, false)?;
+            }
         }
     }
     // Highlights, the crosshair and the clicked spot, on top of everything.
